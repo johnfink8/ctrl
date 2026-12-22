@@ -2,8 +2,6 @@
 import Foundation
 import PackageDescription
 
-// With Command Line Tools only, swift-testing's Testing.framework lives outside
-// the default search path. Add it only when xcode-select points at CLT.
 let cltFrameworks = "/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
 func selectedDeveloperDir() -> String? {
     let task = Process()
@@ -40,12 +38,15 @@ let package = Package(
         .library(name: "CtrlCore", targets: ["CtrlCore"]),
         .library(name: "CtrlSystem", targets: ["CtrlSystem"]),
         .library(name: "CtrlInference", targets: ["CtrlInference"]),
+        .library(name: "CtrlAgent", targets: ["CtrlAgent"]),
         .executable(name: "ctrl", targets: ["ctrl"]),
+        .executable(name: "CtrlApp", targets: ["CtrlApp"]),
     ],
     targets: [
         .target(
             name: "CtrlCore",
-            dependencies: []
+            dependencies: [],
+            linkerSettings: [.linkedLibrary("sqlite3")]
         ),
         .target(
             name: "CtrlSystem",
@@ -71,9 +72,18 @@ let package = Package(
                 .linkedFramework("Speech"),
             ]
         ),
+        .target(
+            name: "CtrlAgent",
+            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference"]
+        ),
         .executableTarget(
             name: "ctrl",
-            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference"]
+            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent"]
+        ),
+        .executableTarget(
+            name: "CtrlApp",
+            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent"],
+            linkerSettings: [.linkedFramework("AppKit")]
         ),
         .testTarget(
             name: "CtrlCoreTests",
@@ -90,6 +100,12 @@ let package = Package(
         .testTarget(
             name: "CtrlSystemTests",
             dependencies: ["CtrlCore", "CtrlSystem"],
+            swiftSettings: testSwiftSettings,
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
+            name: "CtrlAgentTests",
+            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent"],
             swiftSettings: testSwiftSettings,
             linkerSettings: testLinkerSettings
         ),

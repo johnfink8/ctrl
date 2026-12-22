@@ -1,0 +1,180 @@
+import CtrlCore
+import CtrlInference
+import CtrlSystem
+import Foundation
+
+/// Observation of the frontmost macOS desktop state captured at turn start.
+public struct DesktopObservation: Sendable {
+    public var appName: String?
+    public var bundleID: String?
+    public var pid: pid_t?
+    public var tableID: String?
+    public var elements: [AXElementInfo]
+    public var truncated: Bool
+    public var appRules: [String]
+    public var timestamp: Date
+
+    public init(
+        appName: String? = nil,
+        bundleID: String? = nil,
+        pid: pid_t? = nil,
+        tableID: String? = nil,
+        elements: [AXElementInfo] = [],
+        truncated: Bool = false,
+        appRules: [String] = [],
+        timestamp: Date = Date()
+    ) {
+        self.appName = appName
+        self.bundleID = bundleID
+        self.pid = pid
+        self.tableID = tableID
+        self.elements = elements
+        self.truncated = truncated
+        self.appRules = appRules
+        self.timestamp = timestamp
+    }
+}
+
+/// Strictly append-only 4-zone thread manager built for `sfnx` prefix KV-cache invariance.
+///
+/// Invariants:
+/// 1. Zone 0 + Zone 1 (`systemMessage`) are frozen when the thread starts and NEVER mutated mid-thread.
+/// 2. Zone 2 (`messages`) is strictly append-only — earlier AX tables/diffs stay verbatim until compaction.
+/// 3. Assistant tool-call messages have `content` stripped to `nil` *before* being appended to Zone 2
+///    so pre-tool narration never enters history and never trains in-context imitation.
+public struct ThreadSession: Sendable {
+    public let id: String
+    /// Frozen Zone 0 (system.md) + Zone 1 (profile, system inventory, global rules).
+    public let systemMessage: ChatMessage
+    /// Strictly append-only Zone 2 messages (starts with optional real-root warm-up exchange).
+    public private(set) var messages: [ChatMessage] = []
+
+    /// Tracks the last AX table sent for diffing within the same app.
+    private var lastAXAppKey: String?
+    private var lastAXTableID: String?
+    private var lastAXElements: [AXElementInfo] = []
+
+    public init(
+        id: String = "thr_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased(),
+        systemPrompt: String,
+        profileText: String = "",
+        inventory: SystemInventory? = nil,
+        globalRules: [String] = []
+    ) {
+        self.id = id
+        var zone1Parts: [String] = [systemPrompt]
+
+        let trimmedProfile = profileText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedProfile.isEmpty {
+            zone1Parts.append("## User Profile\n\(trimmedProfile)")
+        }
+        if let inventory {
+            zone1Parts.append("## System\n\(inventory.formattedPromptBlock())")
+        }
+        if !globalRules.isEmpty {
+            let bullets = globalRules.map { "- \($0)" }.joined(separator: "\n")
+            zone1Parts.append("## Remembered Preferences\n\(bullets)")
+        }
+
+        self.systemMessage = .system(zone1Parts.joined(separator: "\n\n"))
+    }
+
+    /// Full message array sent to `sfnx`: `[Zone 0+1] + Zone 2`.
+    public var fullMessages: [ChatMessage] {
+        [systemMessage] + messages
+    }
+
+    /// Appends a real-root seed exchange so subsequent turns strictly extend a warmed KV prefix.
+    public mutating func appendWarmupExchange(replyText: String) {
+        messages.append(.userText(Self.warmupPrompt))
+        messages.append(.assistant(content: replyText, toolCalls: []))
+    }
+
+    public static let warmupPrompt = "Session started. Reply with OK."
+
+    /// Formats Zone 3 (compact coordinate-free AX table or AX diff + app context + user request)
+    /// and appends it onto Zone 2.
+    @discardableResult
+    public mutating func appendUserTurn(userText: String, observation: DesktopObservation?) -> ChatMessage {
+        var sections: [String] = []
+
+        if let obs = observation {
+            var header = "Time: \(Self.formatMinuteTimestamp(obs.timestamp))"
+            if let app = obs.appName {
+                let b = obs.bundleID.map { " (\($0))" } ?? ""
+                header += " | Frontmost: \(app)\(b)"
+            }
+            sections.append(header)
+
+            if !obs.appRules.isEmpty {
+                let bullets = obs.appRules.map { "- \($0)" }.joined(separator: "\n")
+                sections.append("App rules:\n\(bullets)")
+            }
+
+            if let tableID = obs.tableID, let app = obs.appName {
+                let appKey = obs.bundleID ?? app
+                if appKey == lastAXAppKey, let prevID = lastAXTableID, !lastAXElements.isEmpty {
+                    let delta = ElementOrdering.formatPromptDelta(
+                        previousTableID: prevID,
+                        previousElements: lastAXElements,
+                        newTableID: tableID,
+                        appName: app,
+                        bundleID: obs.bundleID,
+                        newElements: obs.elements,
+                        truncated: obs.truncated
+                    )
+                    sections.append(delta)
+                } else {
+                    let full = ElementOrdering.formatPromptTable(
+                        tableID: tableID,
+                        appName: app,
+                        bundleID: obs.bundleID,
+                        elements: obs.elements,
+                        truncated: obs.truncated
+                    )
+                    sections.append(full)
+                }
+                lastAXAppKey = appKey
+                lastAXTableID = tableID
+                lastAXElements = obs.elements
+            }
+        }
+
+        sections.append("User: \(userText)")
+        let msg = ChatMessage.userText(sections.joined(separator: "\n\n"))
+        messages.append(msg)
+        return msg
+    }
+
+    /// Appends an assistant response to Zone 2.
+    /// IMPORTANT: Strips pre-tool narration (`content: nil`) whenever `toolCalls` is non-empty,
+    /// before it enters history, preventing in-context narration drift without mutating past turns.
+    @discardableResult
+    public mutating func appendAssistant(content: String?, toolCalls: [ToolCall]) -> ChatMessage {
+        let sanitizedContent: String? = toolCalls.isEmpty ? content : nil
+        let msg = ChatMessage.assistant(content: sanitizedContent, toolCalls: toolCalls)
+        messages.append(msg)
+        return msg
+    }
+
+    @discardableResult
+    public mutating func appendToolResult(callID: String, name: String, jsonOutput: String) -> ChatMessage {
+        let msg = ChatMessage.tool(callID: callID, name: name, content: jsonOutput)
+        messages.append(msg)
+        return msg
+    }
+
+    /// Updates the AX diff baseline after an explicit `get_ax_elements` or `stale_target` refresh.
+    public mutating func recordAXBaseline(appName: String, bundleID: String?, tableID: String, elements: [AXElementInfo]) {
+        lastAXAppKey = bundleID ?? appName
+        lastAXTableID = tableID
+        lastAXElements = elements
+    }
+
+    private static func formatMinuteTimestamp(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: date)
+    }
+}

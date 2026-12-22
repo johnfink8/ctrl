@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CtrlAgent
 import CtrlCore
 import CtrlInference
 import CtrlSystem
@@ -23,6 +24,12 @@ struct CtrlCLI {
                 try runAX(rest)
             case "snap":
                 try await runSnap(rest)
+            case "ask":
+                try await runAsk(rest)
+            case "trace":
+                try runTrace(rest)
+            case "eval":
+                try await runEval(rest)
             case "-h", "--help", "help":
                 printUsage()
             default:
@@ -44,13 +51,17 @@ struct CtrlCLI {
           ctrl probe [--url <base>] [--model <id>] [--thinking]
           ctrl ax    [--app <name>] [--limit <n>] [--json]
           ctrl snap  [--scope window|display] [--app <name>] [--max-edge <px>] [--out <file.jpg>]
+          ctrl ask   [--dry-run | --live] [--url <base>] [--model <id>] [--no-ax] "<prompt>"
+          ctrl trace list [--limit <n>] | show <trace_id>
+          ctrl eval  [--url <base>] [--model <id>]
         """)
     }
 
     // MARK: - ctrl probe
 
     static func runProbe(_ args: [String]) async throws {
-        let urlString = optionValue("--url", in: args) ?? Ctrl.defaultServerURL.absoluteString
+        let config = CtrlConfigStore().load()
+        let urlString = optionValue("--url", in: args) ?? config.serverBaseURL.absoluteString
         guard let baseURL = URL(string: urlString) else {
             throw InferenceError.invalidURL(urlString)
         }
@@ -82,52 +93,37 @@ struct CtrlCLI {
         }
 
         let modelID = requestedModel
-            ?? models.first(where: { $0.id == Ctrl.defaultModelID })?.id
+            ?? models.first(where: { $0.id == config.modelID })?.id
             ?? models.first(where: { $0.status == "loaded" })?.id
             ?? models.first?.id
-            ?? Ctrl.defaultModelID
+            ?? config.modelID
 
-        // Load prompts/system.md if present in repo/cwd, else use a minimal probe system prompt.
-        let systemPrompt = loadSystemPrompt() ?? "You are ctrl, a fast macOS desktop assistant. Be terse."
-        let probeTools: [ToolDefinition] = [
-            ToolDefinition(
-                name: "open_app",
-                description: "Launch or focus a macOS application.",
-                parameters: [
-                    "type": "object",
-                    "properties": [
-                        "app": ["type": "string", "description": "Application name or bundle id"],
-                    ],
-                    "required": ["app"],
-                ]
-            ),
-        ]
+        let systemPrompt = try PromptLoader.load("system.md")
+        let probeTools = ToolRegistry.tier1Tools
 
-        // Create a stable session prefix (~250+ tokens) so sfnx KV cache hits cleanly on turn 2.
         let sessionProfile = """
         User profile:
         - Preferred terminal: Ghostty
         - Primary repo: ~/projects/ctrl
         - Inference server: infer (192.168.1.31:8080/v1) running sfnx with qwen4-35b-a3b
-        - Safety policy: Always confirm before sending emails/messages or deleting files.
         """
         let sysMsg = ChatMessage.system(systemPrompt + "\n\n" + sessionProfile)
-        let opts = ChatRequestOptions(model: modelID, enableThinking: thinking, maxTokens: 64, timeoutSeconds: 20)
+        let opts = ChatRequestOptions(model: modelID, enableThinking: thinking, maxTokens: 64, temperature: 0.0, timeoutSeconds: 20)
 
         print("\n=== Live Prefix KV-Cache Probe (model=\(modelID), enable_thinking=\(thinking)) ===")
         let turn1Messages: [ChatMessage] = [
             sysMsg,
-            .userText("Reply with exactly the single word: READY"),
+            .userText(ThreadSession.warmupPrompt),
         ]
         let r1 = try await client.chat(messages: turn1Messages, tools: probeTools, options: opts)
-        printTurn("Turn 1 (cold)", r1)
+        printTurn("Turn 1 (cold root)", r1)
 
         let turn2Messages: [ChatMessage] = turn1Messages + [
             .assistant(content: r1.toolCalls.isEmpty ? r1.content : nil, toolCalls: r1.toolCalls),
             .userText("Open my preferred terminal."),
         ]
         let r2 = try await client.chat(messages: turn2Messages, tools: probeTools, options: opts)
-        printTurn("Turn 2 (warm)", r2)
+        printTurn("Turn 2 (warm ext) ", r2)
 
         CtrlLogger.shared.info(
             "probe",
@@ -148,7 +144,7 @@ struct CtrlCLI {
 
     static func runAX(_ args: [String]) throws {
         guard AXPermission.trusted else {
-            fputs("ERROR: Accessibility permission not granted. Enable your terminal in System Settings > Privacy & Security > Accessibility.\n", stderr)
+            fputs("ERROR: Accessibility permission not granted. Enable your terminal or Ctrl.app in System Settings > Privacy & Security > Accessibility.\n", stderr)
             exit(1)
         }
         let appName = optionValue("--app", in: args)
@@ -242,23 +238,170 @@ struct CtrlCLI {
         }
     }
 
-    // MARK: - Helpers
+    // MARK: - ctrl ask
+
+    static func runAsk(_ args: [String]) async throws {
+        var config = CtrlConfigStore().load()
+        if let rawURL = optionValue("--url", in: args) {
+            guard let u = URL(string: rawURL) else { throw InferenceError.invalidURL(rawURL) }
+            config.serverBaseURL = u
+        }
+        if let model = optionValue("--model", in: args) {
+            config.modelID = model
+        }
+        let live = args.contains("--live")
+        let dryRun = !live
+        let captureAX = !args.contains("--no-ax")
+
+        let promptWords = positionalArgs(in: args, valueFlags: ["--url", "--model"])
+        let userText = promptWords.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !userText.isEmpty else {
+            fputs("ERROR: ctrl ask requires a prompt string.\n", stderr)
+            exit(2)
+        }
+
+        let systemPrompt = try PromptLoader.load("system.md")
+        let store = try CtrlStore()
+        let client = SfnxClient(baseURL: config.serverBaseURL)
+        let env = LiveDesktopEnvironment(dryRun: dryRun)
+        let coordinator = try TurnCoordinator(
+            inference: client,
+            environment: env,
+            store: store,
+            config: config,
+            systemPrompt: systemPrompt,
+            inventory: SystemInventory.capture()
+        )
+
+        let result = await coordinator.runTurn(
+            userText: userText,
+            captureAX: captureAX,
+            confirmationHandler: { summary, risk, source in
+                if dryRun {
+                    return .deferred
+                }
+                fputs("\n[CONFIRMATION REQUIRED (\(source) / \(risk.rawValue))]: \(summary)\nAllow? [y/N]: ", stderr)
+                if let line = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   line == "y" || line == "yes" {
+                    return .approved
+                }
+                return .denied(reason: "User declined in CLI")
+            },
+            onEvent: { event in
+                switch event {
+                case .toolStarted(let name, let rawArgs):
+                    fputs("  → \(name)(\(rawArgs))\n", stderr)
+                case .toolFinished(let name, let ok, let detail):
+                    fputs("    [\(ok ? "OK" : "ERR")] \(name): \(detail)\n", stderr)
+                case .confirmationRequired(let summary, let risk, let source):
+                    fputs("  ! [GATE \(source)/\(risk.rawValue)] \(summary)\n", stderr)
+                default:
+                    break
+                }
+            }
+        )
+
+        if !result.answerText.isEmpty {
+            print(result.answerText)
+        }
+        let ttftStr = result.firstTTFTMs.map { String(format: "%.1fms", $0) } ?? "n/a"
+        let hitPct = result.promptTokens > 0 ? String(format: "%.1f%%", Double(result.cachedTokens) / Double(result.promptTokens) * 100) : "0.0%"
+        fputs("\n[trace=\(result.traceID) mode=\(dryRun ? "dry-run" : "live") status=\(result.status.rawValue) steps=\(result.steps) tools=\(result.toolInvocations.count) ttft=\(ttftStr) total=\(result.totalMs)ms cached=\(result.cachedTokens)/\(result.promptTokens) (\(hitPct))]\n", stderr)
+        if let err = result.error {
+            fputs("ERROR: \(err)\n", stderr)
+            exit(1)
+        }
+    }
+
+    // MARK: - ctrl trace
+
+    static func runTrace(_ args: [String]) throws {
+        let store = try CtrlStore()
+        let sub = args.first ?? "list"
+        switch sub {
+        case "list":
+            let limit = optionValue("--limit", in: args).flatMap(Int.init) ?? 20
+            let traces = try store.listTraces(limit: limit)
+            if traces.isEmpty {
+                print("No traces recorded yet.")
+                return
+            }
+            for t in traces {
+                let ttft = t.ttftMs.map { String(format: "%.0fms", $0) } ?? "-"
+                print("\(t.id)  [\(t.status)]  ttft=\(ttft)  total=\(String(format: "%.0fms", t.totalMs))  tools=\(t.toolCallsCount)  cached=\(t.cachedTokens)/\(t.promptTokens)  \"\(t.userText.prefix(60))\"")
+            }
+        case "show":
+            guard args.count >= 2 else {
+                fputs("USAGE: ctrl trace show <trace_id>\n", stderr)
+                exit(2)
+            }
+            guard let t = try store.loadTrace(id: args[1]) else {
+                fputs("Trace '\(args[1])' not found.\n", stderr)
+                exit(1)
+            }
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            let data = try enc.encode(t)
+            print(String(decoding: data, as: UTF8.self))
+        default:
+            fputs("USAGE: ctrl trace list [--limit <n>] | show <trace_id>\n", stderr)
+            exit(2)
+        }
+    }
+
+    // MARK: - ctrl eval
+
+    static func runEval(_ args: [String]) async throws {
+        var config = CtrlConfigStore().load()
+        if let rawURL = optionValue("--url", in: args) {
+            guard let u = URL(string: rawURL) else { throw InferenceError.invalidURL(rawURL) }
+            config.serverBaseURL = u
+        }
+        if let model = optionValue("--model", in: args) {
+            config.modelID = model
+        }
+        let systemPrompt = try PromptLoader.load("system.md")
+        let client = SfnxClient(baseURL: config.serverBaseURL)
+
+        print("=== Phase 1 Smoke Eval Suite (\(config.modelID) @ \(config.serverBaseURL.absoluteString)) ===")
+        let results = try await Phase1EvalSuite.run(inference: client, config: config, systemPrompt: systemPrompt)
+        var passed = 0
+        for r in results {
+            if r.passed { passed += 1 }
+            let ttft = r.ttftMs.map { String(format: "%6.1fms", $0) } ?? "     n/a"
+            let tot = String(format: "%6.1fms", r.totalMs)
+            let pct = r.promptTokens > 0 ? String(format: "%5.1f%%", Double(r.cachedTokens) / Double(r.promptTokens) * 100) : "  0.0%"
+            print("  [\(r.passed ? "PASS" : "FAIL")] \(r.id.padding(toLength: 26, withPad: " ", startingAt: 0)) TTFT=\(ttft) total=\(tot) cache=\(pct) | \(r.detail)")
+        }
+        print("\nOverall: \(passed)/\(results.count) passed")
+        if passed < results.count {
+            exit(1)
+        }
+    }
+
+    // MARK: - CLI Arg Helpers
 
     private static func optionValue(_ flag: String, in args: [String]) -> String? {
         guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
         return args[idx + 1]
     }
 
-    private static func loadSystemPrompt() -> String? {
-        let candidates = [
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("prompts/system.md"),
-            URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("prompts/system.md"),
-        ]
-        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
-            if let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
-                return text
+    private static func positionalArgs(in args: [String], valueFlags: Set<String>) -> [String] {
+        var out: [String] = []
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            if valueFlags.contains(a) {
+                i += 2
+                continue
             }
+            if a.hasPrefix("--") {
+                i += 1
+                continue
+            }
+            out.append(a)
+            i += 1
         }
-        return nil
+        return out
     }
 }
