@@ -1,0 +1,256 @@
+import AppKit
+import ApplicationServices
+import CtrlCore
+
+/// Thin, fail-soft wrapper over macOS `AXUIElement`.
+public struct AXNode: CustomStringConvertible, @unchecked Sendable {
+    public let element: AXUIElement
+
+    public init(_ element: AXUIElement) {
+        self.element = element
+    }
+
+    public static func application(pid: pid_t, timeout: Float = 0.1) -> AXNode {
+        let el = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(el, timeout)
+        return AXNode(el)
+    }
+
+    public static var systemWide: AXNode {
+        AXNode(AXUIElementCreateSystemWide())
+    }
+
+    public func setMessagingTimeout(_ seconds: Float) {
+        AXUIElementSetMessagingTimeout(element, seconds)
+    }
+
+    public func attr(_ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+        return err == .success ? value : nil
+    }
+
+    public func string(_ name: String) -> String? {
+        guard let v = attr(name) else { return nil }
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    public var role: String { string(kAXRoleAttribute) ?? "" }
+    public var subrole: String { string(kAXSubroleAttribute) ?? "" }
+    public var title: String { string(kAXTitleAttribute) ?? "" }
+    public var identifier: String { string(kAXIdentifierAttribute) ?? "" }
+    public var label: String { string(kAXDescriptionAttribute) ?? "" }
+    public var value: String? { string(kAXValueAttribute) }
+    public var enabled: Bool { (attr(kAXEnabledAttribute) as? Bool) ?? true }
+
+    public var pid: pid_t {
+        var p: pid_t = 0
+        AXUIElementGetPid(element, &p)
+        return p
+    }
+
+    public var children: [AXNode] {
+        guard let arr = attr(kAXChildrenAttribute) as? [AXUIElement] else { return [] }
+        return arr.map(AXNode.init)
+    }
+
+    public var parent: AXNode? {
+        guard let v = attr(kAXParentAttribute), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+        return AXNode(v as! AXUIElement)
+    }
+
+    public var focused: AXNode? {
+        guard let v = attr(kAXFocusedUIElementAttribute), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+        return AXNode(v as! AXUIElement)
+    }
+
+    public var windows: [AXNode] {
+        guard let arr = attr(kAXWindowsAttribute) as? [AXUIElement] else { return [] }
+        return arr.map(AXNode.init)
+    }
+
+    public func node(_ name: String) -> AXNode? {
+        guard let v = attr(name), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+        return AXNode(v as! AXUIElement)
+    }
+
+    /// Every reachable window (handles apps whose `AXWindows` is empty across Spaces).
+    public var allWindows: [AXNode] {
+        var out = windows
+        let extra = [
+            node(kAXMainWindowAttribute),
+            node(kAXFocusedWindowAttribute),
+            focused?.node(kAXWindowAttribute),
+            focused.flatMap { $0.role == "AXWindow" ? $0 : nil },
+        ]
+        for case let w? in extra where !out.contains(where: { CFEqual($0.element, w.element) }) {
+            out.append(w)
+        }
+        for c in children where c.role == "AXWindow" && !out.contains(where: { CFEqual($0.element, c.element) }) {
+            out.append(c)
+        }
+        return out
+    }
+
+    /// Frame in Quartz global points (top-left origin).
+    public var frame: CGRect? {
+        guard let p = attr(kAXPositionAttribute), let s = attr(kAXSizeAttribute) else { return nil }
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        guard CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+        AXValueGetValue(p as! AXValue, .cgPoint, &point)
+        AXValueGetValue(s as! AXValue, .cgSize, &size)
+        return CGRect(origin: point, size: size)
+    }
+
+    public var actions: [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success, let arr = names as? [String] else { return [] }
+        return arr
+    }
+
+    public func isSettable(_ name: String) -> Bool {
+        var settable = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(element, name as CFString, &settable) == .success && settable.boolValue
+    }
+
+    @discardableResult
+    public func perform(_ action: String) -> Bool {
+        AXUIElementPerformAction(element, action as CFString) == .success
+    }
+
+    @discardableResult
+    public func set(_ name: String, _ value: CFTypeRef) -> Bool {
+        AXUIElementSetAttributeValue(element, name as CFString, value) == .success
+    }
+
+    public func element(at point: CGPoint) -> AXNode? {
+        var out: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(element, Float(point.x), Float(point.y), &out) == .success,
+              let e = out else { return nil }
+        return AXNode(e)
+    }
+
+    public func elementOrDeepest(at p: CGPoint) -> AXNode? {
+        let hit = element(at: p).flatMap { h -> AXNode? in
+            guard h.role != "AXApplication" else { return h }
+            return (h.frame?.contains(p) ?? false) ? h : nil
+        }
+        let containers: Set<String> = ["AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea"]
+        if let h = hit, !containers.contains(h.role) { return h }
+        var best: (AXNode, CGFloat)?
+        let roots = hit.map { $0.role == "AXApplication" ? allWindows : [$0] } ?? allWindows
+        var stack = roots.filter { $0.frame?.contains(p) ?? false }
+        var seen = 0
+        while let n = stack.popLast(), seen < 3000 {
+            seen += 1
+            guard let f = n.frame, f.contains(p) else { continue }
+            let area = f.width * f.height
+            if best == nil || area <= best!.1 { best = (n, area) }
+            stack.append(contentsOf: n.children)
+        }
+        return best?.0
+    }
+
+    public static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+    public static let pressRoles: Set<String> = [
+        "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton",
+        "AXLink", "AXDisclosureTriangle", "AXMenuBarItem", "AXTab",
+    ]
+
+    public var isText: Bool { Self.textRoles.contains(role) }
+    public var isPressable: Bool { Self.pressRoles.contains(role) || (actions.contains(kAXPressAction) && role != "AXWindow") }
+    public var isSecure: Bool { ElementContext.isSecure(role: role, subrole: subrole) }
+
+    public var summary: [String: String] {
+        var d = ["role": role]
+        if !title.isEmpty { d["title"] = title }
+        if !identifier.isEmpty { d["id"] = identifier }
+        if !label.isEmpty { d["label"] = label }
+        if !isSecure, let v = value, !v.isEmpty { d["value"] = String(v.prefix(200)) }
+        return d
+    }
+
+    public var description: String {
+        let name = [title, label, identifier].first(where: { !$0.isEmpty }) ?? ""
+        return "\(role)\(name.isEmpty ? "" : " '\(name)'")\(value.map { " value='\($0.prefix(60))'" } ?? "")"
+    }
+}
+
+extension AXNode: ContextNode {}
+
+public enum AXPermission {
+    public static var trusted: Bool { AXIsProcessTrusted() }
+
+    public static func check(prompt: Bool) -> Bool {
+        let key = "AXTrustedCheckOptionPrompt"
+        return AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary)
+    }
+}
+
+/// Finding running apps and on-screen windows.
+public enum Apps {
+    public static func find(_ nameOrBundle: String) -> NSRunningApplication? {
+        let q = nameOrBundle.lowercased()
+        let apps = NSWorkspace.shared.runningApplications
+        return apps.first { $0.bundleIdentifier?.lowercased() == q }
+            ?? apps.first { $0.localizedName?.lowercased() == q }
+            ?? apps.first { $0.executableURL?.lastPathComponent.lowercased() == q }
+    }
+
+    public static var frontmost: NSRunningApplication? {
+        NSWorkspace.shared.frontmostApplication
+    }
+
+    /// On-screen normal windows (layer 0) for a given PID, in Quartz global points.
+    public static func windowBounds(pid: pid_t) -> [(x: Double, y: Double, w: Double, h: Double)] {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return info.compactMap { w in
+            guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (w[kCGWindowLayer as String] as? Int) == 0,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return nil }
+            return (Double(b["X"] ?? 0), Double(b["Y"] ?? 0), Double(b["Width"] ?? 0), Double(b["Height"] ?? 0))
+        }
+    }
+
+    /// All on-screen windows front-to-back as `StackedWindow`s for click-safety checks.
+    public static func windowStack(targetPID: pid_t, excludingOwnPID own: pid_t = ProcessInfo.processInfo.processIdentifier) -> [StackedWindow] {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var out: [StackedWindow] = []
+        for w in info {
+            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0 { continue }
+            let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+            if owner == own { continue }
+            out.append(StackedWindow(
+                x: Double(b["X"] ?? 0),
+                y: Double(b["Y"] ?? 0),
+                w: Double(b["Width"] ?? 0),
+                h: Double(b["Height"] ?? 0),
+                isTarget: owner == targetPID,
+                owner: w[kCGWindowOwnerName as String] as? String
+            ))
+        }
+        return out
+    }
+
+    public static func pidAt(_ p: CGPoint, excluding: Set<pid_t> = []) -> pid_t? {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for w in info {
+            guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
+                  let pid = w[kCGWindowOwnerPID as String] as? pid_t, !excluding.contains(pid),
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            if r.contains(p) { return pid }
+        }
+        return nil
+    }
+}

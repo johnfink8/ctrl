@@ -1,0 +1,405 @@
+import AppKit
+import ApplicationServices
+import CtrlCore
+import Foundation
+
+/// Structured outcome returned by every direct `DesktopExecutor` action.
+public struct ToolExecutionResult: Equatable, Sendable {
+    public var ok: Bool
+    /// Machine-readable error code when `!ok` (e.g. `"stale_target"`, `"refused_chord"`, `"open_not_found"`).
+    public var errorCode: String?
+    /// Human/model-readable detail string.
+    public var detail: String
+    /// Mechanism used (`"ax-press"`, `"ax-set-value"`, `"hid-events"`, `"nsworkspace"`, `"dry-run"`, etc.).
+    public var via: String
+    /// Structured metadata for tool output / tracing.
+    public var data: [String: String]
+    /// Planned OS events (populated even in dry-run for verification).
+    public var planned: [OSEvent]
+
+    public init(
+        ok: Bool,
+        errorCode: String? = nil,
+        detail: String,
+        via: String,
+        data: [String: String] = [:],
+        planned: [OSEvent] = []
+    ) {
+        self.ok = ok
+        self.errorCode = errorCode
+        self.detail = detail
+        self.via = via
+        self.data = data
+        self.planned = planned
+    }
+}
+
+/// Direct, typed macOS action executor. Replaces the old line-DSL executor with strongly-typed
+/// methods that verify AX element freshness before acting and track held keys for safe release.
+public final class DesktopExecutor: @unchecked Sendable {
+    public let dryRun: Bool
+    public let poster: EventPoster
+    public private(set) var held = HeldState()
+    private let lock = NSLock()
+    private let injected = InjectedInput.shared
+
+    public init(dryRun: Bool = false, poster: EventPoster? = nil) {
+        self.dryRun = dryRun
+        self.poster = poster ?? (dryRun ? RecordingPoster() : CGEventPoster())
+    }
+
+    // MARK: - AX Actions
+
+    /// Press a previously listed AX element after verifying it has not shifted or vanished.
+    public func axPress(entry: ElementEntry<AXNode>) -> ToolExecutionResult {
+        if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
+            return ToolExecutionResult(
+                ok: false,
+                errorCode: "stale_target",
+                detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)",
+                via: "none"
+            )
+        }
+        if dryRun {
+            return ToolExecutionResult(
+                ok: true,
+                detail: "Dry-run: would ax_press #\(entry.info.n ?? 0) \(entry.info.role) '\(entry.info.displayName)'",
+                via: "dry-run",
+                data: entry.ref.summary
+            )
+        }
+        injected.begin()
+        defer { injected.end() }
+
+        if entry.ref.perform(kAXPressAction) {
+            return ToolExecutionResult(
+                ok: true,
+                detail: "Pressed #\(entry.info.n ?? 0) '\(entry.info.displayName)'",
+                via: "ax-press",
+                data: entry.ref.summary
+            )
+        }
+        // Fallback: click element center if AXPress unsupported on an otherwise actionable element.
+        if let center = entry.snapshot.center {
+            let events = EventPlanner.clickGlobal(x: center.x, y: center.y)
+            do {
+                try postAll(events, to: .system)
+                return ToolExecutionResult(
+                    ok: true,
+                    detail: "Clicked center of #\(entry.info.n ?? 0) '\(entry.info.displayName)' (AXPress unsupported)",
+                    via: "hid-events",
+                    data: entry.ref.summary,
+                    planned: events
+                )
+            } catch {
+                return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: "hid-events", planned: events)
+            }
+        }
+        return ToolExecutionResult(ok: false, errorCode: "ax_press_failed", detail: "AXPress failed and element has no center", via: "none")
+    }
+
+    /// Set text in an AX text field (verifying freshness first), optionally submitting with Return.
+    public func axSetValue(entry: ElementEntry<AXNode>, text: String, submit: Bool = false) -> ToolExecutionResult {
+        if entry.ref.isSecure {
+            return ToolExecutionResult(
+                ok: false,
+                errorCode: "secure_field_refused",
+                detail: "Refused to read or write password/secure text field",
+                via: "none"
+            )
+        }
+        if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
+            return ToolExecutionResult(
+                ok: false,
+                errorCode: "stale_target",
+                detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)",
+                via: "none"
+            )
+        }
+        if dryRun {
+            return ToolExecutionResult(
+                ok: true,
+                detail: "Dry-run: would set #\(entry.info.n ?? 0) to \"\(text)\"\(submit ? " and submit" : "")",
+                via: "dry-run",
+                data: entry.ref.summary
+            )
+        }
+        injected.begin()
+        defer { injected.end() }
+
+        _ = entry.ref.set(kAXFocusedAttribute, kCFBooleanTrue)
+
+        var wrote = false
+        var via = "ax-set-value"
+        if entry.ref.isSettable(kAXValueAttribute), entry.ref.set(kAXValueAttribute, text as CFString) {
+            wrote = verifyValueSet(node: entry.ref, expected: text)
+        }
+        if !wrote, entry.ref.isSettable(kAXSelectedTextAttribute), entry.ref.set(kAXSelectedTextAttribute, text as CFString) {
+            wrote = true
+            via = "ax-selected-text"
+        }
+        if !wrote {
+            // Fallback: focus via click + unicode typing
+            if let center = entry.snapshot.center {
+                let events = EventPlanner.clickGlobal(x: center.x, y: center.y) + EventPlanner.typeUnicode(text)
+                do {
+                    try postAll(events, to: .system)
+                    wrote = true
+                    via = "hid-type-fallback"
+                } catch {
+                    return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: "hid-events", planned: events)
+                }
+            }
+        }
+        guard wrote else {
+            return ToolExecutionResult(ok: false, errorCode: "ax_set_value_failed", detail: "Could not set value on #\(entry.info.n ?? 0)", via: "none")
+        }
+
+        if submit {
+            if !entry.ref.perform(kAXConfirmAction) {
+                let ret = EventPlanner.pressKeys(["return"])
+                try? postAll(ret, to: .system)
+            }
+        }
+        return ToolExecutionResult(
+            ok: true,
+            detail: "Set #\(entry.info.n ?? 0) to \"\(text)\"\(submit ? " and submitted" : "")",
+            via: via,
+            data: entry.ref.summary
+        )
+    }
+
+    private func verifyValueSet(node: AXNode, expected: String) -> Bool {
+        let normExpected = expected.replacingOccurrences(of: "\r\n", with: "\n")
+        for attempt in 0..<15 {
+            if let cur = node.value,
+               cur.replacingOccurrences(of: "\r\n", with: "\n").contains(normExpected) {
+                return true
+            }
+            if attempt < 14 { usleep(10_000) }
+        }
+        return false
+    }
+
+    // MARK: - Visual / Pointer Actions (`norm1000`)
+
+    public func clickNorm1000(
+        nx: Double,
+        ny: Double,
+        button: MouseButton = .left,
+        count: Int = 1,
+        mapping: Mapping
+    ) -> ToolExecutionResult {
+        let pt = mapping.norm1000ToGlobal(nx, ny)
+        let events = EventPlanner.clickGlobal(x: pt.x, y: pt.y, button: button, count: count, held: currentHeld)
+        return runEvents(events, label: "click(\(Int(nx)),\(Int(ny)) -> \(pt.x),\(pt.y))")
+    }
+
+    public func scrollNorm1000(
+        nx: Double,
+        ny: Double,
+        dxPx: Int,
+        dyPx: Int,
+        mapping: Mapping
+    ) -> ToolExecutionResult {
+        let pt = mapping.norm1000ToGlobal(nx, ny)
+        let events = EventPlanner.scrollGlobal(x: pt.x, y: pt.y, dxPx: dxPx, dyPx: dyPx, held: currentHeld)
+        return runEvents(events, label: "scroll(\(Int(nx)),\(Int(ny)) dx=\(dxPx) dy=\(dyPx))")
+    }
+
+    public func dragNorm1000(
+        from: (nx: Double, ny: Double),
+        to: (nx: Double, ny: Double),
+        mapping: Mapping
+    ) -> ToolExecutionResult {
+        let a = mapping.norm1000ToGlobal(from.nx, from.ny)
+        let b = mapping.norm1000ToGlobal(to.nx, to.ny)
+        let events = EventPlanner.dragGlobal(from: a, to: b, held: currentHeld)
+        return runEvents(events, label: "drag(\(Int(from.nx)),\(Int(from.ny)) -> \(Int(to.nx)),\(Int(to.ny)))")
+    }
+
+    // MARK: - Keyboard Actions
+
+    public func keyChord(_ combo: String) -> ToolExecutionResult {
+        guard let keys = Keys.parseCombo(combo) else {
+            return ToolExecutionResult(ok: false, errorCode: "invalid_key_chord", detail: "Unknown key chord: '\(combo)'", via: "none")
+        }
+        if Keys.isRefusedSessionChord(currentHeld.keys + keys) {
+            return ToolExecutionResult(
+                ok: false,
+                errorCode: "refused_chord",
+                detail: "Refused system session chord (lock / log out / Force Quit): '\(combo)'",
+                via: "none"
+            )
+        }
+        let events = EventPlanner.pressKeys(keys, held: currentHeld)
+        return runEvents(events, label: "key_chord(\(combo))")
+    }
+
+    public func typeText(_ text: String) -> ToolExecutionResult {
+        let events = EventPlanner.typeUnicode(text, held: currentHeld)
+        return runEvents(events, label: "type_text(\(text.count) chars)")
+    }
+
+    // MARK: - OS-Native App / URL / Clipboard
+
+    public func openApp(_ name: String, activate: Bool = true) -> ToolExecutionResult {
+        let fm = FileManager.default
+        let isFolder: (String) -> Bool = { p in
+            var dir: ObjCBool = false
+            return fm.fileExists(atPath: p, isDirectory: &dir) && dir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: p)
+        }
+        let target: OpenTarget? =
+            OpenTarget.resolve(
+                name,
+                home: fm.homeDirectoryForCurrentUser.path,
+                isFolder: isFolder,
+                list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }
+            )
+            ?? (!name.hasPrefix("/") && !name.hasPrefix("~") ? Apps.find(name)?.bundleURL.map { .app(path: $0.path) } : nil)
+            ?? ApplicationNames.installed(name)
+
+        guard let target else {
+            return ToolExecutionResult(ok: false, errorCode: "open_not_found", detail: "Could not find app or folder '\(name)'", via: "none")
+        }
+        if dryRun {
+            return ToolExecutionResult(ok: true, detail: "Dry-run: would open \(target)", via: "dry-run")
+        }
+        return launchTarget(target, activate: activate)
+    }
+
+    public func openURL(_ rawURL: String, activate: Bool = true) -> ToolExecutionResult {
+        let url: URL
+        do {
+            guard let parsed = try OpenTarget.linkURL(rawURL) else {
+                return ToolExecutionResult(ok: false, errorCode: "open_invalid_url", detail: "URL must start with http:, https:, or mailto:", via: "none")
+            }
+            url = parsed
+        } catch let e as OpenTarget.LinkError {
+            return ToolExecutionResult(ok: false, errorCode: e.rawValue, detail: "Refused URL '\(rawURL)': \(e.rawValue)", via: "none")
+        } catch {
+            return ToolExecutionResult(ok: false, errorCode: "open_invalid_url", detail: "\(error)", via: "none")
+        }
+        if dryRun {
+            return ToolExecutionResult(ok: true, detail: "Dry-run: would open URL \(url.absoluteString)", via: "dry-run")
+        }
+        return launchTarget(.link(url: url), activate: activate)
+    }
+
+    public func readClipboard() -> ToolExecutionResult {
+        let text = NSPasteboard.general.string(forType: .string) ?? ""
+        return ToolExecutionResult(ok: true, detail: "Read \(text.count) chars from clipboard", via: "nspasteboard", data: ["text": text])
+    }
+
+    public func setClipboard(_ text: String) -> ToolExecutionResult {
+        if dryRun {
+            return ToolExecutionResult(ok: true, detail: "Dry-run: would write \(text.count) chars to clipboard", via: "dry-run")
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let ok = pb.setString(text, forType: .string)
+        return ToolExecutionResult(
+            ok: ok,
+            errorCode: ok ? nil : "clipboard_write_failed",
+            detail: ok ? "Wrote \(text.count) chars to clipboard" : "Failed to write to clipboard",
+            via: "nspasteboard"
+        )
+    }
+
+    public func releaseAll() {
+        lock.lock()
+        var h = held
+        let evs = EventPlanner.releaseAll(&h)
+        held = h
+        lock.unlock()
+        guard !dryRun else { return }
+        for e in evs {
+            try? poster.post(e, to: .system)
+        }
+    }
+
+    // MARK: - Internals
+
+    private var currentHeld: HeldState {
+        lock.lock()
+        defer { lock.unlock() }
+        return held
+    }
+
+    private func runEvents(_ events: [OSEvent], label: String) -> ToolExecutionResult {
+        if dryRun {
+            for e in events { try? poster.post(e, to: .system) }
+            return ToolExecutionResult(ok: true, detail: "Dry-run: \(label)", via: "dry-run", planned: events)
+        }
+        injected.begin()
+        defer { injected.end() }
+        do {
+            try postAll(events, to: .system)
+            return ToolExecutionResult(ok: true, detail: label, via: "hid-events", planned: events)
+        } catch {
+            return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: "hid-events", planned: events)
+        }
+    }
+
+    private func postAll(_ events: [OSEvent], to target: PostTarget) throws {
+        do {
+            for e in events {
+                try poster.post(e, to: target)
+                lock.lock()
+                switch e.kind {
+                case .keyDown:
+                    if let key = e.key, !held.keys.contains(key) { held.keys.append(key) }
+                case .keyUp:
+                    held.keys.removeAll { $0 == e.key }
+                case .mouseDown:
+                    held.button = e.button
+                case .mouseUp:
+                    held.button = nil
+                default:
+                    break
+                }
+                lock.unlock()
+            }
+        } catch {
+            releaseAll()
+            throw error
+        }
+    }
+
+    private func launchTarget(_ target: OpenTarget, activate: Bool) -> ToolExecutionResult {
+        let ws = NSWorkspace.shared
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = activate
+        let done = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var error: Error? }
+        let box = Box()
+
+        switch target {
+        case .link(let url):
+            ws.open(url, configuration: cfg) { _, e in
+                box.error = e
+                done.signal()
+            }
+        case .app(let path):
+            ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, e in
+                box.error = e
+                done.signal()
+            }
+        case .folder(let path):
+            guard let finder = ws.urlForApplication(withBundleIdentifier: "com.apple.finder") else {
+                return ToolExecutionResult(ok: false, errorCode: "open_failed", detail: "Finder unavailable", via: "nsworkspace")
+            }
+            ws.open([URL(fileURLWithPath: path, isDirectory: true)], withApplicationAt: finder, configuration: cfg) { _, e in
+                box.error = e
+                done.signal()
+            }
+        }
+        if done.wait(timeout: .now() + 5) == .timedOut {
+            return ToolExecutionResult(ok: false, errorCode: "open_timeout", detail: "Timed out opening \(target)", via: "nsworkspace")
+        }
+        if let err = box.error {
+            return ToolExecutionResult(ok: false, errorCode: "open_failed", detail: err.localizedDescription, via: "nsworkspace")
+        }
+        return ToolExecutionResult(ok: true, detail: "Opened \(target)", via: "nsworkspace")
+    }
+}

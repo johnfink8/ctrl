@@ -1,0 +1,185 @@
+import CtrlCore
+import Foundation
+import Testing
+
+@Suite("CtrlCore")
+struct CtrlCoreTests {
+    // MARK: - Mapping & norm1000
+
+    @Test("norm1000 maps accurately to global points and screenshot pixels")
+    func norm1000Mapping() {
+        let display = DisplayGeometry(id: 1, x: 100, y: 50, widthPt: 1440, heightPt: 900, scale: 2.0)
+        let mapping = Mapping(shotW: 1280, shotH: 800, display: display)
+
+        let topLeft = mapping.norm1000ToGlobal(0, 0)
+        #expect(topLeft.x == 100.0)
+        #expect(topLeft.y == 50.0)
+
+        let center = mapping.norm1000ToGlobal(500, 500)
+        #expect(center.x == 820.0)
+        #expect(center.y == 500.0)
+
+        // Matches empirical S5 trial: raw=[909, 23] on 1280x800 -> shot=[1163.52, 18.4]
+        let shot = mapping.norm1000ToShot(909, 23)
+        #expect(abs(shot.x - 1163.52) < 0.01)
+        #expect(abs(shot.y - 18.4) < 0.01)
+
+        // Round-trip global -> norm1000
+        let roundTrip = mapping.globalToNorm1000(center.x, center.y)
+        #expect(roundTrip?.x == 500)
+        #expect(roundTrip?.y == 500)
+        #expect(mapping.globalToNorm1000(0, 0) == nil)
+    }
+
+    @Test("CaptureGeometry.cropRegion clips and pads window bounds")
+    func cropRegion() {
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
+        let crop = CaptureGeometry.cropRegion(
+            windows: [(x: 100, y: 120, w: 800, h: 600)],
+            display: display,
+            pad: 8
+        )
+        #expect(crop == DisplayGeometry(id: 1, x: 92, y: 112, widthPt: 816, heightPt: 616, scale: 2))
+    }
+
+    // MARK: - Defensive JSON Coercion
+
+    @Test("ToolArguments coerces Python-style stringified bools and numbers from qwen4")
+    func defensiveCoercion() throws {
+        let args = ToolArguments([
+            "submit": .string("True"),
+            "dry": .string("False"),
+            "flag1": .int(1),
+            "flag0": .int(0),
+            "element_id": .string("4"),
+            "x": .string("909.5"),
+            "text": .string("V100 FlashAttention"),
+        ])
+
+        #expect(try args.requireBool("submit") == true)
+        #expect(try args.requireBool("dry") == false)
+        #expect(try args.requireBool("flag1") == true)
+        #expect(try args.requireBool("flag0") == false)
+        #expect(try args.requireInt("element_id") == 4)
+        #expect(try args.requireDouble("x") == 909.5)
+        #expect(try args.requireString("text") == "V100 FlashAttention")
+    }
+
+    @Test("ToolArguments rejects invalid types and missing required keys loudly")
+    func coercionRejectsGarbage() {
+        let args = ToolArguments([
+            "submit": .string("maybe"),
+            "element_id": .string("not-a-number"),
+        ])
+
+        #expect(throws: ToolArgError.self) {
+            _ = try args.requireBool("submit")
+        }
+        #expect(throws: ToolArgError.self) {
+            _ = try args.requireInt("element_id")
+        }
+        #expect(throws: ToolArgError.missingRequired("table_id")) {
+            _ = try args.requireString("table_id")
+        }
+    }
+
+    // MARK: - ElementTable, Ordering, Hash & Staleness
+
+    @Test("ElementCheck detects moved, relabeled, or vanished elements")
+    func elementStaleness() {
+        let then = ElementSnapshot(role: "AXButton", name: "Allow", frame: [100, 200, 80, 30], enabled: true, pid: 42)
+        #expect(ElementCheck.changed(then, then) == nil)
+        #expect(ElementCheck.changed(then, ElementSnapshot(role: "AXButton", name: "Allow", frame: [100.8, 200.5, 80, 30], enabled: true, pid: 42)) == nil)
+        #expect(ElementCheck.changed(then, nil) == "element gone")
+        #expect(ElementCheck.changed(then, ElementSnapshot(role: "AXButton", name: "Delete", frame: [100, 200, 80, 30], enabled: true, pid: 42)) == "label changed")
+        #expect(ElementCheck.changed(then, ElementSnapshot(role: "AXButton", name: "Allow", frame: [150, 200, 80, 30], enabled: true, pid: 42)) == "frame changed")
+        #expect(ElementCheck.changed(then, ElementSnapshot(role: "AXButton", name: "Allow", frame: [100, 200, 80, 30], enabled: true, pid: 99)) == "element in another process")
+    }
+
+    @Test("ElementOrdering prioritizes transient sheets/dialogs and produces stable table hashes")
+    func elementOrderingAndHash() {
+        let bg = ElementEntry(
+            info: AXElementInfo(role: "AXButton", title: "Background", x: 10, y: 10, w: 50, h: 20),
+            actionable: true,
+            snapshot: ElementSnapshot(role: "AXButton", name: "Background", frame: [10, 10, 50, 20], enabled: true, pid: 1),
+            ref: "bg"
+        )
+        let sheet = ElementEntry(
+            info: AXElementInfo(role: "AXButton", title: "Allow", x: 300, y: 400, w: 60, h: 24, layer: "sheet"),
+            actionable: true,
+            snapshot: ElementSnapshot(role: "AXButton", name: "Allow", frame: [300, 400, 60, 24], enabled: true, pid: 1),
+            ref: "sheet"
+        )
+
+        let (ordered, cut) = ElementOrdering.numbered([bg, sheet], limit: 10)
+        #expect(!cut)
+        #expect(ordered.count == 2)
+        #expect(ordered[0].info.title == "Allow")
+        #expect(ordered[0].info.n == 1)
+        #expect(ordered[1].info.title == "Background")
+        #expect(ordered[1].info.n == 2)
+
+        let h1 = ElementOrdering.tableHash(of: ordered.map(\.info))
+        let h2 = ElementOrdering.tableHash(of: ordered.map(\.info))
+        #expect(h1 == h2)
+        #expect(h1.count == 16)
+    }
+
+    // MARK: - Keys, EventPlanner & Safety
+
+    @Test("Keys parses combos and refuses macOS session lock/logout chords")
+    func keysAndRefusedChords() {
+        #expect(Keys.parseCombo("cmd+shift+t") == ["cmd", "shift", "t"])
+        #expect(Keys.parseCombo("⌘+Return") == ["cmd", "return"])
+        #expect(Keys.parseCombo("ctrl+cmd+q") == ["control", "cmd", "q"])
+        #expect(Keys.isRefusedSessionChord(["control", "cmd", "q"]))
+        #expect(Keys.isRefusedSessionChord(["rightcmd", "option", "escape"]))
+        #expect(!Keys.isRefusedSessionChord(["cmd", "l"]))
+    }
+
+    @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events")
+    func unicodeChunking() {
+        let text = String(repeating: "a", count: 45)
+        let events = EventPlanner.typeUnicode(text)
+        #expect(events.count == 3)
+        #expect(events[0].text?.utf16.count == 20)
+        #expect(events[1].text?.utf16.count == 20)
+        #expect(events[2].text?.utf16.count == 5)
+    }
+
+    @Test("InputArbiter ignores Ctrl-tagged events, filters Karabiner duplicate flags, and triggers Esc Esc")
+    func inputArbiterRules() {
+        var arbiter = InputArbiter()
+
+        // Own event ignored even while busy
+        let own = ObservedInput(kind: .mouseDown, userData: Ctrl.eventTag, time: 1.0)
+        #expect(arbiter.observe(own, agentBusy: true) == .ignore)
+
+        // Karabiner duplicate flagsChanged ignored
+        let f1 = ObservedInput(kind: .flagsChanged, time: 1.1, flags: 0x100000)
+        let f2 = ObservedInput(kind: .flagsChanged, time: 1.2, flags: 0x100000)
+        #expect(arbiter.observe(f1, agentBusy: true) == .interrupt)
+        #expect(arbiter.observe(f2, agentBusy: true) == .ignore)
+
+        // Esc twice within 1s triggers killAll even if agentBusy is false
+        let esc1 = ObservedInput(kind: .keyDown, keyCode: Keys.escapeKeyCode, time: 2.0)
+        let esc2 = ObservedInput(kind: .keyDown, keyCode: Keys.escapeKeyCode, time: 2.4)
+        #expect(arbiter.observe(esc1, agentBusy: false) == .ignore)
+        #expect(arbiter.observe(esc2, agentBusy: false) == .killAll)
+        #expect(arbiter.killSwitch.stopped)
+    }
+
+    @Test("OpenTarget allows http/https/mailto and refuses dangerous schemes")
+    func openTargetValidation() throws {
+        #expect(try OpenTarget.linkURL("https://example.com/path")?.host == "example.com")
+        #expect(try OpenTarget.linkURL("mailto:test@example.com?subject=Hi") != nil)
+        #expect(try OpenTarget.linkURL("Ghostty") == nil)
+
+        #expect(throws: OpenTarget.LinkError.scheme) {
+            _ = try OpenTarget.linkURL("file:///etc/passwd")
+        }
+        #expect(throws: OpenTarget.LinkError.scheme) {
+            _ = try OpenTarget.linkURL("javascript:alert(1)")
+        }
+    }
+}

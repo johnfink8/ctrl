@@ -1,0 +1,182 @@
+import CryptoKit
+import Foundation
+
+/// What we remember about an AX element when listing it, and re-read right before acting.
+/// Pure value so staleness checks are unit-tested without Accessibility permissions.
+public struct ElementSnapshot: Equatable, Sendable {
+    public var role: String
+    /// Title, description, placeholder, and identifier (not value, so typing doesn't make a field stale).
+    public var name: String
+    /// Frame in Quartz global points: `[x, y, w, h]`.
+    public var frame: [Double]
+    public var enabled: Bool
+    public var pid: Int32
+
+    public init(role: String, name: String, frame: [Double], enabled: Bool, pid: Int32) {
+        self.role = role
+        self.name = name
+        self.frame = frame
+        self.enabled = enabled
+        self.pid = pid
+    }
+
+    public var center: (x: Double, y: Double)? {
+        guard frame.count == 4 else { return nil }
+        return (frame[0] + frame[2] / 2, frame[1] + frame[3] / 2)
+    }
+}
+
+public enum ElementCheck {
+    /// Frames may differ by this much (points) from rounding alone.
+    public static let tolerance = 1.0
+
+    /// Returns `nil` when `now` still matches `then`; otherwise returns the mismatch reason (`stale_target`).
+    public static func changed(_ then: ElementSnapshot, _ now: ElementSnapshot?) -> String? {
+        guard let now else { return "element gone" }
+        if now.pid != then.pid { return "element in another process" }
+        if now.role != then.role { return "role changed" }
+        if now.name != then.name { return "label changed" }
+        guard now.frame.count == 4, then.frame.count == 4 else { return "frame unknown" }
+        for i in 0..<4 where abs(now.frame[i] - then.frame[i]) > tolerance {
+            return "frame changed"
+        }
+        return nil
+    }
+}
+
+/// One listed element: prompt info, actionability, staleness snapshot, and OS handle (`Ref`).
+public struct ElementEntry<Ref> {
+    public var info: AXElementInfo
+    public var actionable: Bool
+    public var snapshot: ElementSnapshot
+    public var ref: Ref
+
+    public init(info: AXElementInfo, actionable: Bool, snapshot: ElementSnapshot, ref: Ref) {
+        self.info = info
+        self.actionable = actionable
+        self.snapshot = snapshot
+        self.ref = ref
+    }
+}
+
+extension ElementEntry: Sendable where Ref: Sendable {}
+
+public enum ElementOrdering {
+    public static let defaultLimit = 120
+
+    /// Transient containers (`menu`, `popover`, `sheet`, `dialog`) come first,
+    /// then enabled actionable controls, disabled actionable controls, then passive text/images,
+    /// each group in top-to-bottom reading order (8 px row bucketing). Numbered `#1..#N`.
+    public static func numbered<Ref>(_ items: [ElementEntry<Ref>], limit: Int = defaultLimit) -> ([ElementEntry<Ref>], Bool) {
+        func group(_ e: ElementEntry<Ref>) -> Int {
+            (e.info.layer == nil ? 3 : 0) + (e.actionable ? (e.snapshot.enabled ? 0 : 1) : 2)
+        }
+        let sorted = items.enumerated().sorted { a, b in
+            let ka = (group(a.element), a.element.info.y / 8, a.element.info.x, a.offset)
+            let kb = (group(b.element), b.element.info.y / 8, b.element.info.x, b.offset)
+            return ka < kb
+        }.map(\.element)
+        var out = Array(sorted.prefix(max(0, limit)))
+        for i in out.indices {
+            out[i].info.n = i + 1
+            out[i].info.enabled = out[i].snapshot.enabled ? nil : false
+        }
+        return (out, items.count > out.count)
+    }
+
+    public static func sameTable<Ref>(_ a: [ElementEntry<Ref>], _ b: [ElementEntry<Ref>]) -> Bool {
+        a.count == b.count && zip(a, b).allSatisfy { $0.info == $1.info }
+    }
+
+    /// Deterministic short SHA-256 hex digest over the canonical encoded `AXElementInfo` list.
+    /// Used in Zone 3 to emit a 1-line `AX unchanged` delta instead of re-sending identical tables.
+    public static func tableHash(of infos: [AXElementInfo]) -> String {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let data = (try? enc.encode(infos)) ?? Data()
+        let digest = SHA256.hash(data: data)
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Compact, token-efficient prompt table representation of numbered AX elements.
+    public static func formatPromptTable(
+        tableID: String,
+        appName: String,
+        bundleID: String?,
+        elements: [AXElementInfo],
+        truncated: Bool
+    ) -> String {
+        var lines: [String] = []
+        let bundlePart = bundleID.map { " (\($0))" } ?? ""
+        let truncPart = truncated ? " [truncated]" : ""
+        lines.append("AX Table \(tableID) — \(appName)\(bundlePart) (\(elements.count) elements)\(truncPart):")
+        for el in elements {
+            let num = el.n.map { "#\($0)" } ?? "#?"
+            var parts: [String] = ["\(num) \(el.role)"]
+            if let layer = el.layer { parts.append("[\(layer)]") }
+            if el.enabled == false { parts.append("[disabled]") }
+            if let title = el.title, !title.isEmpty { parts.append("title=\(quote(title))") }
+            if let label = el.label, !label.isEmpty, label != el.title { parts.append("label=\(quote(label))") }
+            if let ph = el.placeholder, !ph.isEmpty { parts.append("placeholder=\(quote(ph))") }
+            if let val = el.value, !val.isEmpty, val != el.title { parts.append("value=\(quote(val))") }
+            if let help = el.help, !help.isEmpty, help != el.title, help != el.label { parts.append("help=\(quote(help))") }
+            if let anc = el.ancestor, !anc.isEmpty { parts.append("in=\(quote(anc))") }
+            if let dlg = el.dialog, !dlg.isEmpty { parts.append("dialog=\(quote(dlg))") }
+            parts.append("@(\(el.x),\(el.y),\(el.w)x\(el.h))")
+            lines.append(parts.joined(separator: " "))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func quote(_ s: String) -> String {
+        let singleLine = s.replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\"", with: "'")
+        return "\"\(singleLine)\""
+    }
+}
+
+/// Keeps the last `capacity` numbered AX tables so tool calls against recent `table_id`s resolve cleanly.
+public struct ElementTableStore<Ref> {
+    public var capacity: Int
+    public private(set) var order: [String] = []
+    private var tables: [String: [Int: ElementEntry<Ref>]] = [:]
+    private var hashes: [String: String] = [:]
+    private var counter = 0
+
+    public init(capacity: Int = 8) {
+        self.capacity = capacity
+    }
+
+    public mutating func add(_ entries: [ElementEntry<Ref>]) -> (id: String, hash: String) {
+        counter += 1
+        let id = "e\(counter)"
+        var byN: [Int: ElementEntry<Ref>] = [:]
+        for e in entries {
+            if let n = e.info.n { byN[n] = e }
+        }
+        let hash = ElementOrdering.tableHash(of: entries.map(\.info))
+        tables[id] = byN
+        hashes[id] = hash
+        order.append(id)
+        while order.count > capacity {
+            let evicted = order.removeFirst()
+            tables[evicted] = nil
+            hashes[evicted] = nil
+        }
+        return (id, hash)
+    }
+
+    public var latestID: String? { order.last }
+    public var latestHash: String? { order.last.flatMap { hashes[$0] } }
+
+    public func lookup(table: String, n: Int) -> ElementEntry<Ref>? {
+        tables[table]?[n]
+    }
+
+    public mutating func removeAll() {
+        tables.removeAll()
+        hashes.removeAll()
+        order.removeAll()
+    }
+}

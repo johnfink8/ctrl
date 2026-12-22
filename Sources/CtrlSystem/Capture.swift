@@ -1,0 +1,214 @@
+import AppKit
+import CoreImage
+import CoreMedia
+import CtrlCore
+import Foundation
+import ImageIO
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+
+public enum CaptureScope: Equatable, Sendable {
+    /// Crop to the frontmost non-self app's windows (fallback to main display if none).
+    case frontmostWindow
+    /// Crop to a specific running app's windows.
+    case appWindow(pid: pid_t)
+    /// Whole display (nil = main display).
+    case display(CGDirectDisplayID?)
+}
+
+public struct ScreenCaptureResult: Sendable {
+    public var jpeg: Data
+    public var width: Int
+    public var height: Int
+    /// Area shown in Quartz global points (either cropped window bounds or full display).
+    public var region: DisplayGeometry
+    public var cropped: Bool
+    /// Quantized luma SHA-256 hex digest for unchanged-screen image reuse.
+    public var frameHash: String
+    public var redactedFieldCount: Int
+    public var captureMs: Double
+
+    public var mapping: Mapping {
+        Mapping(shotW: width, shotH: height, display: region)
+    }
+}
+
+public enum CaptureError: Error, CustomStringConvertible, Sendable {
+    case noPermission
+    case noDisplay
+    case noAppWindow(pid_t)
+    case captureFailed(String)
+    case jpegEncodeFailed
+
+    public var description: String {
+        switch self {
+        case .noPermission:
+            return "Screen Recording permission is required (System Settings > Privacy & Security > Screen & System Audio Recording)"
+        case .noDisplay:
+            return "No active display available for ScreenCaptureKit"
+        case .noAppWindow(let pid):
+            return "No capturable on-screen window found for pid \(pid)"
+        case .captureFailed(let detail):
+            return "Screen capture failed: \(detail)"
+        case .jpegEncodeFailed:
+            return "Failed to encode captured frame as JPEG"
+        }
+    }
+}
+
+/// On-demand ScreenCaptureKit capturer with active-window cropping, Retina scaling (`maxEdge = 1280`),
+/// `AXSecureTextField` redaction, and luma frame hashing for cached-image reuse.
+public final class ScreenCapturer: @unchecked Sendable {
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
+
+    public init() {}
+
+    public static var hasPermission: Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    public func capture(
+        scope: CaptureScope = .frontmostWindow,
+        maxEdge: Int = 1280,
+        jpegQuality: Double = 0.78,
+        redactSecureFields: Bool = true
+    ) async throws -> ScreenCaptureResult {
+        guard Self.hasPermission else { throw CaptureError.noPermission }
+        let start = DispatchTime.now().uptimeNanoseconds
+
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+
+        var targetPID: pid_t?
+        var requestedDisplayID: CGDirectDisplayID = CGMainDisplayID()
+
+        switch scope {
+        case .frontmostWindow:
+            if let front = Apps.frontmost, front.processIdentifier != ownPID {
+                targetPID = front.processIdentifier
+            }
+        case .appWindow(let pid):
+            targetPID = pid
+        case .display(let id):
+            if let id { requestedDisplayID = id }
+        }
+
+        // If targeting an app, locate the display containing its frontmost normal window.
+        if let pid = targetPID,
+           let w = content.windows.first(where: { $0.owningApplication?.processID == pid && $0.isOnScreen && $0.windowLayer == 0 }),
+           let d = content.displays.first(where: { $0.frame.contains(CGPoint(x: w.frame.midX, y: w.frame.midY)) }) {
+            requestedDisplayID = d.displayID
+        }
+
+        guard let scDisplay = content.displays.first(where: { $0.displayID == requestedDisplayID }) ?? content.displays.first else {
+            throw CaptureError.noDisplay
+        }
+
+        let fullDisplay = Displays.geometry(for: scDisplay.displayID)
+        var area = fullDisplay
+        var cropped = false
+
+        if let pid = targetPID {
+            let bounds = Apps.windowBounds(pid: pid)
+            if let crop = CaptureGeometry.cropRegion(windows: bounds, display: fullDisplay, pad: 8) {
+                area = crop
+                cropped = (area != fullDisplay)
+            } else if case .appWindow = scope {
+                throw CaptureError.noAppWindow(pid)
+            }
+        }
+
+        let ownApps = content.applications.filter { $0.processID == ownPID }
+        let filter = SCContentFilter(display: scDisplay, excludingApplications: ownApps, exceptingWindows: [])
+
+        let cfg = SCStreamConfiguration()
+        let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: maxEdge)
+        cfg.width = w
+        cfg.height = h
+        if cropped {
+            cfg.sourceRect = CGRect(x: area.x - fullDisplay.x, y: area.y - fullDisplay.y, width: area.widthPt, height: area.heightPt)
+        }
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.showsCursor = false
+
+        let sampleBuffer: CMSampleBuffer
+        do {
+            sampleBuffer = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg)
+        } catch {
+            throw CaptureError.captureFailed(error.localizedDescription)
+        }
+
+        guard let pb = sampleBuffer.imageBuffer else {
+            throw CaptureError.captureFailed("empty imageBuffer from SCScreenshotManager")
+        }
+
+        let pbW = CVPixelBufferGetWidth(pb)
+        let pbH = CVPixelBufferGetHeight(pb)
+
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        let lumaGrid = CVPixelBufferGetBaseAddress(pb).map {
+            FrameGate.grid(bytes: $0, width: pbW, height: pbH, bytesPerRow: CVPixelBufferGetBytesPerRow(pb))
+        }
+        CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        let frameHash = lumaGrid.map(FrameGate.frameHash(of:)) ?? ""
+
+        // Best-effort secure field redaction when Accessibility is granted.
+        var secureRects: [CGRect] = []
+        if redactSecureFields && AXPermission.trusted {
+            let scanPID = targetPID ?? Apps.frontmost?.processIdentifier
+            if let scanPID, scanPID != ownPID {
+                secureRects = AXSearch.secureFieldFrames(pid: scanPID)
+            }
+        }
+
+        var ciImage = CIImage(cvPixelBuffer: pb)
+        if !secureRects.isEmpty {
+            ciImage = Self.redacted(ciImage, fields: secureRects, width: pbW, height: pbH, area: area)
+        }
+
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
+              let jpegData = Self.encodeJPEG(cgImage, quality: jpegQuality) else {
+            throw CaptureError.jpegEncodeFailed
+        }
+
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000.0
+        return ScreenCaptureResult(
+            jpeg: jpegData,
+            width: pbW,
+            height: pbH,
+            region: area,
+            cropped: cropped,
+            frameHash: frameHash,
+            redactedFieldCount: secureRects.count,
+            captureMs: (elapsedMs * 10).rounded() / 10
+        )
+    }
+
+    public static func redacted(_ img: CIImage, fields: [CGRect], width: Int, height: Int, area: DisplayGeometry) -> CIImage {
+        guard !fields.isEmpty, area.widthPt > 0, area.heightPt > 0 else { return img }
+        let sx = Double(width) / area.widthPt
+        let sy = Double(height) / area.heightPt
+        var out = img
+        for f in fields where f.size.width > 0 && f.size.height > 0 {
+            let top = (Double(f.minY) - area.y) * sy
+            let px = CGRect(
+                x: (Double(f.minX) - area.x) * sx,
+                y: Double(height) - top - Double(f.height) * sy,
+                width: Double(f.width) * sx,
+                height: Double(f.height) * sy
+            )
+            let r = px.insetBy(dx: -2, dy: -2).integral.intersection(img.extent)
+            if !r.isNull && !r.isEmpty {
+                out = CIImage(color: .black).cropped(to: r).composited(over: out)
+            }
+        }
+        return out
+    }
+
+    public static func encodeJPEG(_ cg: CGImage, quality: Double) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? (data as Data) : nil
+    }
+}

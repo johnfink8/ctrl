@@ -1,0 +1,17 @@
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+Packages/
+*.xcodeproj
+*.xcworkspace
+*.xcuserstate
+DerivedData/
+
+# Empirical trials (large audio/image fixtures & timestamped runs)
+trials/
+
+# macOS & Editor
+.DS_Store
+*.swp
+*~
+.vscode/
