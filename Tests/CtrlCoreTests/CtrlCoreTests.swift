@@ -123,6 +123,52 @@ struct CtrlCoreTests {
         let h2 = ElementOrdering.tableHash(of: ordered.map(\.info))
         #expect(h1 == h2)
         #expect(h1.count == 16)
+
+        // Compact prompt format omits pixel coordinates (@(...))
+        let formatted = ElementOrdering.formatPromptTable(
+            tableID: "e1",
+            appName: "Safari",
+            bundleID: "com.apple.Safari",
+            elements: ordered.map(\.info),
+            truncated: false
+        )
+        #expect(!formatted.contains("@("))
+        #expect(formatted.contains("#1 Button [sheet] \"Allow\""))
+        #expect(formatted.contains("#2 Button \"Background\""))
+
+        // Unchanged table produces 1-line delta
+        let unchanged = ElementOrdering.formatPromptDelta(
+            previousTableID: "e1",
+            previousElements: ordered.map(\.info),
+            newTableID: "e2",
+            appName: "Safari",
+            bundleID: "com.apple.Safari",
+            newElements: ordered.map(\.info),
+            truncated: false
+        )
+        #expect(unchanged == "AX unchanged (use e1)")
+
+        // Small edit produces a compact diff instead of resending every row
+        let fourItems: [AXElementInfo] = [
+            AXElementInfo(role: "AXButton", title: "Back", x: 10, y: 10, w: 30, h: 20, n: 1),
+            AXElementInfo(role: "AXButton", title: "Forward", x: 50, y: 10, w: 30, h: 20, n: 2),
+            AXElementInfo(role: "AXButton", title: "Reload", x: 90, y: 10, w: 30, h: 20, n: 3),
+            AXElementInfo(role: "AXTextField", placeholder: "Search", x: 140, y: 10, w: 200, h: 24, n: 4),
+        ]
+        var updatedFour = fourItems
+        updatedFour[3].value = "sfnx"
+        let diff = ElementOrdering.formatPromptDelta(
+            previousTableID: "e1",
+            previousElements: fourItems,
+            newTableID: "e2",
+            appName: "Safari",
+            bundleID: "com.apple.Safari",
+            newElements: updatedFour,
+            truncated: false
+        )
+        #expect(diff.hasPrefix("AX diff e2 (from e1"))
+        #expect(diff.contains("+ #4 TextField ph=\"Search\" val=\"sfnx\""))
+        #expect(!diff.contains("Back"))
     }
 
     // MARK: - Keys, EventPlanner & Safety

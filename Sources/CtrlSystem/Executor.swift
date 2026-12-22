@@ -71,15 +71,44 @@ public final class DesktopExecutor: @unchecked Sendable {
         injected.begin()
         defer { injected.end() }
 
-        if entry.ref.perform(kAXPressAction) {
-            return ToolExecutionResult(
-                ok: true,
-                detail: "Pressed #\(entry.info.n ?? 0) '\(entry.info.displayName)'",
-                via: "ax-press",
-                data: entry.ref.summary
-            )
+        let supportsAXPress = entry.ref.actions.contains(kAXPressAction)
+        if supportsAXPress {
+            let err = entry.ref.performWithError(kAXPressAction)
+            switch err {
+            case .success:
+                return ToolExecutionResult(
+                    ok: true,
+                    detail: "Pressed #\(entry.info.n ?? 0) '\(entry.info.displayName)'",
+                    via: "ax-press",
+                    data: entry.ref.summary
+                )
+            case .cannotComplete:
+                // macOS frequently returns kAXErrorCannotComplete when a button press legitimately
+                // opens a modal sheet/dialog or navigates away. NEVER fall through to a second
+                // coordinate click (which would double-press the button or click the new dialog).
+                let postCheck = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref))
+                return ToolExecutionResult(
+                    ok: true,
+                    detail: postCheck != nil
+                        ? "Pressed #\(entry.info.n ?? 0) '\(entry.info.displayName)' (UI changed: \(postCheck!))"
+                        : "Pressed #\(entry.info.n ?? 0) '\(entry.info.displayName)' (macOS reported cannotComplete; did not double-click)",
+                    via: "ax-press-unconfirmed",
+                    data: entry.ref.summary
+                )
+            case .actionUnsupported, .attributeUnsupported:
+                // Fall through to single coordinate click below only when AXPress is genuinely unsupported.
+                break
+            default:
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "ax_press_failed",
+                    detail: "AXPress failed on #\(entry.info.n ?? 0) with AXError(\(err.rawValue)); did not click fallback",
+                    via: "none"
+                )
+            }
         }
-        // Fallback: click element center if AXPress unsupported on an otherwise actionable element.
+
+        // Single coordinate-click fallback ONLY when the element does not support AXPress.
         if let center = entry.snapshot.center {
             let events = EventPlanner.clickGlobal(x: center.x, y: center.y)
             do {
@@ -95,7 +124,7 @@ public final class DesktopExecutor: @unchecked Sendable {
                 return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: "hid-events", planned: events)
             }
         }
-        return ToolExecutionResult(ok: false, errorCode: "ax_press_failed", detail: "AXPress failed and element has no center", via: "none")
+        return ToolExecutionResult(ok: false, errorCode: "ax_press_failed", detail: "AXPress unsupported and element has no center", via: "none")
     }
 
     /// Set text in an AX text field (verifying freshness first), optionally submitting with Return.

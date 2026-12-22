@@ -175,7 +175,7 @@ public struct ChatRequestOptions: Equatable, Sendable {
         model: String = Ctrl.defaultModelID,
         enableThinking: Bool = false,
         maxTokens: Int? = nil,
-        temperature: Double? = nil,
+        temperature: Double? = 0.0,
         timeoutSeconds: TimeInterval = 15
     ) {
         self.model = model

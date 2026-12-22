@@ -62,7 +62,9 @@ public struct ElementEntry<Ref> {
 extension ElementEntry: Sendable where Ref: Sendable {}
 
 public enum ElementOrdering {
-    public static let defaultLimit = 120
+    /// Default hot-path row cap (keeps prompt tables ~400–600 tokens instead of ~3,600 tokens).
+    /// Larger listings remain available on demand via `get_ax_elements`.
+    public static let defaultLimit = 50
 
     /// Transient containers (`menu`, `popover`, `sheet`, `dialog`) come first,
     /// then enabled actionable controls, disabled actionable controls, then passive text/images,
@@ -98,7 +100,31 @@ public enum ElementOrdering {
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Compact, token-efficient prompt table representation of numbered AX elements.
+    /// Format one element compactly WITHOUT pixel coordinates (coordinates account for >50% of
+    /// table tokens and the model acts by `#N` handle).
+    public static func formatElementRow(_ el: AXElementInfo) -> String {
+        let num = el.n.map { "#\($0)" } ?? "#?"
+        let shortRole = el.role.hasPrefix("AX") ? String(el.role.dropFirst(2)) : el.role
+        var parts: [String] = ["\(num) \(shortRole)"]
+        if let layer = el.layer { parts.append("[\(layer)]") }
+        if el.enabled == false { parts.append("[disabled]") }
+        if let title = el.title, !title.isEmpty {
+            parts.append(quote(title))
+        } else if let label = el.label, !label.isEmpty {
+            parts.append(quote(label))
+        }
+        if let label = el.label, !label.isEmpty, let title = el.title, !title.isEmpty, label != title {
+            parts.append("label=\(quote(label))")
+        }
+        if let ph = el.placeholder, !ph.isEmpty { parts.append("ph=\(quote(ph))") }
+        if let val = el.value, !val.isEmpty, val != el.title, val != el.label { parts.append("val=\(quote(val))") }
+        if let help = el.help, !help.isEmpty, help != el.title, help != el.label { parts.append("help=\(quote(help))") }
+        if let anc = el.ancestor, !anc.isEmpty { parts.append("in=\(quote(anc))") }
+        if let dlg = el.dialog, !dlg.isEmpty { parts.append("dlg=\(quote(dlg))") }
+        return parts.joined(separator: " ")
+    }
+
+    /// Compact, coordinate-free prompt table of numbered AX elements.
     public static func formatPromptTable(
         tableID: String,
         appName: String,
@@ -109,21 +135,70 @@ public enum ElementOrdering {
         var lines: [String] = []
         let bundlePart = bundleID.map { " (\($0))" } ?? ""
         let truncPart = truncated ? " [truncated]" : ""
-        lines.append("AX Table \(tableID) — \(appName)\(bundlePart) (\(elements.count) elements)\(truncPart):")
+        lines.append("AX \(tableID) \(appName)\(bundlePart) (\(elements.count))\(truncPart):")
         for el in elements {
-            let num = el.n.map { "#\($0)" } ?? "#?"
-            var parts: [String] = ["\(num) \(el.role)"]
-            if let layer = el.layer { parts.append("[\(layer)]") }
-            if el.enabled == false { parts.append("[disabled]") }
-            if let title = el.title, !title.isEmpty { parts.append("title=\(quote(title))") }
-            if let label = el.label, !label.isEmpty, label != el.title { parts.append("label=\(quote(label))") }
-            if let ph = el.placeholder, !ph.isEmpty { parts.append("placeholder=\(quote(ph))") }
-            if let val = el.value, !val.isEmpty, val != el.title { parts.append("value=\(quote(val))") }
-            if let help = el.help, !help.isEmpty, help != el.title, help != el.label { parts.append("help=\(quote(help))") }
-            if let anc = el.ancestor, !anc.isEmpty { parts.append("in=\(quote(anc))") }
-            if let dlg = el.dialog, !dlg.isEmpty { parts.append("dialog=\(quote(dlg))") }
-            parts.append("@(\(el.x),\(el.y),\(el.w)x\(el.h))")
-            lines.append(parts.joined(separator: " "))
+            lines.append(formatElementRow(el))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Emits a minimal AX delta when updating within the same app (`AX unchanged`, compact diff,
+    /// or full table if >50% of rows changed). Keeps Zone 2 strictly append-only at minimal token cost.
+    public static func formatPromptDelta(
+        previousTableID: String,
+        previousElements: [AXElementInfo],
+        newTableID: String,
+        appName: String,
+        bundleID: String?,
+        newElements: [AXElementInfo],
+        truncated: Bool
+    ) -> String {
+        let prevRows = previousElements.map(formatElementRow)
+        let newRows = newElements.map(formatElementRow)
+        if prevRows == newRows {
+            return "AX unchanged (use \(previousTableID))"
+        }
+
+        // Compare semantic rows stripped of their leading `#N` handle to detect renumbered/added/removed items,
+        // while always emitting the new `#N` handles for changed/added/renumbered rows so the model has exact IDs.
+        let prevByN = Dictionary(uniqueKeysWithValues: previousElements.compactMap { el -> (Int, String)? in
+            guard let n = el.n else { return nil }
+            return (n, formatElementRow(el))
+        })
+        let newByN = Dictionary(uniqueKeysWithValues: newElements.compactMap { el -> (Int, String)? in
+            guard let n = el.n else { return nil }
+            return (n, formatElementRow(el))
+        })
+
+        var changedOrAdded: [String] = []
+        var removedNs: [Int] = []
+        for el in newElements {
+            guard let n = el.n else { continue }
+            let row = formatElementRow(el)
+            if prevByN[n] != row {
+                changedOrAdded.append("+ \(row)")
+            }
+        }
+        for n in prevByN.keys.sorted() where newByN[n] == nil {
+            removedNs.append(n)
+        }
+
+        // If more than half the table changed, emit the full compact table so the model has clean context.
+        let totalChanges = changedOrAdded.count + removedNs.count
+        if newElements.isEmpty || totalChanges * 2 > max(newElements.count, 1) {
+            return formatPromptTable(
+                tableID: newTableID,
+                appName: appName,
+                bundleID: bundleID,
+                elements: newElements,
+                truncated: truncated
+            )
+        }
+
+        var lines: [String] = ["AX diff \(newTableID) (from \(previousTableID), unchanged #N still valid):"]
+        lines.append(contentsOf: changedOrAdded)
+        if !removedNs.isEmpty {
+            lines.append("- removed: \(removedNs.map { "#\($0)" }.joined(separator: ", "))")
         }
         return lines.joined(separator: "\n")
     }

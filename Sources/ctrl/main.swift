@@ -123,7 +123,7 @@ struct CtrlCLI {
         printTurn("Turn 1 (cold)", r1)
 
         let turn2Messages: [ChatMessage] = turn1Messages + [
-            .assistant(content: r1.content, toolCalls: r1.toolCalls),
+            .assistant(content: r1.toolCalls.isEmpty ? r1.content : nil, toolCalls: r1.toolCalls),
             .userText("Open my preferred terminal."),
         ]
         let r2 = try await client.chat(messages: turn2Messages, tools: probeTools, options: opts)

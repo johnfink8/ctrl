@@ -66,8 +66,9 @@ public enum AXSearch {
         of app: NSRunningApplication? = nil,
         mapping: Mapping? = nil,
         limit: Int = ElementOrdering.defaultLimit,
-        maxNodes: Int = 4000,
-        messagingTimeout: Float = 0.1
+        maxNodes: Int = 2500,
+        messagingTimeout: Float = 0.1,
+        deadlineSeconds: Double = 0.25
     ) -> AXTableSnapshot? {
         let start = DispatchTime.now().uptimeNanoseconds
         let targetApp: NSRunningApplication?
@@ -80,12 +81,13 @@ public enum AXSearch {
         guard let targetApp else { return nil }
 
         let activeMapping = mapping ?? defaultMapping(for: targetApp.processIdentifier)
-        let found = collect(
+        let (found, hitBudget) = collect(
             pid: targetApp.processIdentifier,
             mapping: activeMapping,
             limit: limit * 3,
             maxNodes: maxNodes,
-            messagingTimeout: messagingTimeout
+            messagingTimeout: messagingTimeout,
+            deadlineSeconds: deadlineSeconds
         )
         let entries: [ElementEntry<AXNode>] = found.compactMap { node, info in
             guard let snap = snapshot(node) else { return nil }
@@ -99,7 +101,7 @@ public enum AXSearch {
             bundleID: targetApp.bundleIdentifier,
             pid: targetApp.processIdentifier,
             entries: numbered,
-            truncated: cut || found.count >= limit * 3,
+            truncated: cut || hitBudget || found.count >= limit * 3,
             hash: hash,
             captureMs: (elapsedMs * 10).rounded() / 10
         )
@@ -149,9 +151,11 @@ public enum AXSearch {
         mapping m: Mapping,
         limit: Int,
         maxNodes: Int,
-        messagingTimeout: Float
-    ) -> [(AXNode, AXElementInfo)] {
+        messagingTimeout: Float,
+        deadlineSeconds: Double
+    ) -> (elements: [(AXNode, AXElementInfo)], hitBudget: Bool) {
         let root = AXNode.application(pid: pid, timeout: messagingTimeout)
+        let deadline = ProcessInfo.processInfo.systemUptime + deadlineSeconds
         var out: [(AXNode, AXElementInfo)] = []
         let windows = root.allWindows
         let transient = transientRoots(root, windows: windows)
@@ -160,7 +164,12 @@ public enum AXSearch {
         stack += transient.reversed().map { ($0.node, "", ElementContext.inheritedDialogText($0.node), $0.layer, true) }
 
         var seen = 0
-        while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast(), seen < maxNodes, out.count < limit {
+        var hitBudget = false
+        while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast() {
+            if seen >= maxNodes || out.count >= limit || ProcessInfo.processInfo.systemUptime >= deadline {
+                hitBudget = true
+                break
+            }
             seen += 1
             if !isRoot, transient.contains(where: { CFEqual($0.node.element, n.element) }) { continue }
             let role = n.role
@@ -214,7 +223,7 @@ public enum AXSearch {
                 stack.append(contentsOf: n.children.reversed().map { ($0, childAncestor, childDialog, layer, false) })
             }
         }
-        return out
+        return (out, hitBudget)
     }
 
     static func transientRoots(_ root: AXNode, windows: [AXNode]) -> [(node: AXNode, layer: String)] {

@@ -7,8 +7,19 @@ Packages/
 *.xcuserstate
 DerivedData/
 
-# Empirical trials (large audio/image fixtures & timestamped runs)
-trials/
+# Empirical trials: track markdown reports, NOTES.md, manifest.jsonl, and scripts;
+# ignore only binary audio, images, and compiled probe binaries.
+trials/**/*.wav
+trials/**/*.mp3
+trials/**/*.m4a
+trials/**/*.aac
+trials/**/*.pcm
+trials/**/*.jpg
+trials/**/*.jpeg
+trials/**/*.png
+trials/**/*.webp
+trials/**/probe_*
+!trials/**/probe_*.swift
 
 # macOS & Editor
 .DS_Store

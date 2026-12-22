@@ -5,15 +5,18 @@ import CtrlCore
 /// Thin, fail-soft wrapper over macOS `AXUIElement`.
 public struct AXNode: CustomStringConvertible, @unchecked Sendable {
     public let element: AXUIElement
+    public let timeoutSeconds: Float?
 
-    public init(_ element: AXUIElement) {
+    public init(_ element: AXUIElement, timeout: Float? = nil) {
         self.element = element
+        self.timeoutSeconds = timeout
+        if let timeout {
+            AXUIElementSetMessagingTimeout(element, timeout)
+        }
     }
 
     public static func application(pid: pid_t, timeout: Float = 0.1) -> AXNode {
-        let el = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(el, timeout)
-        return AXNode(el)
+        AXNode(AXUIElementCreateApplication(pid), timeout: timeout)
     }
 
     public static var systemWide: AXNode {
@@ -53,27 +56,27 @@ public struct AXNode: CustomStringConvertible, @unchecked Sendable {
 
     public var children: [AXNode] {
         guard let arr = attr(kAXChildrenAttribute) as? [AXUIElement] else { return [] }
-        return arr.map(AXNode.init)
+        return arr.map { AXNode($0, timeout: timeoutSeconds) }
     }
 
     public var parent: AXNode? {
         guard let v = attr(kAXParentAttribute), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-        return AXNode(v as! AXUIElement)
+        return AXNode(v as! AXUIElement, timeout: timeoutSeconds)
     }
 
     public var focused: AXNode? {
         guard let v = attr(kAXFocusedUIElementAttribute), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-        return AXNode(v as! AXUIElement)
+        return AXNode(v as! AXUIElement, timeout: timeoutSeconds)
     }
 
     public var windows: [AXNode] {
         guard let arr = attr(kAXWindowsAttribute) as? [AXUIElement] else { return [] }
-        return arr.map(AXNode.init)
+        return arr.map { AXNode($0, timeout: timeoutSeconds) }
     }
 
     public func node(_ name: String) -> AXNode? {
         guard let v = attr(name), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-        return AXNode(v as! AXUIElement)
+        return AXNode(v as! AXUIElement, timeout: timeoutSeconds)
     }
 
     /// Every reachable window (handles apps whose `AXWindows` is empty across Spaces).
@@ -121,6 +124,13 @@ public struct AXNode: CustomStringConvertible, @unchecked Sendable {
         AXUIElementPerformAction(element, action as CFString) == .success
     }
 
+    /// Performs an AX action and returns the exact `AXError` so callers can distinguish
+    /// `.actionUnsupported` from `.cannotComplete` (which macOS often returns after a press
+    /// legitimately opened a modal sheet/dialog).
+    public func performWithError(_ action: String) -> AXError {
+        AXUIElementPerformAction(element, action as CFString)
+    }
+
     @discardableResult
     public func set(_ name: String, _ value: CFTypeRef) -> Bool {
         AXUIElementSetAttributeValue(element, name as CFString, value) == .success
@@ -130,7 +140,7 @@ public struct AXNode: CustomStringConvertible, @unchecked Sendable {
         var out: AXUIElement?
         guard AXUIElementCopyElementAtPosition(element, Float(point.x), Float(point.y), &out) == .success,
               let e = out else { return nil }
-        return AXNode(e)
+        return AXNode(e, timeout: timeoutSeconds)
     }
 
     public func elementOrDeepest(at p: CGPoint) -> AXNode? {
