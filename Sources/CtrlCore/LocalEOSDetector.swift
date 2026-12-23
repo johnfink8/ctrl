@@ -7,8 +7,8 @@ import Foundation
 /// 1. Adaptive RMS noise-floor tracking during silence,
 /// 2. Hysteresis speech onset (`onsetFrames` consecutive frames above noise floor + margin),
 /// 3. Adaptive trailing silence timeout anchored on `silenceTimeoutSeconds` (`vadSilenceMs`):
-///    short commands (<1.5 s) close snappily (~0.75× base), medium utterances (1.5–4 s) ramp through
-///    baseline, and longer multi-clause dictation (4–10+ s) scales smoothly up to ~2.25× base (capped at 2.2 s).
+///    short commands (<1.5 s) use `base` (800 ms at default), medium utterances (1.5–4 s) ramp smoothly
+///    to `1.3× base`, and longer multi-clause dictation (4–10+ s) scales smoothly up to `2.25× base` (capped at 2.2 s).
 ///    `DictationTranscriber`'s `isFinal` acts only as a gentle 15% hint on short utterances (<3 s), never chopping long dictation.
 /// 4. Minimum speech duration guard to reject brief desk bumps / coughs.
 public struct LocalEOSDetector: Sendable {
@@ -45,6 +45,9 @@ public struct LocalEOSDetector: Sendable {
     private var speakingMinRMS: Double = 1.0
     private var speakingMaxRMS: Double = 0.0
     private var speakingFlatSince: Double?
+    /// Finding #13: Once real modulated speech has been observed in the current utterance, never let
+    /// the steady-noise rule discard a long dictation whose ending trails off softly in a noisy room.
+    private var sawModulatedSpeech: Bool = false
 
     public init(
         sensitivity: Double = 0.5,
@@ -65,16 +68,16 @@ public struct LocalEOSDetector: Sendable {
 
     /// Computes the adaptive trailing-silence closing pause from the active speech span (`lastVoiceAt - startedAt`),
     /// anchored to `silenceTimeoutSeconds` (`vadSilenceMs`):
-    /// - `<= 1.5 s` (short command): `0.75 × base` (600 ms at default 800 ms)
-    /// - `1.5 s ... 4.0 s` (medium sentence): linear ramp `0.75 × base` → `1.15 × base` (600 → 920 ms)
-    /// - `4.0 s ... 10.0 s` (long multi-clause dictation): linear ramp `1.15 × base` → `2.25 × base` (920 → 1800 ms, capped at 2.2 s)
+    /// - `<= 1.5 s` (short command): `1.0 × base` (800 ms at default 800 ms — never shorter than configured baseline)
+    /// - `1.5 s ... 4.0 s` (medium sentence): linear ramp `1.0 × base` → `1.30 × base` (800 → 1040 ms)
+    /// - `4.0 s ... 10.0 s` (long multi-clause dictation): linear ramp `1.30 × base` → `2.25 × base` (1040 → 1800 ms, capped at 2.2 s)
     /// - `transcriptFinal` trims 15% ONLY on short utterances (`< 3.0 s`); ignored on longer dictation.
     public func adaptiveSilenceTimeout(forActiveSpeechSeconds activeSpeechSpan: Double, transcriptFinal: Bool = false) -> Double {
         let base = max(0.20, silenceTimeoutSeconds)
         let span = max(0.0, activeSpeechSpan)
 
-        let shortLimit = max(Self.minAdaptiveSilenceSeconds, base * 0.75)
-        let mediumHighLimit = min(Self.maxAdaptiveSilenceSeconds, max(shortLimit, base * 1.15))
+        let shortLimit = min(Self.maxAdaptiveSilenceSeconds, max(Self.minAdaptiveSilenceSeconds, base))
+        let mediumHighLimit = min(Self.maxAdaptiveSilenceSeconds, max(shortLimit, base * 1.30))
         let longLimit = min(Self.maxAdaptiveSilenceSeconds, max(mediumHighLimit, base * 2.25))
 
         var limit: Double
@@ -121,6 +124,7 @@ public struct LocalEOSDetector: Sendable {
         speakingMinRMS = 1.0
         speakingMaxRMS = 0.0
         speakingFlatSince = nil
+        sawModulatedSpeech = false
     }
 
     /// Immediately enters `.speaking` (used when voice barge-in interrupts TTS so the user's
@@ -134,6 +138,7 @@ public struct LocalEOSDetector: Sendable {
         speakingMaxRMS = 0.0
         let onset = max(0, time - max(0, priorSpeechSeconds))
         speakingFlatSince = onset
+        sawModulatedSpeech = true
         phase = .speaking(startedAt: onset, lastVoiceAt: time)
     }
 
@@ -156,6 +161,7 @@ public struct LocalEOSDetector: Sendable {
                     speakingMinRMS = clampedRMS
                     speakingMaxRMS = clampedRMS
                     speakingFlatSince = time
+                    sawModulatedSpeech = false
                     phase = .speaking(startedAt: time, lastVoiceAt: time)
                     return .speechStarted
                 }
@@ -176,23 +182,25 @@ public struct LocalEOSDetector: Sendable {
                 phase = .speaking(startedAt: startedAt, lastVoiceAt: lastVoiceAt)
             }
 
-            // H4: Detect steady, unmodulated background noise (e.g. fan/HVAC hum above threshold).
-            // Real speech has strong amplitude modulation (syllable peaks & dips); steady noise stays flat.
-            speakingMinRMS = min(speakingMinRMS, clampedRMS)
-            speakingMaxRMS = max(speakingMaxRMS, clampedRMS)
-            let ratio = speakingMaxRMS / max(0.0001, speakingMinRMS)
-            if ratio > 1.75 {
-                // Modulated speech detected — reset flat-noise tracker window
-                speakingMinRMS = clampedRMS
-                speakingMaxRMS = clampedRMS
-                speakingFlatSince = time
-            } else if let flatStart = speakingFlatSince, (time - flatStart) >= 2.2 {
-                // Continuous flat energy for >= 2.2s: raise ambient noise floor above this steady hum and discard!
-                noiseFloorRMS = min(0.05, max(noiseFloorRMS, clampedRMS * 1.15))
-                phase = .idle
-                lastTranscriptFinal = false
-                speakingFlatSince = nil
-                return .falseTriggerDiscarded
+            // H4 + Finding #13: Detect steady, unmodulated background noise (e.g. fan/HVAC hum above threshold),
+            // but ONLY before real modulated speech has been confirmed in this utterance — never discard a long
+            // dictation whose ending trails off softly in a noisy room!
+            if !sawModulatedSpeech {
+                speakingMinRMS = min(speakingMinRMS, clampedRMS)
+                speakingMaxRMS = max(speakingMaxRMS, clampedRMS)
+                let ratio = speakingMaxRMS / max(0.0001, speakingMinRMS)
+                if ratio > 1.75 {
+                    sawModulatedSpeech = true
+                    speakingFlatSince = nil
+                } else if clampedRMS >= releaseThresholdRMS, let flatStart = speakingFlatSince, (time - flatStart) >= 2.2 {
+                    // Continuous unmodulated noise above threshold for >= 2.2s with no speech modulation: raise floor and discard!
+                    noiseFloorRMS = min(0.05, max(noiseFloorRMS, clampedRMS * 1.15))
+                    phase = .idle
+                    lastTranscriptFinal = false
+                    speakingFlatSince = nil
+                    sawModulatedSpeech = false
+                    return .falseTriggerDiscarded
+                }
             }
 
             let utteranceDuration = time - startedAt

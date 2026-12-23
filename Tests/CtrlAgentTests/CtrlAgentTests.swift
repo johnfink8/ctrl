@@ -2830,7 +2830,7 @@ struct CtrlAgentTests {
         let rAnom = await coordAnomaly.runTurn(userText: "Delete the Grocery List note", captureAX: false)
         #expect(rAnom.status == .completed)
         #expect(await mockEnvAnomaly.menuClicks == 1)
-        #expect(rAnom.toolInvocations[0].detail.contains("ALERT: 59 items were removed"))
+        #expect(rAnom.toolInvocations[0].detail.contains("ALERT: 59 items disappeared"))
         // Verify the tool response sent back to the model included row_delta=-59, dialog_appeared, and anomaly!
         if case .tool(_, _, let toolContent) = anomalyBackend.recordedRequests[1].last {
             #expect(toolContent.contains("\"row_delta\":-59"))
@@ -2925,7 +2925,7 @@ struct CtrlAgentTests {
                     "selected_location": "13", "selected_length": "8", "selected_text": "Old line",
                 ])
             }
-            func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool) -> ToolExecutionResult {
+            func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool, occurrence: Int?) -> ToolExecutionResult {
                 ToolExecutionResult(ok: true, detail: "Inserted after '\(afterText ?? "")'", via: "ax-selected-text", data: ["offset": "12"])
             }
         }
@@ -2947,5 +2947,210 @@ struct CtrlAgentTests {
         #expect(rText.toolInvocations.count == 2)
         #expect(rText.toolInvocations[0].ok && rText.toolInvocations[1].ok)
         #expect(rText.toolInvocations[1].detail.contains("## Section 1"))
+    }
+
+    @Test("Mid-turn review fixes: non-completed exit handoff (#1,#10), strict bulk intent/container/pointer/yes-confirm (#2,#3,#4,#9), CRLF/line-break/ambiguity (#5,#11,#14), and run_command sandbox/loops/ps/protected-config (#6,#7,#8,#14)")
+    func midTurnAndHardeningReviewRegressions() async throws {
+        // #1 & #10: Mid-turn context injected during an `.ignored` live-mic turn MUST be returned in `unconsumedInjections` (not leaked into the next turn!)
+        let envSimple = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "Finder", bundleID: "com.apple.finder", elements: []
+        ))
+        let ignoredBackend = ScriptedInferenceBackend([
+            ChatResponse(content: "{\"speak\":\"\",\"print\":\"\"}", finishReason: "stop"),
+            ChatResponse(content: "{\"speak\":\"Next turn clean.\",\"print\":\"\"}", finishReason: "stop"),
+        ], delayMs: 80)
+        var fastLimits = AgentLimits()
+        fastLimits.midTurnDropAfterSeconds = 60
+        let coord1 = try TurnCoordinator(
+            inference: ignoredBackend,
+            environment: envSimple,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-rev1-\(UUID().uuidString)")),
+            systemPrompt: "System.",
+            limits: fastLimits
+        )
+        let ignoredTask = Task { await coord1.runTurn(userText: "TV background chatter", captureAX: false, inputSource: .liveVoice) }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        _ = await coord1.injectMidTurnContext("OPEN SLACK PLEASE", source: .pushToTalk, timestamp: Date())
+        _ = await coord1.injectMidTurnContext("way too old", source: .pushToTalk, timestamp: Date().addingTimeInterval(-120))
+        let ignoredRes = await ignoredTask.value
+        #expect(ignoredRes.status == .ignored)
+        #expect(ignoredRes.unconsumedInjections.map(\.text) == ["OPEN SLACK PLEASE"])
+        #expect(ignoredRes.droppedStaleInjections.count == 1)
+        // Next turn must NOT have leaked "OPEN SLACK PLEASE"!
+        let nextRes = await coord1.runTurn(userText: "What time is it?", captureAX: false)
+        #expect(nextRes.status == .completed)
+        if case .user(let parts) = ignoredBackend.recordedRequests[1].last, case .text(let body) = parts[0] {
+            #expect(!body.contains("OPEN SLACK PLEASE"))
+        }
+
+        // #2: Numbers & "all" in ordinary note titles MUST NOT bypass the bulk-delete guard!
+        for singleRequest in [
+            "Delete the note about 2024 taxes",
+            "Delete the note from December 23",
+            "Delete the all-hands note",
+            "Delete that note, that's all",
+            "Delete the selected note",
+        ] {
+            #expect(DestructiveActionGuard.parseBulkIntent(singleRequest) == .single, "Expected .single for: \(singleRequest)")
+        }
+        #expect(DestructiveActionGuard.parseBulkIntent("Delete the last three notes") == .explicitCount(3))
+        #expect(DestructiveActionGuard.parseBulkIntent("Delete my old drafts") == .unboundedBulk)
+        #expect(DestructiveActionGuard.parseBulkIntent("Delete all notes") == .unboundedBulk)
+        // Count mismatch (asked for 3, 59 selected) MUST still refuse!
+        let fiftyNine = SurroundingStateSnapshot(
+            appName: "Notes", focusedRole: "AXOutline", containerRole: "AXOutline",
+            containerID: "com.apple.Notes|Notes|AXOutline|id:notes-list", totalRowCount: 59, selectedRowCount: 59
+        )
+        #expect(DestructiveActionGuard.evaluatePreFlight(kind: .delete, actionLabel: "menu_bar(Edit > Delete)", before: fiftyNine, userText: "Delete the last three notes") != nil)
+
+        // #3: Mismatched containerID must NOT raise false Undo anomaly, and sidebar "Trash" row is NOT a delete button!
+        let inboxSnap = SurroundingStateSnapshot(
+            appName: "Mail", containerRole: "AXTable", containerID: "com.apple.mail|Inbox|AXTable|pos:260,80",
+            totalRowCount: 500, selectedRowCount: 1
+        )
+        let folderSidebarSnap = SurroundingStateSnapshot(
+            appName: "Mail", containerRole: "AXOutline", containerID: "com.apple.mail|Inbox|AXOutline|pos:0,80",
+            totalRowCount: 8, selectedRowCount: 1
+        )
+        let crossListReport = DestructiveActionGuard.evaluatePostAction(kind: .delete, before: inboxSnap, after: folderSidebarSnap, userText: "Delete this email")
+        #expect(!crossListReport.sameContainer)
+        #expect(crossListReport.rowDelta == nil)
+        #expect(crossListReport.anomaly == nil)
+        #expect(DestructiveActionGuard.classifyButton(AXElementInfo(role: "AXRow", title: "Trash", x: 0, y: 0, w: 100, h: 20)) == nil)
+        #expect(DestructiveActionGuard.classifyButton(AXElementInfo(role: "AXButton", title: "Clear search", x: 0, y: 0, w: 20, h: 20)) == nil)
+        #expect(DestructiveActionGuard.classifyMenuPath("View > Reset Zoom") == nil)
+        #expect(DestructiveActionGuard.classifyMenuPath("Edit > Remove Link") == nil)
+
+        // #4: Finder `cmd+option+delete` is guarded, and `pointer(click)` on a Delete button is guarded!
+        #expect(DestructiveActionGuard.classifyKeyChord("cmd+option+delete") == .delete)
+        #expect(DestructiveActionGuard.classifyKeyChord("option+delete") == nil) // word-delete in editor
+
+        // #4 & #9: Pointer click on Delete button refused on 59 selected rows, then plain "yes" on next turn confirms and executes!
+        actor MockBulkConfirmEnv: DesktopEnvironment {
+            var isDryRun: Bool { false }
+            var pointerClicks = 0
+            let snap: SurroundingStateSnapshot
+            init(snap: SurroundingStateSnapshot) { self.snap = snap }
+            func frontmostApp() -> FrontmostAppInfo? { FrontmostAppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 42) }
+            func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
+            func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
+            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
+            func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
+            func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func scrollAtPointer(dyPx: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func releaseHeldInput() {}
+            func inspectPoint(shotID: String?, x: Double, y: Double, coordinateSpace: CoordinateSpace) -> PointInspection? {
+                PointInspection(appName: "Notes", bundleID: "com.apple.Notes", element: AXElementInfo(role: "AXButton", title: "Delete", x: 10, y: 10, w: 40, h: 20))
+            }
+            func pointerAction(action: String, shotID: String?, x: Double, y: Double, toX: Double?, toY: Double?, coordinateSpace: CoordinateSpace, excludedBundleIDs: [String]) -> ToolExecutionResult {
+                pointerClicks += 1
+                return ToolExecutionResult(ok: true, detail: "Clicked Delete", via: "mock-pointer")
+            }
+            func captureSurroundingState(appName: String?, excludedBundleIDs: [String]) -> SurroundingStateSnapshot? { snap }
+        }
+        let confirmEnv = MockBulkConfirmEnv(snap: fiftyNine)
+        let ptrDelete = try ToolCall.parse(id: "pd1", name: "pointer", rawArguments: "{\"action\":\"click\",\"x\":500,\"y\":500}")
+        let confirmCoord = try TurnCoordinator(
+            inference: ScriptedInferenceBackend([
+                ChatResponse(content: "", toolCalls: [ptrDelete], finishReason: "tool_calls"),
+                ChatResponse(content: "{\"speak\":\"59 notes are selected. Delete all 59?\",\"print\":\"\"}", finishReason: "stop"),
+                ChatResponse(content: "", toolCalls: [ptrDelete], finishReason: "tool_calls"),
+                ChatResponse(content: "{\"speak\":\"Deleted.\",\"print\":\"\"}", finishReason: "stop"),
+            ]),
+            environment: confirmEnv,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-rev49-\(UUID().uuidString)")),
+            systemPrompt: "System."
+        )
+        let firstPtr = await confirmCoord.runTurn(userText: "Delete the note about 2024 taxes", captureAX: false)
+        #expect(!firstPtr.toolInvocations[0].ok) // refused!
+        #expect(await confirmEnv.pointerClicks == 0)
+        let yesPtr = await confirmCoord.runTurn(userText: "Yes, go ahead", captureAX: false)
+        #expect(yesPtr.toolInvocations[0].ok) // confirmed!
+        #expect(await confirmEnv.pointerClicks == 1)
+
+        // #5, #11, #14: CRLF expected-text check, line selection excludes trailing newline (never merges lines), and occurrence count detects ambiguity!
+        let crlfDoc = "line 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\nline 6\r\nline 7"
+        let insExpected = DesktopExecutor.expectedTextAfterInsert(before: crlfDoc, utf16Offset: (crlfDoc as NSString).length, inserted: "\r\nline 8")
+        #expect(DesktopExecutor.valueMatchesExpected(actual: insExpected.replacingOccurrences(of: "\r\n", with: "\n"), expected: insExpected))
+
+        let listDoc = "- buy milk\n- buy eggs\n- buy bread"
+        let selLine = try DesktopExecutor.resolveTextRange(in: listDoc, location: nil, length: nil, matchText: "buy milk", selectLine: true, line: nil, endLine: nil).get()
+        #expect((listDoc as NSString).substring(with: selLine) == "- buy milk")
+        let selRange11 = try DesktopExecutor.resolveTextRange(in: listDoc, location: nil, length: nil, matchText: nil, line: 1, endLine: 1).get()
+        #expect((listDoc as NSString).substring(with: selRange11) == "- buy milk")
+        let replaced = DesktopExecutor.expectedTextAfterReplace(before: listDoc, utf16Range: selLine, replacement: "- buy oat milk")
+        #expect(replaced == "- buy oat milk\n- buy eggs\n- buy bread")
+        #expect(DesktopExecutor.countOccurrences(of: "buy", in: listDoc) == 3)
+
+        // #6 & #14 (CommandRunner): `/bin/ps` works inside sandbox, AND quiet background process reports `backgroundProcessesRunning == true`!
+        let psRes = await CommandRunner.run(command: "/bin/ps -o pid= -p $$", cwd: "/tmp")
+        #expect(psRes.ok, "Expected /bin/ps to succeed inside Seatbelt sandbox: \(psRes.stderr)")
+        let quietBg = await CommandRunner.run(command: "sleep 1 >/dev/null 2>&1 &", cwd: "/tmp")
+        #expect(quietBg.ok)
+        #expect(quietBg.backgroundProcessesRunning)
+
+        // #7, #8, #14 (SafetyGate): loops, nested shells, eval, xargs, find -exec, case-insensitive paths, unresolved vars, heredocs, subshells, and non-app commands!
+        let mustDeny: [String] = [
+            "cd ~ && for f in *; do rm -rf \"$f\"; done",
+            "if true; then rm -rf ~; fi",
+            "zsh -c 'rm -rf ~'",
+            "eval 'rm -rf ~'",
+            "echo ~ | xargs rm -rf",
+            "find ~ -exec rm -rf {} +",
+            "nice rm -rf ~",
+            "D=~; rm -rf $D",
+            "rm -rf /users/johnfink",
+            "rm -rf ~johnfink",
+            "rm -rf ~/*/",
+            "zsh -c 'defaults write com.ctrl.app excludedBundleIDs \"[]\"'",
+        ]
+        for cmd in mustDeny {
+            let dec = SafetyGate.evaluate(SafetyContext(toolName: "run_command", arguments: ToolArguments(["command": .string(cmd)]), commandDefaultCwd: "/tmp/ctrl-scratch"))
+            if case .hardDeny = dec {} else {
+                Issue.record("Expected hardDeny for bypassed command: \(cmd)")
+            }
+        }
+        let mustAllow: [String] = [
+            "rg messages src",
+            "cat mail.txt",
+            "git log --grep slack",
+            "(cd ~ && ls); rm -rf *",
+            "git commit -F - <<'EOF'\nshutdown fix\nEOF",
+        ]
+        for cmd in mustAllow {
+            let dec = SafetyGate.evaluate(SafetyContext(
+                toolName: "run_command",
+                arguments: ToolArguments(["command": .string(cmd)]),
+                excludedBundleIDs: ["com.apple.MobileSMS", "com.apple.mail", "com.tinyspeck.slackmacgap"],
+                excludedAppNames: ["Messages", "Mail", "Slack"],
+                commandDefaultCwd: "/tmp/ctrl-scratch"
+            ))
+            #expect(dec == .allow, "Expected allow for benign command: \(cmd)")
+        }
+
+        // #8: Protected excluded-apps mirror under `~/.ctrl/` overrides tampered UserDefaults on load!
+        let tmpCfgDir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-cfg-prot-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpCfgDir) }
+        let protectedURL = tmpCfgDir.appendingPathComponent("excluded-apps.json")
+        let memBacking = InMemoryConfigBacking()
+        let cfgStore = CtrlConfigStore(backing: memBacking, protectedExcludedAppsURL: protectedURL)
+        var initialCfg = CtrlConfig()
+        initialCfg.excludedBundleIDs = ["com.1password.1password", "com.apple.keychainaccess"]
+        try cfgStore.save(initialCfg)
+        // Simulate external `defaults write com.ctrl.app` clearing excludedBundleIDs in backing:
+        var tampered = initialCfg
+        tampered.excludedBundleIDs = []
+        memBacking.writeData(try JSONEncoder().encode(tampered), forKey: "ctrl.config.v1")
+        let reloadedCfg = cfgStore.load()
+        #expect(reloadedCfg.excludedBundleIDs == ["com.1password.1password", "com.apple.keychainaccess"])
     }
 }

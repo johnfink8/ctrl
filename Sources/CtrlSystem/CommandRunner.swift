@@ -268,6 +268,8 @@ public enum CommandRunner {
     }
 
     /// Builds an allow-default Seatbelt profile denying writes to ctrl's own config, skills, and DB paths.
+    /// Finding #6: Explicitly permits read-only setuid system inspection binaries (`/bin/ps`, `/usr/bin/top`)
+    /// with `(with no-sandbox)` so macOS does not fail them with `EPERM` inside the sandbox.
     public static func buildSeatbeltProfile(extraProtectedSubpaths: [String] = []) -> String {
         let defaults = defaultProtectedWritePaths()
         var clauses: [String] = []
@@ -282,7 +284,12 @@ public enum CommandRunner {
             guard !resolved.isEmpty else { continue }
             clauses.append("(prefix \"\(escapeSBPL(resolved))\")")
         }
-        return "(version 1)\n(allow default)\n(deny file-write* \(clauses.joined(separator: " ")))"
+        return """
+        (version 1)
+        (allow default)
+        (allow process-exec (with no-sandbox) (literal "/bin/ps") (literal "/usr/bin/top"))
+        (deny file-write* \(clauses.joined(separator: " ")))
+        """
     }
 
     /// Resolves the TRUE kernel path using Darwin `realpath` (unlike `URL.resolvingSymlinksInPath()`,
@@ -397,7 +404,7 @@ public enum CommandRunner {
     }
 
     /// Note: on macOS Darwin, `proc_listchildpids` returns the NUMBER of PIDs (NOT bytes!).
-    private static func collectDescendants(of rootPID: pid_t) -> [pid_t] {
+    fileprivate static func collectDescendants(of rootPID: pid_t) -> [pid_t] {
         var visited = Set<pid_t>()
         func walk(_ pid: pid_t) -> [pid_t] {
             guard visited.insert(pid).inserted else { return [] }
@@ -533,18 +540,36 @@ private final class ProcessRunState: @unchecked Sendable {
             return
         }
         let wasAborted = timedOut || cancelled
+        let pgid = isolatedPGID
+        let root = rootPID
         lock.unlock()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let waitMs = wasAborted ? 500 : CommandRunner.postExitPipeGraceMs
             let waitRes = group.wait(timeout: .now() + .milliseconds(waitMs))
             guard let self else { return }
-            if waitRes == .timedOut && !wasAborted {
-                self.lock.lock()
-                if !self.timedOut && !self.cancelled {
-                    self.backgroundProcessesRunning = true
+            if !wasAborted {
+                // Finding #14: Detect BOTH pipe-holding background children AND quiet background
+                // children (`sleep 3 >/dev/null 2>&1 &`) via live process-group check (`kill(-pgid, 0)`).
+                let hasQuietBg: Bool = {
+                    if let pgid, pgid > 0 {
+                        // A live process remaining in the isolated process group responds to kill(-pgid, 0).
+                        if Darwin.kill(-pgid, 0) == 0 || errno == EPERM {
+                            return true
+                        }
+                    }
+                    if root > 0 && !CommandRunner.collectDescendants(of: root).isEmpty {
+                        return true
+                    }
+                    return false
+                }()
+                if waitRes == .timedOut || hasQuietBg {
+                    self.lock.lock()
+                    if !self.timedOut && !self.cancelled {
+                        self.backgroundProcessesRunning = true
+                    }
+                    self.lock.unlock()
                 }
-                self.lock.unlock()
             }
             self.resumeContinuationOnce()
         }

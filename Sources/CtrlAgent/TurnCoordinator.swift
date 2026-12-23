@@ -139,7 +139,7 @@ public protocol DesktopEnvironment: Sendable {
     func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) async -> ToolExecutionResult
     func axReadText(tableID: String, elementID: Int, offset: Int, maxChars: Int) async -> ToolExecutionResult
     func axSelectText(tableID: String, elementID: Int, location: Int?, length: Int?, matchText: String?, occurrence: Int, selectLine: Bool, line: Int?, endLine: Int?) async -> ToolExecutionResult
-    func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool) async -> ToolExecutionResult
+    func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool, occurrence: Int?) async -> ToolExecutionResult
     func axReplaceSelection(tableID: String, elementID: Int, text: String) async -> ToolExecutionResult
     func axCopyElementText(tableID: String, elementID: Int, entireField: Bool, toClipboard: Bool) async -> ToolExecutionResult
     func axPasteElementText(tableID: String, elementID: Int, explicitText: String?) async -> ToolExecutionResult
@@ -231,7 +231,7 @@ public extension DesktopEnvironment {
     func axSelectText(tableID: String, elementID: Int, location: Int?, length: Int?, matchText: String?, occurrence: Int, selectLine: Bool, line: Int?, endLine: Int?) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "ax_text_unavailable", detail: "ax_text unavailable in this environment.", via: "none")
     }
-    func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool) async -> ToolExecutionResult {
+    func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool, occurrence: Int?) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "ax_text_unavailable", detail: "ax_text unavailable in this environment.", via: "none")
     }
     func axReplaceSelection(tableID: String, elementID: Int, text: String) async -> ToolExecutionResult {
@@ -742,11 +742,11 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         return executor.axSelectText(entry: entry, location: location, length: length, matchText: matchText, occurrence: occurrence, selectLine: selectLine, line: line, endLine: endLine)
     }
 
-    public func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool) -> ToolExecutionResult {
+    public func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool, occurrence: Int?) -> ToolExecutionResult {
         guard let entry = tables.lookup(table: tableID, n: elementID) else {
             return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Unknown table_id '\(tableID)' or element #\(elementID)", via: "none")
         }
-        return executor.axInsertText(entry: entry, text: text, afterText: afterText, beforeText: beforeText, line: line, atLineEnd: atLineEnd)
+        return executor.axInsertText(entry: entry, text: text, afterText: afterText, beforeText: beforeText, line: line, atLineEnd: atLineEnd, occurrence: occurrence)
     }
 
     public func axReplaceSelection(tableID: String, elementID: Int, text: String) -> ToolExecutionResult {
@@ -1010,6 +1010,8 @@ public struct TurnResult: Sendable {
     /// Fresh mid-turn context items that arrived after the final tool boundary (while the final reply was streaming)
     /// so the caller can dispatch them immediately as the next turn without losing user input.
     public var unconsumedInjections: [MidTurnInjection]
+    /// Human-readable descriptions of any mid-turn context items dropped because they exceeded `midTurnDropAfterSeconds` (Finding #10).
+    public var droppedStaleInjections: [String]
 
     public init(
         traceID: String,
@@ -1026,7 +1028,8 @@ public struct TurnResult: Sendable {
         totalMs: Double,
         error: String?,
         hadPreToolNarration: Bool,
-        unconsumedInjections: [MidTurnInjection] = []
+        unconsumedInjections: [MidTurnInjection] = [],
+        droppedStaleInjections: [String] = []
     ) {
         self.traceID = traceID
         self.status = status
@@ -1043,6 +1046,7 @@ public struct TurnResult: Sendable {
         self.error = error
         self.hadPreToolNarration = hadPreToolNarration
         self.unconsumedInjections = unconsumedInjections
+        self.droppedStaleInjections = droppedStaleInjections
     }
 }
 
@@ -1151,6 +1155,9 @@ public actor TurnCoordinator {
     private var cancelReason: String?
     /// Mailbox for non-interrupting mid-turn context injected at tool boundaries with freshness timestamps.
     private var midTurnInbox: [MidTurnInjection] = []
+    /// Finding #9: Remembers a refused bulk-delete `(actionLabel, selectedCount)` across turns so saying
+    /// "yes" / "go ahead" on the next turn approves that exact operation.
+    private var pendingBulkDeleteRefusal: (actionLabel: String, selectedCount: Int)? = nil
     /// Maps active (uncompacted) Zone 2 screenshot luma frame hashes -> `shotID` so unchanged
     /// frames reuse the already-cached image in Zone 2 (~240 ms TTFT) instead of re-uploading JPEG bytes.
     private var activeShotsByHash: [String: String] = [:]
@@ -1292,7 +1299,7 @@ public actor TurnCoordinator {
         self.loadedSkillFingerprints = initialFingerprints
         self.touchedBundleIDsInThread.removeAll()
         self.threadObservedUntrustedContent = false
-        self.midTurnInbox.removeAll()
+        self.pendingBulkDeleteRefusal = nil
         let session = ThreadSession(
             systemPrompt: systemPrompt,
             profileText: profile,
@@ -1602,7 +1609,7 @@ public actor TurnCoordinator {
         self.loadedSkillFingerprints = newFingerprints
         self.touchedBundleIDsInThread.removeAll()
         self.threadObservedUntrustedContent = false
-        self.midTurnInbox.removeAll()
+        self.pendingBulkDeleteRefusal = nil
         self.thread = newSession
         self.activeShotsByHash.removeAll()
         self.userTurnsInThread = 0
@@ -1853,8 +1860,22 @@ public actor TurnCoordinator {
             await self?.markTimedOutAndCancel(workTask, seconds: timeoutSec)
         }
 
-        let result = await workTask.value
+        var result = await workTask.value
         watchdog.cancel()
+        // Finding #1 & #10: Drain any remaining mid-turn injections centrally in `runTurn` for EVERY
+        // non-cancel exit (`.completed`, `.ignored`, `.failed`, `.limitReached`, `.stuckAborted`, `.tier0Executed`)
+        // so user words never vanish or leak into an unrelated future turn!
+        if result.status != .cancelled {
+            let leftover = drainFreshMidTurnInbox(now: Date())
+            if !leftover.kept.isEmpty {
+                result.unconsumedInjections.append(contentsOf: leftover.kept)
+            }
+            if !leftover.droppedDescriptions.isEmpty {
+                result.droppedStaleInjections.append(contentsOf: leftover.droppedDescriptions)
+            }
+        } else {
+            midTurnInbox.removeAll()
+        }
         return result
     }
 
@@ -2124,6 +2145,15 @@ public actor TurnCoordinator {
         }
         userTurnsInThread += 1
 
+        // Finding #9: Keep any pending bulk-delete refusal only if this user turn is confirming it;
+        // clear stale refusals when the user moves on to a new unrelated request.
+        if inputSource != .watch && !DestructiveActionGuard.userConfirmedRefusedBulkDelete(userText) {
+            pendingBulkDeleteRefusal = nil
+        }
+
+        var effectiveUserTextForGuards = userText
+        var turnDroppedStaleInjections: [String] = []
+
         var invocations: [RecordedToolInvocation] = []
         var totalPromptTokens = 0
         var totalCachedTokens = 0
@@ -2285,14 +2315,13 @@ public actor TurnCoordinator {
 
                     persistUserTurnIfNeeded()
                     persistTurnSafe(role: "assistant", content: finalAnswer.isEmpty ? nil : finalAnswer)
-                    let leftover = drainFreshMidTurnInbox(now: Date()).kept
                     return finishTurn(
                         traceID: traceID, status: .completed, userText: userText, frontApp: initialFront?.name,
                         answer: finalAnswer, speakText: parsed.speak, printText: parsed.print,
                         invocations: invocations, steps: step,
                         prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                         ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration,
-                        unconsumedInjections: leftover
+                        droppedStaleInjections: turnDroppedStaleInjections
                     )
                 } catch let replyErr as StructuredReplyError {
                     invalidOutputAttempts += 1
@@ -2564,8 +2593,9 @@ public actor TurnCoordinator {
                 // Dispatch tool execution — all errors become structured JSON ToolResults!
                 let dispatched = await dispatchTool(
                     call,
-                    currentUserText: userText,
+                    currentUserText: effectiveUserTextForGuards,
                     inputSource: inputSource,
+                    inspectedTargetElement: targetEl,
                     stagedPendingInThisTurn: &stagedPendingInThisTurn
                 )
                 if !dispatched.ok { lastStepHadFailure = true }
@@ -2686,7 +2716,14 @@ public actor TurnCoordinator {
 
             // Mid-turn context injection at clean tool boundaries (append-only, preserving KV cache,
             // with timestamps, stale warnings, and expiry drops).
-            if let injectedBlock = drainAndFormatMidTurnContext(now: Date()) {
+            let midTurn = drainAndFormatMidTurnContext(now: Date())
+            if !midTurn.droppedDescriptions.isEmpty {
+                turnDroppedStaleInjections.append(contentsOf: midTurn.droppedDescriptions)
+            }
+            if let injectedBlock = midTurn.formattedBlock {
+                if !midTurn.appendedTexts.isEmpty {
+                    effectiveUserTextForGuards += "\n" + midTurn.appendedTexts.joined(separator: "\n")
+                }
                 thread.appendUserFeedback(injectedBlock)
                 persistTurnSafe(role: "user", content: injectedBlock)
                 onEvent?(.status("Incorporating mid-turn context…"))
@@ -2773,6 +2810,7 @@ public actor TurnCoordinator {
         _ call: ToolCall,
         currentUserText: String,
         inputSource: TurnInputSource,
+        inspectedTargetElement: AXElementInfo?,
         stagedPendingInThisTurn: inout Set<String>
     ) async -> DispatchOutcome {
         do {
@@ -2848,6 +2886,28 @@ public actor TurnCoordinator {
                 let y = try call.arguments.requireDouble("y")
                 let toX = try call.arguments.optionalDouble("to_x")
                 let toY = try call.arguments.optionalDouble("to_y")
+                // Finding #4: Route destructive pointer clicks through the exact same scope guard & verification!
+                if (action == "click" || action == "double_click"),
+                   let kind = DestructiveActionGuard.classifyButton(inspectedTargetElement) {
+                    let label = "pointer(\(action) '\(inspectedTargetElement?.displayName ?? "")')"
+                    return await runWithDestructiveVerification(
+                        kind: kind,
+                        actionLabel: label,
+                        appName: nil,
+                        userText: currentUserText
+                    ) {
+                        await environment.pointerAction(
+                            action: action,
+                            shotID: shotID,
+                            x: x,
+                            y: y,
+                            toX: toX,
+                            toY: toY,
+                            coordinateSpace: config.coordinateSpace,
+                            excludedBundleIDs: config.excludedBundleIDs
+                        )
+                    }
+                }
                 let res = await environment.pointerAction(
                     action: action,
                     shotID: shotID,
@@ -2914,6 +2974,10 @@ public actor TurnCoordinator {
                 if res.timedOut { obj["timed_out"] = .bool(true) }
                 if res.cancelled { obj["cancelled"] = .bool(true) }
                 if let err = res.error { obj["error"] = .string(err) }
+                // Finding #6: Explain nested-sandbox failures clearly (e.g. `swift build` / `swift test`).
+                if !res.ok && (res.stderr.contains("sandbox_apply") || res.stdout.contains("sandbox_apply")) {
+                    obj["hint"] = .string("Nested macOS sandboxing is blocked inside run_command (Seatbelt). Re-run with --disable-sandbox (e.g. `swift build --disable-sandbox` or `swift test --disable-sandbox`).")
+                }
                 let combinedOutput = res.stdout + "\n" + res.stderr
                 let urls = combinedOutput.contains("://") ? SafetyGate.extractURLs(from: combinedOutput) : []
                 let summary: String
@@ -3165,10 +3229,11 @@ public actor TurnCoordinator {
                     let beforeText = try call.arguments.optionalString("before_text")
                     let line = try call.arguments.optionalInt("line")
                     let atLineEnd = (try call.arguments.optionalBool("at_line_end")) ?? false
+                    let occurrence = try call.arguments.optionalInt("occurrence")
                     let res = await environment.axInsertText(
                         tableID: tableID, elementID: elementID,
                         text: text, afterText: afterText, beforeText: beforeText,
-                        line: line, atLineEnd: atLineEnd
+                        line: line, atLineEnd: atLineEnd, occurrence: occurrence
                     )
                     if !res.ok && res.errorCode == "stale_target" { return await handleStaleTarget(res) }
                     return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResultWithData(res))
@@ -3896,7 +3961,8 @@ public actor TurnCoordinator {
         startNanos: UInt64,
         error: String?,
         hadNarration: Bool,
-        unconsumedInjections: [MidTurnInjection] = []
+        unconsumedInjections: [MidTurnInjection] = [],
+        droppedStaleInjections: [String] = []
     ) -> TurnResult {
         let totalMs = elapsedMs(since: startNanos)
         recordTraceSafe(
@@ -3915,20 +3981,22 @@ public actor TurnCoordinator {
             toolInvocations: invocations, steps: steps,
             promptTokens: prompt, cachedTokens: cached, completionTokens: completion,
             firstTTFTMs: ttft, totalMs: totalMs, error: error, hadPreToolNarration: hadNarration,
-            unconsumedInjections: unconsumedInjections
+            unconsumedInjections: unconsumedInjections,
+            droppedStaleInjections: droppedStaleInjections
         )
     }
 
-    private func drainFreshMidTurnInbox(now: Date) -> (kept: [MidTurnInjection], dropped: Int) {
-        guard !midTurnInbox.isEmpty else { return ([], 0) }
+    private func drainFreshMidTurnInbox(now: Date) -> (kept: [MidTurnInjection], droppedDescriptions: [String]) {
+        guard !midTurnInbox.isEmpty else { return ([], []) }
         let pending = midTurnInbox
         midTurnInbox.removeAll()
         var kept: [MidTurnInjection] = []
-        var dropped = 0
+        var dropped: [String] = []
         for item in pending {
             let age = max(0, now.timeIntervalSince(item.timestamp))
             if age > limits.midTurnDropAfterSeconds {
-                dropped += 1
+                let desc = "\(item.text) (\(Int(age.rounded()))s old)"
+                dropped.append(desc)
                 CtrlLogger.shared.warn("agent", "Dropped stale mid-turn context (\(Int(age))s old > \(Int(limits.midTurnDropAfterSeconds))s): \(item.text.prefix(100))")
             } else {
                 kept.append(item)
@@ -3937,13 +4005,14 @@ public actor TurnCoordinator {
         return (kept, dropped)
     }
 
-    private func drainAndFormatMidTurnContext(now: Date) -> String? {
+    private func drainAndFormatMidTurnContext(now: Date) -> (formattedBlock: String?, appendedTexts: [String], droppedDescriptions: [String]) {
         let drained = drainFreshMidTurnInbox(now: now)
-        guard !drained.kept.isEmpty else { return nil }
+        guard !drained.kept.isEmpty else { return (nil, [], drained.droppedDescriptions) }
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "HH:mm:ss"
         var lines: [String] = []
+        var texts: [String] = []
         for item in drained.kept {
             let age = max(0, now.timeIntervalSince(item.timestamp))
             let ageSec = Int(age.rounded())
@@ -3952,8 +4021,12 @@ public actor TurnCoordinator {
                 ? " [STALE WARNING: captured \(ageSec)s ago — verify if still relevant before acting]"
                 : ""
             lines.append("- [\(ts), \(ageSec)s ago, Input: \(item.source.rawValue)]\(staleTag) \(item.text)")
+            if item.source != .watch {
+                texts.append(item.text)
+            }
         }
-        return "<mid_turn_context>\nNew user context arrived while you were working (adjust your remaining steps if relevant; do not repeat already-completed work):\n\(lines.joined(separator: "\n"))\n</mid_turn_context>"
+        let block = "<mid_turn_context>\nNew user context arrived while you were working (adjust your remaining steps if relevant; do not repeat already-completed work):\n\(lines.joined(separator: "\n"))\n</mid_turn_context>"
+        return (block, texts, drained.droppedDescriptions)
     }
 
     private func runWithDestructiveVerification(
@@ -3968,13 +4041,23 @@ public actor TurnCoordinator {
             ? nil
             : await environment.captureSurroundingState(appName: appName, excludedBundleIDs: config.excludedBundleIDs)
 
+        let confirmedBulk: Bool = {
+            guard let before, before.selectedRowCount > 1,
+                  let pending = pendingBulkDeleteRefusal,
+                  pending.selectedCount == before.selectedRowCount else { return false }
+            return DestructiveActionGuard.userConfirmedRefusedBulkDelete(userText)
+        }()
+
         if let before,
            let refusal = DestructiveActionGuard.evaluatePreFlight(
                kind: kind,
                actionLabel: actionLabel,
                before: before,
-               userText: userText
+               userText: userText,
+               confirmedBulkApproval: confirmedBulk
            ) {
+            // Finding #9: Remember this refusal so saying "yes" / "go ahead" on the next turn approves it!
+            pendingBulkDeleteRefusal = (actionLabel: actionLabel, selectedCount: before.selectedRowCount)
             var obj: [String: JSONValue] = [
                 "ok": .bool(false),
                 "error": .string("bulk_selection_guard"),
@@ -3989,6 +4072,10 @@ public actor TurnCoordinator {
             return DispatchOutcome(ok: false, detail: refusal, json: encodeToolJSON(obj))
         }
 
+        if confirmedBulk {
+            pendingBulkDeleteRefusal = nil
+        }
+
         let res = await execute()
         guard res.ok, !dryRun, let before else {
             return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
@@ -4000,9 +4087,16 @@ public actor TurnCoordinator {
             return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
         }
 
-        let report = DestructiveActionGuard.evaluatePostAction(kind: kind, before: before, after: after, userText: userText)
+        let report = DestructiveActionGuard.evaluatePostAction(
+            kind: kind,
+            before: before,
+            after: after,
+            userText: userText,
+            confirmedBulkApproval: confirmedBulk
+        )
         var verObj: [String: JSONValue] = [
             "kind": .string(report.kind.rawValue),
+            "same_container": .bool(report.sameContainer),
             "selected_before": .int(report.selectedBefore),
             "selected_after": .int(report.selectedAfter),
         ]

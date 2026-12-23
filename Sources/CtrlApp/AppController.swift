@@ -582,8 +582,10 @@ final class AppController {
             utteranceQueue.enqueue(text, at: Date())
             queuedTurnSource = .liveVoice
             let drained = utteranceQueue.drainFresh()
-            if drained.droppedCount > 0 {
-                CtrlLogger.shared.warn("app", "Dropped \(drained.droppedCount) stale queued utterance(s)")
+            if !drained.droppedTexts.isEmpty {
+                let msg = "Skipped old queued request(s): \(drained.droppedTexts.joined(separator: "; "))"
+                CtrlLogger.shared.warn("app", msg)
+                announceDirectNotice(promptLabel: "Skipped old request", message: msg)
             }
             if let merged = drained.text {
                 notifyHUDUpdated()
@@ -612,8 +614,10 @@ final class AppController {
               !speaker.isSpeaking, !speaker.hasPendingSpeech,
               let coord = coordinator else { return }
         let drained = utteranceQueue.drainFresh()
-        if drained.droppedCount > 0 {
-            CtrlLogger.shared.warn("app", "Dropped \(drained.droppedCount) stale queued utterance(s)")
+        if !drained.droppedTexts.isEmpty {
+            let msg = "Skipped old queued request(s): \(drained.droppedTexts.joined(separator: "; "))"
+            CtrlLogger.shared.warn("app", msg)
+            announceDirectNotice(promptLabel: "Skipped old request", message: msg)
         }
         if let merged = drained.text {
             let source = queuedTurnSource
@@ -843,6 +847,10 @@ final class AppController {
                     }
                     self.utteranceQueue.enqueue(inj.text, at: inj.timestamp)
                 }
+            }
+            if !result.droppedStaleInjections.isEmpty {
+                let msg = "Skipped an old request: \(result.droppedStaleInjections.joined(separator: "; "))"
+                self.announceDirectNotice(promptLabel: "Skipped old request", message: msg)
             }
 
             switch result.status {

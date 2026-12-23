@@ -626,7 +626,11 @@ public final class DesktopExecutor: @unchecked Sendable {
                 return .failure(TextRangeError("Could not find occurrence #\(targetOcc) of \"\(match.prefix(80))\" in field (\(total) chars)."))
             }
             if selectLine {
-                return .success(ns.lineRange(for: found))
+                // Finding #11: Exclude the trailing line break so replacing a whole line never merges it with the next line!
+                let lr = ns.lineRange(for: found)
+                let slice = ns.substring(with: lr)
+                let trimNL = slice.hasSuffix("\r\n") ? 2 : ((slice.hasSuffix("\n") || slice.hasSuffix("\r")) ? 1 : 0)
+                return .success(NSRange(location: lr.location, length: max(0, lr.length - trimNL)))
             }
             return .success(found)
         }
@@ -638,10 +642,43 @@ public final class DesktopExecutor: @unchecked Sendable {
             }
             let first = lines[startLine - 1]
             let last = lines[stopLine - 1]
-            let endLoc = last.location + (endLine != nil ? last.fullLength : last.contentLength)
+            // Finding #11: Always exclude the final line break across single-line and multi-line selections.
+            let endLoc = last.location + last.contentLength
             return .success(NSRange(location: first.location, length: max(0, endLoc - first.location)))
         }
         return .failure(TextRangeError("Provide location (+ optional length), match_text, or line."))
+    }
+
+    /// Counts non-overlapping occurrences of `substring` inside `text` (Finding #14: detect ambiguous `after_text`/`before_text`).
+    public static func countOccurrences(of substring: String, in text: String) -> Int {
+        guard !substring.isEmpty else { return 0 }
+        let ns = text as NSString
+        let total = ns.length
+        var start = 0
+        var count = 0
+        while start < total {
+            let r = ns.range(of: substring, options: [], range: NSRange(location: start, length: total - start))
+            if r.location == NSNotFound { break }
+            count += 1
+            start = max(start + 1, NSMaxRange(r))
+        }
+        return count
+    }
+
+    /// Finding #5: Computes the exact expected full text after inserting `inserted` at UTF-16 `utf16Offset`
+    /// (normalized cleanly for CRLF/CR comparison so Windows line endings never drift offsets).
+    public static func expectedTextAfterInsert(before: String, utf16Offset: Int, inserted: String) -> String {
+        let ns = before as NSString
+        let clamped = min(max(0, utf16Offset), ns.length)
+        return ns.replacingCharacters(in: NSRange(location: clamped, length: 0), with: inserted)
+    }
+
+    /// Finding #5: Computes the exact expected full text after replacing `utf16Range` with `replacement`.
+    public static func expectedTextAfterReplace(before: String, utf16Range: NSRange, replacement: String) -> String {
+        let ns = before as NSString
+        let loc = min(max(0, utf16Range.location), ns.length)
+        let len = min(max(0, utf16Range.length), ns.length - loc)
+        return ns.replacingCharacters(in: NSRange(location: loc, length: len), with: replacement)
     }
 
     /// Reads the complete (or paginated) untruncated value, selection range, selected text, and line count of `#N`.
@@ -652,7 +689,8 @@ public final class DesktopExecutor: @unchecked Sendable {
         if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
             return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)", via: "none")
         }
-        guard let full = Self.readFieldText(node: entry.ref) else {
+        let readRes = Self.readFieldTextDetailed(node: entry.ref)
+        guard let full = readRes.text else {
             return ToolExecutionResult(ok: false, errorCode: "ax_text_unreadable", detail: "Element #\(entry.info.n ?? 0) does not expose readable AX text.", via: "none")
         }
         let ns = full as NSString
@@ -661,7 +699,8 @@ public final class DesktopExecutor: @unchecked Sendable {
         let clampedLimit = min(max(1, maxChars), 32_000)
         let sliceLen = min(clampedLimit, total - clampedOffset)
         let slice = ns.substring(with: NSRange(location: clampedOffset, length: sliceLen))
-        let truncated = (clampedOffset + sliceLen) < total
+        // Finding #14: Report `truncated: true` both when paginated AND when web-editor child-node traversal hit its cap!
+        let truncated = (clampedOffset + sliceLen) < total || readRes.truncatedByNodeCap
         let lineCount = Self.utf16LineRanges(in: full).count
 
         var data: [String: String] = [
@@ -758,8 +797,20 @@ public final class DesktopExecutor: @unchecked Sendable {
                 via: "none"
             )
         }
-        usleep(25_000)
-        let verifiedRange = entry.ref.selectedTextRange
+        // Finding #12: Verify the read-back selection actually matches the requested range!
+        var verifiedRange: CFRange? = nil
+        var matched = false
+        for attempt in 0..<5 {
+            usleep(18_000)
+            if let vr = entry.ref.selectedTextRange {
+                verifiedRange = vr
+                if vr.location == targetRange.location && vr.length == targetRange.length {
+                    matched = true
+                    break
+                }
+            }
+            if attempt + 1 < 5 { usleep(10_000) }
+        }
         let verifiedText = entry.ref.selectedText ?? ""
         var data: [String: String] = [
             "requested_location": "\(targetRange.location)",
@@ -769,6 +820,16 @@ public final class DesktopExecutor: @unchecked Sendable {
         if let vr = verifiedRange {
             data["selected_location"] = "\(vr.location)"
             data["selected_length"] = "\(vr.length)"
+        }
+        guard matched else {
+            let actualDesc = verifiedRange.map { "(\($0.location), length \($0.length))" } ?? "unreadable"
+            return ToolExecutionResult(
+                ok: false,
+                errorCode: "ax_select_mismatch",
+                detail: "Selection on #\(entry.info.n ?? 0) did not match request (\(targetRange.location), length \(targetRange.length)): element reports \(actualDesc).",
+                via: "ax-selected-range",
+                data: data
+            )
         }
         return ToolExecutionResult(
             ok: true,
@@ -788,7 +849,8 @@ public final class DesktopExecutor: @unchecked Sendable {
         afterText: String? = nil,
         beforeText: String? = nil,
         line: Int? = nil,
-        atLineEnd: Bool = false
+        atLineEnd: Bool = false,
+        occurrence: Int? = nil
     ) -> ToolExecutionResult {
         if entry.ref.isSecure {
             return ToolExecutionResult(ok: false, errorCode: "secure_field_refused", detail: "Refused to write to password/secure text field.", via: "none")
@@ -803,7 +865,19 @@ public final class DesktopExecutor: @unchecked Sendable {
             guard let full = beforeFull else {
                 return ToolExecutionResult(ok: false, errorCode: "ax_text_unreadable", detail: "Cannot locate after_text: element #\(entry.info.n ?? 0) does not expose AX text.", via: "none")
             }
-            switch Self.resolveTextRange(in: full, location: nil, length: nil, matchText: after, occurrence: 1, selectLine: false, line: nil, endLine: nil) {
+            // Finding #14: Refuse ambiguous `after_text` when it appears multiple times without an explicit `occurrence`!
+            if occurrence == nil {
+                let totalMatches = Self.countOccurrences(of: after, in: full)
+                if totalMatches > 1 {
+                    return ToolExecutionResult(
+                        ok: false,
+                        errorCode: "ambiguous_match",
+                        detail: "Ambiguous after_text \"\(after.prefix(80))\" matched \(totalMatches) times in #\(entry.info.n ?? 0); pass a more specific phrase or explicit occurrence (1...\(totalMatches)).",
+                        via: "none"
+                    )
+                }
+            }
+            switch Self.resolveTextRange(in: full, location: nil, length: nil, matchText: after, occurrence: occurrence ?? 1, selectLine: false, line: nil, endLine: nil) {
             case .failure(let err):
                 return ToolExecutionResult(ok: false, errorCode: "match_not_found", detail: err.message, via: "none")
             case .success(let r):
@@ -821,7 +895,18 @@ public final class DesktopExecutor: @unchecked Sendable {
             guard let full = beforeFull else {
                 return ToolExecutionResult(ok: false, errorCode: "ax_text_unreadable", detail: "Cannot locate before_text: element #\(entry.info.n ?? 0) does not expose AX text.", via: "none")
             }
-            switch Self.resolveTextRange(in: full, location: nil, length: nil, matchText: before, occurrence: 1, selectLine: false, line: nil, endLine: nil) {
+            if occurrence == nil {
+                let totalMatches = Self.countOccurrences(of: before, in: full)
+                if totalMatches > 1 {
+                    return ToolExecutionResult(
+                        ok: false,
+                        errorCode: "ambiguous_match",
+                        detail: "Ambiguous before_text \"\(before.prefix(80))\" matched \(totalMatches) times in #\(entry.info.n ?? 0); pass a more specific phrase or explicit occurrence (1...\(totalMatches)).",
+                        via: "none"
+                    )
+                }
+            }
+            switch Self.resolveTextRange(in: full, location: nil, length: nil, matchText: before, occurrence: occurrence ?? 1, selectLine: false, line: nil, endLine: nil) {
             case .failure(let err):
                 return ToolExecutionResult(ok: false, errorCode: "match_not_found", detail: err.message, via: "none")
             case .success(let r):
@@ -871,38 +956,49 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
         usleep(20_000)
 
+        let expectedFull: String? = beforeFull.map { Self.expectedTextAfterInsert(before: $0, utf16Offset: insertOffset, inserted: text) }
         var via = "ax-selected-text"
         var inserted = false
+        var axAttempted = false
+
         // 1. Atomic AX cursor insertion (`kAXSelectedTextAttribute`) — preserves formatting in Notes/TextEdit/Xcode!
         if entry.ref.isSettable(kAXSelectedTextAttribute), entry.ref.setSelectedText(text) {
-            if verifyInsertLanded(node: entry.ref, beforeFull: beforeFull, insertOffset: insertOffset, insertedText: text, attempts: 10) {
+            axAttempted = true
+            if verifyExactFieldText(node: entry.ref, expectedFull: expectedFull, fallbackNeedle: text, attempts: 20) {
                 inserted = true
             }
         }
 
-        // 2. Fallback: cursor is already positioned at `insertOffset` (never click center, which would move caret!),
-        //    so activate app window and type or clipboard-preserving paste directly at the cursor.
+        // 2. Finding #5: ONLY fall back to HID type/paste if AX was NOT attempted OR if the field is STILL
+        //    strictly identical to `beforeFull` (proving the AX write did nothing — NEVER double-inserting!).
         if !inserted {
-            if let center = AXSearch.snapshot(entry.ref)?.center ?? entry.snapshot.center,
-               let blocked = ensureWindowUnobstructed(at: center, targetPID: entry.snapshot.pid) {
-                return blocked
-            }
-            _ = entry.ref.set(kAXFocusedAttribute, kCFBooleanTrue)
-            _ = entry.ref.setSelectedTextRange(CFRange(location: insertOffset, length: 0))
-            usleep(25_000)
-            do {
-                if Self.shouldUsePasteForText(text) {
-                    _ = try pastePreservingClipboard(text, verifyNode: nil, matchSuffixOnly: false)
-                    via = "ax-range-paste"
-                } else {
-                    try postAll(EventPlanner.typeUnicode(text), to: .system)
-                    via = "ax-range-type"
+            let safeToRetry: Bool = {
+                if !axAttempted { return true }
+                guard let beforeFull, let cur = Self.readFieldText(node: entry.ref) else { return false }
+                return Self.valueMatchesExpected(actual: cur, expected: beforeFull)
+            }()
+            if safeToRetry {
+                if let center = AXSearch.snapshot(entry.ref)?.center ?? entry.snapshot.center,
+                   let blocked = ensureWindowUnobstructed(at: center, targetPID: entry.snapshot.pid) {
+                    return blocked
                 }
-                if verifyInsertLanded(node: entry.ref, beforeFull: beforeFull, insertOffset: insertOffset, insertedText: text, attempts: 12) {
-                    inserted = true
+                _ = entry.ref.set(kAXFocusedAttribute, kCFBooleanTrue)
+                _ = entry.ref.setSelectedTextRange(CFRange(location: insertOffset, length: 0))
+                usleep(25_000)
+                do {
+                    if Self.shouldUsePasteForText(text) {
+                        _ = try pastePreservingClipboard(text, verifyNode: nil, matchSuffixOnly: false)
+                        via = "ax-range-paste"
+                    } else {
+                        try postAll(EventPlanner.typeUnicode(text), to: .system)
+                        via = "ax-range-type"
+                    }
+                    if verifyExactFieldText(node: entry.ref, expectedFull: expectedFull, fallbackNeedle: text, attempts: 20) {
+                        inserted = true
+                    }
+                } catch {
+                    return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: via)
                 }
-            } catch {
-                return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: via)
             }
         }
 
@@ -910,7 +1006,7 @@ public final class DesktopExecutor: @unchecked Sendable {
             return ToolExecutionResult(
                 ok: false,
                 errorCode: "ax_insert_unverified",
-                detail: "Attempted to insert \(text.count) chars at offset \(insertOffset) in #\(entry.info.n ?? 0), but could not verify the text landed at the target location.",
+                detail: "Could not confirm exact text after inserting \(text.count) chars at offset \(insertOffset) in #\(entry.info.n ?? 0) (stopped without retrying to avoid duplicate text; read the field to check).",
                 via: via
             )
         }
@@ -932,6 +1028,7 @@ public final class DesktopExecutor: @unchecked Sendable {
     }
 
     /// Replaces only the currently selected range in `#N` with `text` (or deletes the selection when `text == ""`).
+    /// Finding #12: Refuses an empty selection (length == 0) loudly instead of silently inserting or reporting "Deleted 0 chars".
     public func axReplaceSelection(entry: ElementEntry<AXNode>, text: String) -> ToolExecutionResult {
         if entry.ref.isSecure {
             return ToolExecutionResult(ok: false, errorCode: "secure_field_refused", detail: "Refused to edit password/secure text field.", via: "none")
@@ -941,6 +1038,14 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
         guard let selRange = entry.ref.selectedTextRange else {
             return ToolExecutionResult(ok: false, errorCode: "no_selection", detail: "Element #\(entry.info.n ?? 0) does not expose a current text selection. Call ax_text(action=\"select\") first.", via: "none")
+        }
+        guard selRange.length > 0 else {
+            return ToolExecutionResult(
+                ok: false,
+                errorCode: "empty_selection",
+                detail: "Element #\(entry.info.n ?? 0) has an empty selection (length 0 at offset \(selRange.location)). Call ax_text(action=\"select\") first to highlight text, or use ax_text(action=\"insert\") to insert at the cursor.",
+                via: "none"
+            )
         }
         let replacedText = entry.ref.selectedText ?? ""
         if dryRun {
@@ -955,46 +1060,59 @@ public final class DesktopExecutor: @unchecked Sendable {
         defer { injected.end() }
 
         let beforeFull = Self.readFieldText(node: entry.ref)
+        let expectedFull: String? = beforeFull.map {
+            Self.expectedTextAfterReplace(before: $0, utf16Range: NSRange(location: selRange.location, length: selRange.length), replacement: text)
+        }
         _ = entry.ref.set(kAXFocusedAttribute, kCFBooleanTrue)
 
         var via = "ax-selected-text"
         var ok = false
+        var axAttempted = false
         if entry.ref.isSettable(kAXSelectedTextAttribute), entry.ref.setSelectedText(text) {
-            if verifyReplacementLanded(node: entry.ref, beforeFull: beforeFull, replacedRange: selRange, replacementText: text, attempts: 10) {
+            axAttempted = true
+            if verifyExactFieldText(node: entry.ref, expectedFull: expectedFull, fallbackNeedle: text, attempts: 20) {
                 ok = true
             }
         }
+        // Finding #5: Retry ONLY if the field is still strictly identical to `beforeFull` (never overwrite adjacent text!).
         if !ok {
-            if let center = AXSearch.snapshot(entry.ref)?.center ?? entry.snapshot.center,
-               let blocked = ensureWindowUnobstructed(at: center, targetPID: entry.snapshot.pid) {
-                return blocked
-            }
-            _ = entry.ref.set(kAXFocusedAttribute, kCFBooleanTrue)
-            _ = entry.ref.setSelectedTextRange(selRange)
-            usleep(25_000)
-            do {
-                if text.isEmpty {
-                    try postAll(EventPlanner.pressKeys(["delete"], held: currentHeld), to: .system)
-                    via = "ax-range-delete"
-                } else if Self.shouldUsePasteForText(text) {
-                    _ = try pastePreservingClipboard(text, verifyNode: nil, matchSuffixOnly: false)
-                    via = "ax-range-paste"
-                } else {
-                    try postAll(EventPlanner.typeUnicode(text), to: .system)
-                    via = "ax-range-type"
+            let safeToRetry: Bool = {
+                if !axAttempted { return true }
+                guard let beforeFull, let cur = Self.readFieldText(node: entry.ref) else { return false }
+                return Self.valueMatchesExpected(actual: cur, expected: beforeFull)
+            }()
+            if safeToRetry {
+                if let center = AXSearch.snapshot(entry.ref)?.center ?? entry.snapshot.center,
+                   let blocked = ensureWindowUnobstructed(at: center, targetPID: entry.snapshot.pid) {
+                    return blocked
                 }
-                if verifyReplacementLanded(node: entry.ref, beforeFull: beforeFull, replacedRange: selRange, replacementText: text, attempts: 12) {
-                    ok = true
+                _ = entry.ref.set(kAXFocusedAttribute, kCFBooleanTrue)
+                _ = entry.ref.setSelectedTextRange(selRange)
+                usleep(25_000)
+                do {
+                    if text.isEmpty {
+                        try postAll(EventPlanner.pressKeys(["delete"], held: currentHeld), to: .system)
+                        via = "ax-range-delete"
+                    } else if Self.shouldUsePasteForText(text) {
+                        _ = try pastePreservingClipboard(text, verifyNode: nil, matchSuffixOnly: false)
+                        via = "ax-range-paste"
+                    } else {
+                        try postAll(EventPlanner.typeUnicode(text), to: .system)
+                        via = "ax-range-type"
+                    }
+                    if verifyExactFieldText(node: entry.ref, expectedFull: expectedFull, fallbackNeedle: text, attempts: 20) {
+                        ok = true
+                    }
+                } catch {
+                    return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: via)
                 }
-            } catch {
-                return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: via)
             }
         }
         guard ok else {
             return ToolExecutionResult(
                 ok: false,
                 errorCode: "ax_replace_unverified",
-                detail: "Could not verify selection replacement at (\(selRange.location), length \(selRange.length)) in #\(entry.info.n ?? 0).",
+                detail: "Could not confirm exact text after replacing (\(selRange.location), length \(selRange.length)) in #\(entry.info.n ?? 0) (stopped without retrying to avoid overwriting adjacent text; read the field to check).",
                 via: via
             )
         }
@@ -1069,92 +1187,64 @@ public final class DesktopExecutor: @unchecked Sendable {
         return axInsertText(entry: entry, text: payload, afterText: nil, beforeText: nil, line: nil, atLineEnd: false)
     }
 
-    private func verifyInsertLanded(
+    /// Finding #5: Verifies the field text matches the exact CRLF-normalized `expectedFull` string
+    /// (polling up to ~320 ms for slow apps) so doubled inserts and offset drift are never falsely accepted.
+    private func verifyExactFieldText(
         node: AXNode,
-        beforeFull: String?,
-        insertOffset: Int,
-        insertedText: String,
+        expectedFull: String?,
+        fallbackNeedle: String,
         attempts: Int
     ) -> Bool {
-        let normInsert = Self.normalizeFieldText(insertedText)
-        let insertLen = (normInsert as NSString).length
+        let normNeedle = Self.normalizeFieldText(fallbackNeedle)
         for attempt in 0..<max(1, attempts) {
-            if let after = Self.readFieldText(node: node) {
-                let normAfter = Self.normalizeFieldText(after)
-                if let before = beforeFull {
-                    let normBefore = Self.normalizeFieldText(before)
-                    if normAfter != normBefore {
-                        let nsAfter = normAfter as NSString
-                        let checkStart = max(0, min(insertOffset, nsAfter.length) - 4)
-                        let checkEnd = min(nsAfter.length, insertOffset + insertLen + 8)
-                        if checkEnd >= checkStart {
-                            let window = nsAfter.substring(with: NSRange(location: checkStart, length: checkEnd - checkStart))
-                            if window.contains(normInsert) { return true }
-                        }
+            if let cur = Self.readFieldText(node: node) {
+                if let expectedFull {
+                    if Self.valueMatchesExpected(actual: cur, expected: expectedFull) {
+                        return true
                     }
-                } else if normAfter.contains(normInsert) {
+                } else if normNeedle.isEmpty || Self.normalizeFieldText(cur).contains(normNeedle) {
                     return true
                 }
             }
-            if attempt + 1 < attempts { usleep(15_000) }
-        }
-        return false
-    }
-
-    private func verifyReplacementLanded(
-        node: AXNode,
-        beforeFull: String?,
-        replacedRange: CFRange,
-        replacementText: String,
-        attempts: Int
-    ) -> Bool {
-        let normRep = Self.normalizeFieldText(replacementText)
-        let repLen = (normRep as NSString).length
-        for attempt in 0..<max(1, attempts) {
-            if let after = Self.readFieldText(node: node) {
-                let normAfter = Self.normalizeFieldText(after)
-                if let before = beforeFull {
-                    let normBefore = Self.normalizeFieldText(before)
-                    if replacedRange.length == 0 && normRep.isEmpty { return true }
-                    if normAfter != normBefore {
-                        if normRep.isEmpty {
-                            return (normAfter as NSString).length < (normBefore as NSString).length
-                        }
-                        let nsAfter = normAfter as NSString
-                        let checkStart = max(0, min(replacedRange.location, nsAfter.length) - 4)
-                        let checkEnd = min(nsAfter.length, replacedRange.location + repLen + 8)
-                        if checkEnd >= checkStart {
-                            let window = nsAfter.substring(with: NSRange(location: checkStart, length: checkEnd - checkStart))
-                            if window.contains(normRep) { return true }
-                        }
-                    }
-                } else {
-                    return true
-                }
-            }
-            if attempt + 1 < attempts { usleep(15_000) }
+            if attempt + 1 < attempts { usleep(16_000) }
         }
         return false
     }
 
     /// Reads the current text content of an AX field: prefers `AXValue`, falling back to child
     /// `AXStaticText` values for Electron/Chromium `contenteditable` editors whose root `AXValue` is nil.
-    public static func readFieldText(node: AXNode) -> String? {
+    /// Reports `truncatedByNodeCap: true` when child traversal hits its node cap (Finding #14).
+    public static func readFieldTextDetailed(node: AXNode) -> (text: String?, truncatedByNodeCap: Bool) {
         if let v = node.value {
-            return v
+            return (v, false)
         }
         var parts: [String] = []
-        var stack: [(AXNode, Int)] = node.children.prefix(16).reversed().map { ($0, 1) }
+        let maxChildrenPerNode = 32
+        let maxVisitedNodes = 256
+        var truncated = false
+        let initialKids = node.children
+        if initialKids.count > maxChildrenPerNode { truncated = true }
+        var stack: [(AXNode, Int)] = initialKids.prefix(maxChildrenPerNode).reversed().map { ($0, 1) }
         var visited = 0
-        while let (cur, depth) = stack.popLast(), visited < 64 {
+        while let (cur, depth) = stack.popLast() {
+            if visited >= maxVisitedNodes {
+                truncated = true
+                break
+            }
             visited += 1
             if cur.role == "AXStaticText", let v = cur.value {
                 parts.append(v)
-            } else if depth < 4 {
-                stack.append(contentsOf: cur.children.prefix(16).reversed().map { ($0, depth + 1) })
+            } else if depth < 5 {
+                let kids = cur.children
+                if kids.count > maxChildrenPerNode { truncated = true }
+                stack.append(contentsOf: kids.prefix(maxChildrenPerNode).reversed().map { ($0, depth + 1) })
             }
         }
-        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+        return (parts.isEmpty ? nil : parts.joined(separator: "\n"), truncated)
+    }
+
+    public static func readFieldText(node: AXNode) -> String? {
+        readFieldTextDetailed(node: node).text
     }
 
     private static func normalizeFieldText(_ s: String) -> String {

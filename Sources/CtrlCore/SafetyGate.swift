@@ -279,10 +279,11 @@ public enum SafetyGate {
     ]
 
     /// Accident-protection and policy gate for `run_command`.
-    /// Parses subcommands in command position (never matching words inside `rg`/`git commit` arguments),
-    /// resolves `rm`/`find -delete` target paths against effective `cwd`, enforces Excluded Apps (both by
-    /// resolved app name and when frontmost), blocks `open -a`/`open http...` and `defaults write com.ctrl.app`,
-    /// and reuses `containsClipboardLeak` + `pbpaste` network exfiltration checks.
+    /// Parses subcommands in command position (including inside loops, `if`/`then`, `zsh -c`, `eval`,
+    /// `xargs`, `find -exec`, and isolated subshells), strips heredoc bodies, resolves `rm`/`find`
+    /// targets case-insensitively against effective `cwd`, enforces Excluded Apps on app-interacting
+    /// commands, blocks `open -a`/`open http...` and `defaults write com.ctrl.app`, and catches
+    /// clipboard/`pbpaste` exfiltration.
     private static func evaluateRunCommand(
         _ rawCommand: String,
         explicitCwd: String?,
@@ -291,7 +292,8 @@ public enum SafetyGate {
         frontmostBundleID: String?,
         recentClipboardText: String?,
         excludedBundleIDs: [String],
-        excludedAppNames: [String]
+        excludedAppNames: [String],
+        recursionDepth: Int = 0
     ) -> SafetyDecision {
         let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .allow }
@@ -314,127 +316,245 @@ public enum SafetyGate {
             excludedBundleIDs: excludedBundleIDs
         )
 
-        let segments = splitShellSubcommands(trimmed)
+        // Finding #14: Strip heredoc body lines before command parsing so commit messages / input text
+        // starting with `shutdown` aren't parsed as shell commands.
+        let commandWithoutHeredocs = stripHeredocBodies(trimmed)
+        let parsedSegments = splitShellSubcommandsStructured(commandWithoutHeredocs)
         var hasNetworkCLI = lower.contains("http://") || lower.contains("https://")
         var hasPbpaste = false
+        var hasAppControlVerb = false
         let networkVerbs: Set<String> = ["curl", "wget", "nc", "ncat", "scp", "rsync", "ssh", "sftp", "ftp"]
         let powerVerbs: Set<String> = ["shutdown", "reboot", "halt", "poweroff"]
         let keychainActions: Set<String> = ["find-generic-password", "find-internet-password", "dump-keychain", "export"]
+        let nestedShells: Set<String> = ["sh", "zsh", "bash", "dash", "ksh"]
+        let appControlVerbs: Set<String> = ["open", "osascript", "screencapture", "killall", "pkill", "launchctl", "defaults", "sqlite3", "plutil", "lsappinfo"]
 
-        for seg in segments {
-            let tokens = tokenizeShellWords(seg)
-            guard let (verb, args) = extractCommandVerbAndArgs(tokens) else { continue }
-            let verbLower = verb.lowercased()
-            let argsLower = args.map { $0.lowercased() }
+        var prevCwd = effectiveCwd
+        var cwdStack: [String] = []
+        var prevPipedSegment: String? = nil
 
-            if networkVerbs.contains(verbLower) { hasNetworkCLI = true }
-            if verbLower == "pbpaste" { hasPbpaste = true }
-
-            // Track `cd <target>` within a chained command so `cd ~ && rm -rf *` resolves against `~`!
-            if verbLower == "cd" {
-                if let dest = args.first(where: { !$0.hasPrefix("-") }) {
-                    effectiveCwd = resolveShellPath(dest, cwd: effectiveCwd, homePath: homePath)
-                } else {
-                    effectiveCwd = homePath
-                }
+        for seg in parsedSegments {
+            switch seg.kind {
+            case .enterSubshell:
+                cwdStack.append(effectiveCwd)
                 continue
-            }
+            case .exitSubshell:
+                if let saved = cwdStack.popLast() { effectiveCwd = saved }
+                continue
+            case .command(let cmdText, let pipedFromPrevious):
+                let tokens = tokenizeShellWords(cmdText)
+                guard let (verb, args) = extractCommandVerbAndArgs(tokens) else {
+                    prevPipedSegment = cmdText
+                    continue
+                }
+                let verbLower = verb.lowercased()
+                let argsLower = args.map { $0.lowercased() }
 
-            // 1. Power / session destruction (command position only — never `rg shutdown` or `git commit -m 'shutdown'`)
-            if powerVerbs.contains(verbLower) {
-                return .hardDeny(risk: .systemSession, reason: "Refused dangerous shell command (system \(verbLower)).")
-            }
-            if verbLower == "pmset", argsLower.contains("sleepnow") {
-                return .hardDeny(risk: .systemSession, reason: "Refused dangerous shell command (system sleep/lock).")
-            }
-            if verbLower == "launchctl", argsLower.contains("bootout") {
-                return .hardDeny(risk: .systemSession, reason: "Refused dangerous shell command (launchctl bootout).")
-            }
-            if verbLower == "osascript" {
-                if frontIsExcluded {
-                    return .hardDeny(
-                        risk: .excludedApp,
-                        reason: "Refused osascript while Excluded App '\(frontmostAppName ?? frontmostBundleID ?? "excluded")' is frontmost."
-                    )
-                }
-                let scriptText = args.joined(separator: " ")
-                if osascriptSessionRegex.firstMatch(in: scriptText, range: NSRange(scriptText.startIndex..., in: scriptText)) != nil {
-                    return .hardDeny(risk: .systemSession, reason: "Refused osascript session shutdown/restart/logout command.")
-                }
-            }
-            if verbLower == "screencapture", frontIsExcluded {
-                return .hardDeny(
-                    risk: .excludedApp,
-                    reason: "Refused screencapture while Excluded App '\(frontmostAppName ?? frontmostBundleID ?? "excluded")' is frontmost."
-                )
-            }
+                if networkVerbs.contains(verbLower) { hasNetworkCLI = true }
+                if verbLower == "pbpaste" { hasPbpaste = true }
+                if appControlVerbs.contains(verbLower) { hasAppControlVerb = true }
 
-            // 2. Disk destruction
-            if verbLower == "diskutil" {
-                let destructiveDiskActions: Set<String> = ["erasedisk", "erasevolume", "deletecontainer", "deletevolume", "zerodisk"]
-                if argsLower.contains(where: { destructiveDiskActions.contains($0) }) {
-                    return .hardDeny(risk: .systemSession, reason: "Refused destructive diskutil command.")
-                }
-            }
-            if verbLower == "dd", argsLower.contains(where: { $0.hasPrefix("of=/dev/disk") || $0.hasPrefix("of=/dev/rdisk") || $0.hasPrefix("of=/dev/nvme") }) {
-                return .hardDeny(risk: .systemSession, reason: "Refused raw disk overwrite via dd.")
-            }
-
-            // 3. Recursive `rm` resolving targets against `effectiveCwd` (#4)
-            if verbLower == "rm" {
-                if let rmReason = checkDangerousRM(args: args, cwd: effectiveCwd, homePath: homePath) {
-                    return .hardDeny(risk: .systemSession, reason: rmReason)
-                }
-            }
-
-            // 4. `find <root/home> ... -delete` (#4)
-            if verbLower == "find", argsLower.contains("-delete") {
-                var roots: [String] = []
-                for a in args {
-                    if a.hasPrefix("-") || a == "(" || a == "!" { break }
-                    roots.append(a)
-                }
-                if roots.isEmpty { roots = ["."] }
-                for r in roots {
-                    if let why = checkProtectedDeleteTarget(rawTarget: r, cwd: effectiveCwd, homePath: homePath, verb: "find -delete") {
-                        return .hardDeny(risk: .systemSession, reason: why)
+                // Finding #7 & #8: Recursively inspect `zsh -c '...'`, `bash -c '...'`, `sh -c '...'`, and `eval '...'`!
+                if recursionDepth < 4 {
+                    if nestedShells.contains(verbLower),
+                       let cIdx = args.firstIndex(where: { $0 == "-c" || ($0.hasPrefix("-") && !$0.hasPrefix("--") && $0.contains("c")) }),
+                       cIdx + 1 < args.count {
+                        let innerCmd = args[cIdx + 1]
+                        let innerDec = evaluateRunCommand(
+                            innerCmd,
+                            explicitCwd: effectiveCwd,
+                            defaultCwd: defaultCwd,
+                            frontmostAppName: frontmostAppName,
+                            frontmostBundleID: frontmostBundleID,
+                            recentClipboardText: recentClipboardText,
+                            excludedBundleIDs: excludedBundleIDs,
+                            excludedAppNames: excludedAppNames,
+                            recursionDepth: recursionDepth + 1
+                        )
+                        if case .hardDeny = innerDec { return innerDec }
+                    } else if verbLower == "eval", !args.isEmpty {
+                        let innerCmd = args.joined(separator: " ")
+                        let innerDec = evaluateRunCommand(
+                            innerCmd,
+                            explicitCwd: effectiveCwd,
+                            defaultCwd: defaultCwd,
+                            frontmostAppName: frontmostAppName,
+                            frontmostBundleID: frontmostBundleID,
+                            recentClipboardText: recentClipboardText,
+                            excludedBundleIDs: excludedBundleIDs,
+                            excludedAppNames: excludedAppNames,
+                            recursionDepth: recursionDepth + 1
+                        )
+                        if case .hardDeny = innerDec { return innerDec }
                     }
                 }
-            }
 
-            // 5. Keychain credential extraction (allowing flags like `security -q dump-keychain`) (#4)
-            if verbLower == "security", argsLower.contains(where: { keychainActions.contains($0) }) {
-                return .hardDeny(risk: .excludedApp, reason: "Refused shell command attempting to read macOS Keychain credentials.")
-            }
-
-            // 6. Self-protection against `defaults write/delete/import com.ctrl.app` (#3)
-            if verbLower == "defaults" {
-                let mutating = argsLower.contains("write") || argsLower.contains("delete") || argsLower.contains("import")
-                if mutating && argsLower.contains(where: { $0.contains("com.ctrl.app") }) {
-                    return .hardDeny(risk: .excludedApp, reason: "Refused shell command modifying ctrl's own preferences (com.ctrl.app).")
+                // Track `cd <target>` within chained commands (handling `cd -` properly without going to `$HOME`,
+                // and isolating subshell `(cd ~ && ls); ...` via `cwdStack` — Finding #14).
+                if verbLower == "cd" {
+                    let nonOptionArgs = args.filter { $0 == "-" || !$0.hasPrefix("-") }
+                    if let dest = nonOptionArgs.first {
+                        if dest == "-" {
+                            let tmp = effectiveCwd
+                            effectiveCwd = prevCwd
+                            prevCwd = tmp
+                        } else {
+                            prevCwd = effectiveCwd
+                            effectiveCwd = resolveShellPath(dest, cwd: effectiveCwd, homePath: homePath)
+                        }
+                    } else {
+                        prevCwd = effectiveCwd
+                        effectiveCwd = homePath
+                    }
+                    prevPipedSegment = cmdText
+                    continue
                 }
-            }
 
-            // 7. `open -a` / `open -b` / `open http...` bypasses (#6, #7)
-            if verbLower == "open" {
-                let usesAppFlag = argsLower.contains("-a") || argsLower.contains("-b")
-                let opensURL = argsLower.contains(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") || $0.hasPrefix("mailto:") })
-                if usesAppFlag {
+                // 1. Power / session destruction (command position only)
+                if powerVerbs.contains(verbLower) {
+                    return .hardDeny(risk: .systemSession, reason: "Refused dangerous shell command (system \(verbLower)).")
+                }
+                if verbLower == "pmset", argsLower.contains("sleepnow") {
+                    return .hardDeny(risk: .systemSession, reason: "Refused dangerous shell command (system sleep/lock).")
+                }
+                if verbLower == "launchctl", argsLower.contains("bootout") {
+                    return .hardDeny(risk: .systemSession, reason: "Refused dangerous shell command (launchctl bootout).")
+                }
+                if verbLower == "osascript" {
+                    if frontIsExcluded {
+                        return .hardDeny(
+                            risk: .excludedApp,
+                            reason: "Refused osascript while Excluded App '\(frontmostAppName ?? frontmostBundleID ?? "excluded")' is frontmost."
+                        )
+                    }
+                    let scriptText = args.joined(separator: " ")
+                    if osascriptSessionRegex.firstMatch(in: scriptText, range: NSRange(scriptText.startIndex..., in: scriptText)) != nil {
+                        return .hardDeny(risk: .systemSession, reason: "Refused osascript session shutdown/restart/logout command.")
+                    }
+                }
+                if verbLower == "screencapture", frontIsExcluded {
                     return .hardDeny(
                         risk: .excludedApp,
-                        reason: "Use the `open_app` tool to launch or focus macOS apps instead of `run_command(\"open -a/-b ...\")`."
+                        reason: "Refused screencapture while Excluded App '\(frontmostAppName ?? frontmostBundleID ?? "excluded")' is frontmost."
                     )
                 }
-                if opensURL {
-                    return .hardDeny(
-                        risk: .urlExfiltration,
-                        reason: "Use the `open_url` tool to open web/mailto links instead of `run_command(\"open ...\")`."
-                    )
+
+                // 2. Disk destruction
+                if verbLower == "diskutil" {
+                    let destructiveDiskActions: Set<String> = ["erasedisk", "erasevolume", "deletecontainer", "deletevolume", "zerodisk"]
+                    if argsLower.contains(where: { destructiveDiskActions.contains($0) }) {
+                        return .hardDeny(risk: .systemSession, reason: "Refused destructive diskutil command.")
+                    }
                 }
+                if verbLower == "dd", argsLower.contains(where: { $0.hasPrefix("of=/dev/disk") || $0.hasPrefix("of=/dev/rdisk") || $0.hasPrefix("of=/dev/nvme") }) {
+                    return .hardDeny(risk: .systemSession, reason: "Refused raw disk overwrite via dd.")
+                }
+
+                // 3. Recursive `rm` resolving targets case-insensitively & catching unresolved vars (#7)
+                if verbLower == "rm" {
+                    if let rmReason = checkDangerousRM(args: args, cwd: effectiveCwd, homePath: homePath) {
+                        return .hardDeny(risk: .systemSession, reason: rmReason)
+                    }
+                }
+
+                // 3b. Finding #7: `... | xargs rm -rf` (extract inner rm command and check piped target / recursive rm!)
+                if verbLower == "xargs" {
+                    if let rmIdx = args.firstIndex(where: { URL(fileURLWithPath: $0).lastPathComponent.lowercased() == "rm" }) {
+                        let rmArgs = Array(args[(rmIdx + 1)...])
+                        if rmHasRecursiveFlag(rmArgs) {
+                            // Check any explicit args + any paths mentioned in the piped upstream segment (or refuse unknown piped recursive rm).
+                            if let rmReason = checkDangerousRM(args: rmArgs, cwd: effectiveCwd, homePath: homePath) {
+                                return .hardDeny(risk: .systemSession, reason: rmReason)
+                            }
+                            if pipedFromPrevious, let up = prevPipedSegment {
+                                let upTokens = tokenizeShellWords(up)
+                                for tok in upTokens.dropFirst() {
+                                    if let why = checkProtectedDeleteTarget(rawTarget: tok, cwd: effectiveCwd, homePath: homePath, verb: "xargs rm -r") {
+                                        return .hardDeny(risk: .systemSession, reason: why)
+                                    }
+                                }
+                                // Even if upstream doesn't literally name a path (e.g. `cat list | xargs rm -rf`),
+                                // check if effectiveCwd is protected!
+                                if let why = checkProtectedDeleteTarget(rawTarget: effectiveCwd, cwd: effectiveCwd, homePath: homePath, verb: "xargs rm -r") {
+                                    return .hardDeny(risk: .systemSession, reason: why)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. `find <root/home> ... -delete` OR `find <root/home> ... -exec rm ...` (#7)
+                if verbLower == "find" {
+                    let hasDelete = argsLower.contains("-delete")
+                    let hasExecRM: Bool = {
+                        for (idx, a) in argsLower.enumerated() where a == "-exec" || a == "-execdir" {
+                            if idx + 1 < args.count,
+                               URL(fileURLWithPath: args[idx + 1]).lastPathComponent.lowercased() == "rm" {
+                                return true
+                            }
+                        }
+                        return false
+                    }()
+                    if hasDelete || hasExecRM {
+                        var roots: [String] = []
+                        for a in args {
+                            if a.hasPrefix("-") || a == "(" || a == "!" { break }
+                            roots.append(a)
+                        }
+                        if roots.isEmpty { roots = ["."] }
+                        for r in roots {
+                            if let why = checkProtectedDeleteTarget(
+                                rawTarget: r,
+                                cwd: effectiveCwd,
+                                homePath: homePath,
+                                verb: hasExecRM ? "find -exec rm" : "find -delete"
+                            ) {
+                                return .hardDeny(risk: .systemSession, reason: why)
+                            }
+                        }
+                    }
+                }
+
+                // 5. Keychain credential extraction
+                if verbLower == "security", argsLower.contains(where: { keychainActions.contains($0) }) {
+                    return .hardDeny(risk: .excludedApp, reason: "Refused shell command attempting to read macOS Keychain credentials.")
+                }
+
+                // 6. Self-protection against `defaults write/delete/import com.ctrl.app`
+                if verbLower == "defaults" {
+                    let mutating = argsLower.contains("write") || argsLower.contains("delete") || argsLower.contains("import")
+                    if mutating && argsLower.contains(where: { $0.contains("com.ctrl.app") }) {
+                        return .hardDeny(risk: .excludedApp, reason: "Refused shell command modifying ctrl's own preferences (com.ctrl.app).")
+                    }
+                }
+
+                // 7. `open -a` / `open -b` / `open http...` bypasses
+                if verbLower == "open" {
+                    let usesAppFlag = argsLower.contains("-a") || argsLower.contains("-b")
+                    let opensURL = argsLower.contains(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") || $0.hasPrefix("mailto:") })
+                    if usesAppFlag {
+                        return .hardDeny(
+                            risk: .excludedApp,
+                            reason: "Use the `open_app` tool to launch or focus macOS apps instead of `run_command(\"open -a/-b ...\")`."
+                        )
+                    }
+                    if opensURL {
+                        return .hardDeny(
+                            risk: .urlExfiltration,
+                            reason: "Use the `open_url` tool to open web/mailto links instead of `run_command(\"open ...\")`."
+                        )
+                    }
+                }
+
+                prevPipedSegment = cmdText
             }
         }
 
-        // 8. Excluded Apps check (full bundle ID OR whole-word resolved app name — never blocks gmail/googletest/microsoft-graph!) (#5, #7)
+        // 8. Excluded Apps check:
+        //    - Full bundle IDs (e.g. `com.1password.1password`) are ALWAYS blocked everywhere.
+        //    - Plain English display names (`Messages`, `Mail`, `Slack`) are checked ONLY when the command
+        //      uses an app-interacting verb (`open`, `osascript`, `screencapture`, `killall`, `pkill`, etc.)
+        //      so `rg messages src`, `cat mail.txt`, and `git log --grep slack` work cleanly (Finding #14)!
         if !excludedBundleIDs.isEmpty {
             for bid in excludedBundleIDs {
                 let bLower = bid.lowercased()
@@ -442,24 +562,26 @@ public enum SafetyGate {
                     return .hardDeny(risk: .excludedApp, reason: "Refused shell command referencing Excluded App '\(bid)'.")
                 }
             }
-            var candidateNames = Set<String>()
-            for name in excludedAppNames {
-                let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                if clean.count >= 3 { candidateNames.insert(clean) }
-            }
-            for bid in excludedBundleIDs {
-                if let known = knownBundleDisplayNames[bid.lowercased()] {
-                    candidateNames.insert(known)
+            if hasAppControlVerb {
+                var candidateNames = Set<String>()
+                for name in excludedAppNames {
+                    let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if clean.count >= 3 { candidateNames.insert(clean) }
                 }
-            }
-            for appName in candidateNames.sorted() {
-                if containsWholeWord(appName, in: trimmed) {
-                    return .hardDeny(risk: .excludedApp, reason: "Refused shell command referencing Excluded App '\(appName)'.")
+                for bid in excludedBundleIDs {
+                    if let known = knownBundleDisplayNames[bid.lowercased()] {
+                        candidateNames.insert(known)
+                    }
+                }
+                for appName in candidateNames.sorted() {
+                    if containsWholeWord(appName, in: trimmed) {
+                        return .hardDeny(risk: .excludedApp, reason: "Refused shell command referencing Excluded App '\(appName)'.")
+                    }
                 }
             }
         }
 
-        // 9. Clipboard & `pbpaste` network exfiltration (#6)
+        // 9. Clipboard & `pbpaste` network exfiltration
         if hasNetworkCLI {
             if hasPbpaste {
                 return .hardDeny(risk: .urlExfiltration, reason: "Refused network shell command reading clipboard via pbpaste.")
@@ -478,25 +600,68 @@ public enum SafetyGate {
         return .allow
     }
 
-    // MARK: - Shell Parsing & Path Helpers (#4, #5, #7)
+    // MARK: - Shell Parsing & Path Helpers
 
-    /// Splits a shell command line into individual subcommands at unquoted `;`, `&&`, `||`, `|`, `&`, `\n`,
-    /// while also descending into `(...)`, `$(...)`, and backtick command substitutions so `(rm -rf ~)` and
-    /// `curl "...$(pbpaste | base64)"` are inspected cleanly.
-    private static func splitShellSubcommands(_ command: String) -> [String] {
+    private enum ShellSegmentKind {
+        case enterSubshell
+        case exitSubshell
+        case command(String, pipedFromPrevious: Bool)
+    }
+
+    private struct ShellSegment {
+        let kind: ShellSegmentKind
+    }
+
+    /// Finding #14: Removes heredoc body lines (`<<EOF ... EOF` / `<<-'EOF' ... EOF`) so plain text input
+    /// (e.g. a `git commit -F -` message line starting with `shutdown`) is not parsed as shell commands.
+    private static func stripHeredocBodies(_ command: String) -> String {
+        guard command.contains("<<") && command.contains("\n") else { return command }
+        let lines = command.components(separatedBy: "\n")
         var out: [String] = []
+        var activeDelim: String? = nil
+        for line in lines {
+            if let delim = activeDelim {
+                if line.trimmingCharacters(in: .whitespaces) == delim {
+                    activeDelim = nil
+                }
+                continue
+            }
+            out.append(line)
+            if let range = line.range(of: "<<") {
+                var rest = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
+                if rest.hasPrefix("-") { rest = rest.dropFirst().trimmingCharacters(in: .whitespaces) }
+                // Ignore `<<<` here-strings
+                if rest.hasPrefix("<") { continue }
+                let token = rest.split(whereSeparator: { $0.isWhitespace || $0 == ";" || $0 == "&" || $0 == "|" }).first.map(String.init) ?? ""
+                let unquoted = token.trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+                if !unquoted.isEmpty {
+                    activeDelim = unquoted
+                }
+            }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    /// Splits a shell command line into structured segments preserving subshell `( ... )` boundaries
+    /// (so `cd` inside `(...)` does not leak out), pipe continuity (for `xargs`), and `$(...)` substitutions.
+    private static func splitShellSubcommandsStructured(_ command: String) -> [ShellSegment] {
+        var out: [ShellSegment] = []
         var current = ""
         var inSingle = false
         var inDouble = false
         var escaped = false
+        var nextIsPiped = false
 
         let chars = Array(command)
         var i = 0
 
-        func flush() {
+        func flush(pipedAfter: Bool = false) {
             let t = current.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !t.isEmpty { out.append(t) }
+            if !t.isEmpty {
+                out.append(ShellSegment(kind: .command(t, pipedFromPrevious: nextIsPiped)))
+            }
             current.removeAll(keepingCapacity: true)
+            nextIsPiped = pipedAfter
         }
 
         while i < chars.count {
@@ -560,7 +725,9 @@ public enum SafetyGate {
                     j += 1
                 }
                 if !inner.isEmpty {
-                    out.append(contentsOf: splitShellSubcommands(inner))
+                    out.append(ShellSegment(kind: .enterSubshell))
+                    out.append(contentsOf: splitShellSubcommandsStructured(inner))
+                    out.append(ShellSegment(kind: .exitSubshell))
                 }
                 current.append("$(\(inner))")
                 i = j
@@ -585,17 +752,32 @@ public enum SafetyGate {
             }
 
             if !inSingle && !inDouble {
-                if c == ";" || c == "\n" || c == "|" || c == "&" {
-                    flush()
-                    if (c == "|" || c == "&") && i + 1 < chars.count && chars[i + 1] == c {
-                        i += 2
-                    } else {
-                        i += 1
-                    }
+                if c == ";" || c == "\n" {
+                    flush(pipedAfter: false)
+                    i += 1
                     continue
                 }
-                if c == "(" || c == ")" || c == "{" || c == "}" || c == "`" {
-                    flush()
+                if c == "|" || c == "&" {
+                    let isDouble = (i + 1 < chars.count && chars[i + 1] == c)
+                    let isPipe = (c == "|" && !isDouble)
+                    flush(pipedAfter: isPipe)
+                    i += isDouble ? 2 : 1
+                    continue
+                }
+                if c == "(" {
+                    flush(pipedAfter: false)
+                    out.append(ShellSegment(kind: .enterSubshell))
+                    i += 1
+                    continue
+                }
+                if c == ")" {
+                    flush(pipedAfter: false)
+                    out.append(ShellSegment(kind: .exitSubshell))
+                    i += 1
+                    continue
+                }
+                if c == "{" || c == "}" || c == "`" {
+                    flush(pipedAfter: false)
                     i += 1
                     continue
                 }
@@ -603,7 +785,7 @@ public enum SafetyGate {
             current.append(c)
             i += 1
         }
-        flush()
+        flush(pipedAfter: false)
         return out
     }
 
@@ -647,9 +829,23 @@ public enum SafetyGate {
 
     private static func extractCommandVerbAndArgs(_ tokens: [String]) -> (verb: String, args: [String])? {
         var idx = 0
-        let wrappers: Set<String> = ["sudo", "command", "builtin", "exec", "nohup", "time", "env"]
+        // Finding #7: Skip shell control-flow keywords (`then`, `do`, `else`, `elif`, `if`, `!`, etc.)
+        // and wrapper binaries (`sudo`, `nice`, `nohup`, `time`, `env`, `command`, `builtin`, `exec`).
+        let controlKeywords: Set<String> = ["if", "then", "elif", "else", "fi", "do", "done", "while", "until", "!"]
+        let wrappers: Set<String> = ["sudo", "command", "builtin", "exec", "nohup", "time", "env", "nice", "ionice", "stdbuf"]
+
+        if let first = tokens.first?.lowercased(), first == "for" || first == "case" || first == "select" {
+            // Loop/case header (`for f in *`) is not an executable command itself; body follows in next segment after `;` / `do`.
+            return nil
+        }
+
         while idx < tokens.count {
             let tok = tokens[idx]
+            let lowerTok = tok.lowercased()
+            if controlKeywords.contains(lowerTok) {
+                idx += 1
+                continue
+            }
             if envAssignRegex.firstMatch(in: tok, range: NSRange(tok.startIndex..., in: tok)) != nil {
                 idx += 1
                 continue
@@ -657,10 +853,10 @@ public enum SafetyGate {
             let base = URL(fileURLWithPath: tok).lastPathComponent.lowercased()
             if wrappers.contains(base) {
                 idx += 1
-                // Skip wrapper flags (e.g. `sudo -n -u root`, `env -i`).
+                // Skip wrapper flags (e.g. `sudo -n -u root`, `nice -n 10`, `env -i`).
                 while idx < tokens.count {
                     let next = tokens[idx]
-                    if next == "-u" || next == "-g" || next == "-C" || next == "-h" {
+                    if next == "-u" || next == "-g" || next == "-C" || next == "-h" || (base == "nice" && next == "-n") {
                         idx += 2
                     } else if next.hasPrefix("-") {
                         idx += 1
@@ -676,6 +872,18 @@ public enum SafetyGate {
             return (verb, Array(tokens[(idx + 1)...]))
         }
         return nil
+    }
+
+    private static func rmHasRecursiveFlag(_ args: [String]) -> Bool {
+        for arg in args {
+            if arg == "--" { break }
+            if arg == "--recursive" { return true }
+            if arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.count > 1 {
+                let flags = arg.dropFirst()
+                if flags.contains("r") || flags.contains("R") { return true }
+            }
+        }
+        return false
     }
 
     private static func checkDangerousRM(args: [String], cwd: String, homePath: String) -> String? {
@@ -714,42 +922,57 @@ public enum SafetyGate {
         let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        // Detect direct wildcard wipes like `*`, `./*`, `/*`, `~/*`, `$HOME/*`, `/Users/*`.
-        let strippedGlob: String
-        if trimmed == "*" || trimmed == "./*" {
-            strippedGlob = cwd
-        } else if trimmed.hasSuffix("/*") {
-            let prefix = String(trimmed.dropLast(2))
-            strippedGlob = resolveShellPath(prefix.isEmpty ? "/" : prefix, cwd: cwd, homePath: homePath)
-        } else {
-            strippedGlob = resolveShellPath(trimmed, cwd: cwd, homePath: homePath)
+        // Finding #7: Refuse recursive rm/delete on unresolved shell variables (`$D`, `${DIR}`, `$f` in home/root)
+        // when the variable is NOT `$HOME` / `${HOME}` (which we expand below).
+        let afterHomeSub = trimmed
+            .replacingOccurrences(of: "${HOME}", with: homePath)
+            .replacingOccurrences(of: "$HOME", with: homePath)
+        if afterHomeSub.contains("$") {
+            return "Refused destructive \(verb) on unresolved shell variable '\(rawTarget)' (pass an explicit literal path)."
         }
 
-        let protectedRoots: Set<String> = [
+        // Normalize trailing slashes & wildcard wipes (`*`, `./*`, `/*`, `~/*`, `~/*/`, `$HOME/*`, `/Users/*`).
+        var normalizedRaw = afterHomeSub
+        while normalizedRaw.count > 1 && normalizedRaw.hasSuffix("/") {
+            normalizedRaw.removeLast()
+        }
+        let strippedGlob: String
+        if normalizedRaw == "*" || normalizedRaw == "./*" {
+            strippedGlob = cwd
+        } else if normalizedRaw.hasSuffix("/*") {
+            let prefix = String(normalizedRaw.dropLast(2))
+            strippedGlob = resolveShellPath(prefix.isEmpty ? "/" : prefix, cwd: cwd, homePath: homePath)
+        } else {
+            strippedGlob = resolveShellPath(normalizedRaw, cwd: cwd, homePath: homePath)
+        }
+
+        // Finding #7: Compare macOS paths case-insensitively (`APFS` default is case-insensitive, so `/users/john` == `/Users/john`).
+        let lowerPath = strippedGlob.lowercased()
+        let lowerHome = homePath.lowercased()
+        let protectedRootsLower: Set<String> = [
             "/",
-            "/Users",
-            "/System",
-            "/Applications",
-            "/Library",
+            "/users",
+            "/system",
+            "/applications",
+            "/library",
             "/usr",
             "/bin",
             "/sbin",
             "/etc",
             "/var",
             "/private",
-            homePath,
+            lowerHome,
         ]
-        if protectedRoots.contains(strippedGlob) {
+        if protectedRootsLower.contains(lowerPath) {
             return "Refused destructive \(verb) targeting protected path '\(strippedGlob)' (raw: '\(rawTarget)')."
         }
-        // Also refuse deleting any top-level `/Users/<name>` home directory!
-        let parts = strippedGlob.split(separator: "/").map(String.init)
-        if parts.count == 2 && parts[0] == "Users" {
+        // Refuse deleting any top-level `/Users/<name>` home directory (case-insensitive)!
+        let parts = lowerPath.split(separator: "/").map(String.init)
+        if parts.count == 2 && parts[0] == "users" {
             return "Refused destructive \(verb) targeting user home directory '\(strippedGlob)'."
         }
-        // Refuse deleting direct parent of homePath (already covered by `/Users` and `/`, but guard custom homes too).
-        let homeParent = URL(fileURLWithPath: homePath).deletingLastPathComponent().standardizedFileURL.path
-        if strippedGlob == homeParent {
+        let homeParentLower = URL(fileURLWithPath: homePath).deletingLastPathComponent().standardizedFileURL.path.lowercased()
+        if lowerPath == homeParentLower {
             return "Refused destructive \(verb) targeting parent of home directory '\(strippedGlob)'."
         }
         return nil
@@ -763,6 +986,16 @@ public enum SafetyGate {
             expanded = homePath
         } else if expanded.hasPrefix("~/") {
             expanded = homePath + String(expanded.dropFirst(1))
+        } else if expanded.hasPrefix("~") {
+            // Finding #7: Resolve `~username` / `~username/...` (e.g. `~johnfink`) to `/Users/<username>`!
+            let rest = String(expanded.dropFirst(1))
+            if let slashIdx = rest.firstIndex(of: "/") {
+                let user = String(rest[..<slashIdx])
+                let tail = String(rest[slashIdx...])
+                if !user.isEmpty { expanded = "/Users/\(user)\(tail)" }
+            } else if !rest.isEmpty {
+                expanded = "/Users/\(rest)"
+            }
         }
         if expanded.hasPrefix("/") {
             return URL(fileURLWithPath: expanded).standardizedFileURL.path

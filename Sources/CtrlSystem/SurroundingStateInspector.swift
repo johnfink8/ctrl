@@ -50,12 +50,29 @@ public enum SurroundingStateInspector {
         }
 
         var containerRole: String? = nil
+        var containerID: String? = nil
         var totalRowCount: Int? = nil
         var selectedRowCount = 0
         var sampleTitles: [String] = []
 
         if let container = bestContainer {
             containerRole = container.role
+            let winTitle = container.node(kAXWindowAttribute)?.title ?? windows.first?.title ?? ""
+            let idPart: String = {
+                if !container.identifier.isEmpty { return "id:\(container.identifier)" }
+                if !container.title.isEmpty { return "title:\(container.title)" }
+                if let f = container.frame {
+                    // Quantize frame to 20pt buckets so minor scrollbar changes keep the same container ID
+                    // while distinct sidebars (e.g. Folders at x=0 vs Notes list at x=240) have distinct IDs!
+                    let qx = Int((f.origin.x / 20.0).rounded()) * 20
+                    let qy = Int((f.origin.y / 20.0).rounded()) * 20
+                    return "pos:\(qx),\(qy)"
+                }
+                return "anon"
+            }()
+            let appKey = app.bundleIdentifier ?? app.localizedName ?? "pid:\(app.processIdentifier)"
+            containerID = "\(appKey)|\(winTitle)|\(container.role)|\(idPart)"
+
             let allRows = container.rows
             if !allRows.isEmpty {
                 totalRowCount = allRows.count
@@ -78,6 +95,7 @@ public enum SurroundingStateInspector {
             focusedRole: focusedRole?.isEmpty == false ? focusedRole : nil,
             focusedTitle: focusedTitle,
             containerRole: containerRole,
+            containerID: containerID,
             totalRowCount: totalRowCount,
             selectedRowCount: selectedRowCount,
             selectedSampleTitles: sampleTitles,

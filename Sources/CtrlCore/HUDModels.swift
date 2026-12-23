@@ -43,32 +43,33 @@ public struct UtteranceQueue: Equatable, Sendable {
     }
 
     /// Drains entries with freshness handling: drops items older than `dropAfterSeconds` and reports
-    /// both surviving text (annotated if oldest surviving item exceeds `staleWarningSeconds`) and dropped count.
+    /// surviving text (annotated if oldest surviving item exceeds `staleWarningSeconds`), dropped count,
+    /// and human-readable summaries of any dropped items (Finding #10).
     public mutating func drainFresh(
         now: Date = Date(),
         staleWarningSeconds: TimeInterval = 20,
         dropAfterSeconds: TimeInterval = 90
-    ) -> (text: String?, droppedCount: Int, oldestAgeSeconds: TimeInterval) {
-        guard !entries.isEmpty else { return (nil, 0, 0) }
+    ) -> (text: String?, droppedCount: Int, droppedTexts: [String], oldestAgeSeconds: TimeInterval) {
+        guard !entries.isEmpty else { return (nil, 0, [], 0) }
         var kept: [Entry] = []
-        var dropped = 0
+        var droppedTexts: [String] = []
         for e in entries {
             let age = max(0, now.timeIntervalSince(e.timestamp))
             if age > dropAfterSeconds {
-                dropped += 1
+                droppedTexts.append("\(e.text) (\(Int(age.rounded()))s old)")
             } else {
                 kept.append(e)
             }
         }
         entries.removeAll()
-        guard !kept.isEmpty else { return (nil, dropped, 0) }
+        guard !kept.isEmpty else { return (nil, droppedTexts.count, droppedTexts, 0) }
         let oldestAge = kept.map { max(0, now.timeIntervalSince($0.timestamp)) }.max() ?? 0
         let joined = kept.map(\.text).joined(separator: " ")
         if oldestAge >= staleWarningSeconds {
             let ageSec = Int(oldestAge.rounded())
-            return ("[Queued \(ageSec)s ago — verify if still relevant] \(joined)", dropped, oldestAge)
+            return ("[Queued \(ageSec)s ago — verify if still relevant] \(joined)", droppedTexts.count, droppedTexts, oldestAge)
         }
-        return (joined, dropped, oldestAge)
+        return (joined, droppedTexts.count, droppedTexts, oldestAge)
     }
 
     public mutating func clear() {

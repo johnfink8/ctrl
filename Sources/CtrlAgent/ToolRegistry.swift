@@ -99,7 +99,7 @@ public enum ToolRegistry {
                     ],
                     "occurrence": [
                         "type": "integer",
-                        "description": "For select with match_text: 1-based occurrence index (default 1).",
+                        "description": "For select (with match_text) or insert (with after_text/before_text): 1-based occurrence index when a phrase appears multiple times.",
                     ],
                     "select_line": [
                         "type": "boolean",
