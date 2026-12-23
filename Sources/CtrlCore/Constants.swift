@@ -107,7 +107,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         microphoneDeviceID: UInt32? = nil,
         liveVADEnabled: Bool = false,
         vadSensitivity: Double = 0.5,
-        vadSilenceMs: Int = 650,
+        vadSilenceMs: Int = 800,
         pointerTolerance: PointerTolerance = .standard,
         excludedBundleIDs: [String] = CtrlConfig.defaultExcludedBundleIDs,
         actionTimeoutSeconds: TimeInterval = 15,

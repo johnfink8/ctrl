@@ -219,7 +219,7 @@ struct CtrlCoreTests {
         #expect(decoded.schemaVersion == CtrlConfig.currentSchemaVersion)
         #expect(decoded.sttBackend == .appleDictation)
         #expect(decoded.commandBarShortcut == "option+space")
-        #expect(decoded.vadSilenceMs == 650)
+        #expect(decoded.vadSilenceMs == 800)
     }
 
     // MARK: - PushToTalkStateMachine (Bare ⌃ Control + Chord Safety)
@@ -283,31 +283,51 @@ struct CtrlCoreTests {
     func localEOSDetectorBehavior() {
         var eos = LocalEOSDetector(sensitivity: 0.5, silenceTimeoutMs: 600, minSpeechDurationMs: 200, onsetFramesRequired: 2)
 
-        // Ambient silence frames keep phase idle
+        // Ambient silence frames keep phase idle (realistic quiet macOS mic ~0.0006 RMS)
         for i in 0..<5 {
-            #expect(eos.feed(rms: 0.005, at: Double(i) * 0.04) == .none)
+            #expect(eos.feed(rms: 0.0006, at: Double(i) * 0.04) == .none)
         }
 
         // Single-frame desk click does not trigger
-        #expect(eos.feed(rms: 0.15, at: 0.24) == .none)
-        #expect(eos.feed(rms: 0.005, at: 0.28) == .none)
+        #expect(eos.feed(rms: 0.08, at: 0.24) == .none)
+        #expect(eos.feed(rms: 0.0006, at: 0.28) == .none)
         #expect(eos.phase == .idle)
 
-        // Sustained speech triggers onset then ends cleanly after 600ms trailing silence
-        #expect(eos.feed(rms: 0.12, at: 1.00) == .none)
-        #expect(eos.feed(rms: 0.14, at: 1.04) == .speechStarted)
+        // Realistic MacBook/desk mic speech (~0.011 RMS) triggers onset and ends cleanly after trailing silence
+        #expect(eos.feed(rms: 0.011, at: 1.00) == .none)
+        #expect(eos.feed(rms: 0.013, at: 1.04) == .speechStarted)
         for step in 1...10 {
-            #expect(eos.feed(rms: 0.10, at: 1.04 + Double(step) * 0.04) == .none) // speech until 1.44s
+            #expect(eos.feed(rms: 0.010, at: 1.04 + Double(step) * 0.04) == .none) // speech until 1.44s
         }
         // Trailing silence
-        #expect(eos.feed(rms: 0.004, at: 1.70) == .none)
-        let end = eos.feed(rms: 0.004, at: 2.10) // 0.66s after last voice
+        #expect(eos.feed(rms: 0.0006, at: 1.70) == .none)
+        let end = eos.feed(rms: 0.0006, at: 2.10) // 0.66s after last voice
         if case .speechEnded(let dur) = end {
             #expect(dur > 1.0)
         } else {
             Issue.record("Expected speechEnded after trailing silence, got \(end)")
         }
         #expect(eos.phase == .idle)
+    }
+
+    @Test("LocalEOSDetector default 800ms timeout survives 720ms mid-clause pauses without premature cutoff")
+    func localEOSSurvivesMidClausePause() {
+        var eos = LocalEOSDetector() // default sensitivity=0.5, silenceTimeoutMs=800
+        for i in 0..<4 {
+            #expect(eos.feed(rms: 0.0006, at: Double(i) * 0.04) == .none)
+        }
+        #expect(eos.feed(rms: 0.012, at: 0.20) == .none)
+        #expect(eos.feed(rms: 0.014, at: 0.24) == .speechStarted)
+        #expect(eos.feed(rms: 0.011, at: 0.40) == .none)
+        // 720ms pause mid-clause must NOT end speech
+        for step in 1...18 {
+            #expect(eos.feed(rms: 0.0006, at: 0.40 + Double(step) * 0.04) == .none)
+        }
+        // Resume speaking
+        #expect(eos.feed(rms: 0.012, at: 1.16) == .none)
+        #expect(eos.feed(rms: 0.010, at: 1.24) == .none)
+        // 840ms trailing silence ends cleanly
+        #expect(eos.feed(rms: 0.0006, at: 2.08) == .speechEnded(durationSeconds: 1.84))
     }
 
     @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events")

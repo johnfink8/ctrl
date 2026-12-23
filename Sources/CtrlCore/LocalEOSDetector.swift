@@ -31,13 +31,13 @@ public struct LocalEOSDetector: Sendable {
     public var onsetFramesRequired: Int
 
     public private(set) var phase: Phase = .idle
-    public private(set) var noiseFloorRMS: Double = 0.008
+    public private(set) var noiseFloorRMS: Double = 0.0012
     private var consecutiveAboveCount = 0
     private var lastTranscriptFinal = false
 
     public init(
         sensitivity: Double = 0.5,
-        silenceTimeoutMs: Int = 650,
+        silenceTimeoutMs: Int = 800,
         minSpeechDurationMs: Int = 220,
         maxUtteranceSeconds: Double = 25.0,
         onsetFramesRequired: Int = 2
@@ -50,16 +50,17 @@ public struct LocalEOSDetector: Sendable {
     }
 
     /// Speech threshold derived from adaptive noise floor + sensitivity.
+    /// Calibrated against real macOS microphone RMS levels (ambient floor ~0.0005–0.0015, speech ~0.008–0.03).
     /// Higher sensitivity (1.0) lowers the required margin above noise floor; lower (0.1) raises it.
     public var speechThresholdRMS: Double {
-        let marginMultiplier = 3.8 - (sensitivity * 2.2) // 0.5 -> 2.7x noise floor; 1.0 -> 1.6x; 0.1 -> 3.58x
-        let absoluteMin = 0.032 - (sensitivity * 0.022)  // 0.5 -> 0.021; 1.0 -> 0.010; 0.1 -> 0.030
+        let marginMultiplier = 4.2 - (sensitivity * 2.0) // 0.5 -> 3.2x noise floor; 1.0 -> 2.2x; 0.1 -> 4.0x
+        let absoluteMin = 0.0055 - (sensitivity * 0.0040) // 0.5 -> 0.0035; 1.0 -> 0.0015; 0.1 -> 0.0051
         return max(noiseFloorRMS * marginMultiplier, absoluteMin)
     }
 
-    /// Hysteresis release threshold (slightly below onset threshold so soft trailing consonants don't chop).
+    /// Hysteresis release threshold (below onset threshold so soft trailing consonants don't chop).
     public var releaseThresholdRMS: Double {
-        speechThresholdRMS * 0.72
+        speechThresholdRMS * 0.65
     }
 
     public mutating func reset() {
@@ -89,8 +90,8 @@ public struct LocalEOSDetector: Sendable {
                 }
             } else {
                 consecutiveAboveCount = 0
-                // Slowly adapt ambient noise floor while idle (EMA clamped so loud bursts never blow it up).
-                noiseFloorRMS = min(0.08, max(0.002, noiseFloorRMS * 0.96 + clampedRMS * 0.04))
+                // Slowly adapt ambient noise floor while idle (EMA clamped so quiet mics track down to ~0.0003).
+                noiseFloorRMS = min(0.05, max(0.0003, noiseFloorRMS * 0.92 + clampedRMS * 0.08))
             }
             return .none
 
