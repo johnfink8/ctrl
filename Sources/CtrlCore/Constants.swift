@@ -56,6 +56,18 @@ public enum STTBackendChoice: String, Codable, CaseIterable, Equatable, Sendable
     }
 }
 
+public enum TTSBackendChoice: String, Codable, CaseIterable, Equatable, Sendable {
+    case appleSystem = "apple_system"
+    case openAICompatible = "openai_compatible"
+
+    public var displayName: String {
+        switch self {
+        case .appleSystem: return "macOS Built-in Voices"
+        case .openAICompatible: return "Local / LAN Server (/v1/audio/speech)"
+        }
+    }
+}
+
 public struct CtrlConfig: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 2
 
@@ -87,6 +99,18 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     public var sttTimeoutSeconds: TimeInterval
     public var maxScreenshotEdge: Int
     public var jpegQuality: Double
+    public var ttsEnabled: Bool
+    public var ttsBackend: TTSBackendChoice
+    /// Selected macOS `AVSpeechSynthesisVoice` identifier, or `nil` for auto best installed voice.
+    public var ttsVoiceIdentifier: String?
+    /// Relative speech rate multiplier (`0.75...1.45`, default `1.05`).
+    public var ttsRate: Double
+    /// Optional OpenAI-compatible `/v1/audio/speech` base URL (defaults to `serverBaseURL` when nil).
+    public var ttsServerURL: URL?
+    public var ttsServerModel: String
+    public var ttsServerVoice: String
+    /// When `ttsEnabled` is true, whether to also display the floating text panel alongside speech.
+    public var showAnswerPanelWithTTS: Bool
 
     public static let defaultExcludedBundleIDs: [String] = [
         "com.1password.1password",
@@ -117,7 +141,15 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         visionTimeoutSeconds: TimeInterval = 60,
         sttTimeoutSeconds: TimeInterval = 15,
         maxScreenshotEdge: Int = 1280,
-        jpegQuality: Double = 0.78
+        jpegQuality: Double = 0.78,
+        ttsEnabled: Bool = true,
+        ttsBackend: TTSBackendChoice = .appleSystem,
+        ttsVoiceIdentifier: String? = nil,
+        ttsRate: Double = 1.05,
+        ttsServerURL: URL? = nil,
+        ttsServerModel: String = "kokoro",
+        ttsServerVoice: String = "af_heart",
+        showAnswerPanelWithTTS: Bool = true
     ) {
         self.schemaVersion = schemaVersion
         self.serverBaseURL = serverBaseURL
@@ -141,6 +173,14 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.sttTimeoutSeconds = sttTimeoutSeconds
         self.maxScreenshotEdge = maxScreenshotEdge
         self.jpegQuality = jpegQuality
+        self.ttsEnabled = ttsEnabled
+        self.ttsBackend = ttsBackend
+        self.ttsVoiceIdentifier = ttsVoiceIdentifier
+        self.ttsRate = ttsRate
+        self.ttsServerURL = ttsServerURL
+        self.ttsServerModel = ttsServerModel
+        self.ttsServerVoice = ttsServerVoice
+        self.showAnswerPanelWithTTS = showAnswerPanelWithTTS
     }
 
     enum CodingKeys: String, CodingKey {
@@ -151,6 +191,8 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         case pointerTolerance, excludedBundleIDs
         case actionTimeoutSeconds, visionTimeoutSeconds, sttTimeoutSeconds
         case maxScreenshotEdge, jpegQuality
+        case ttsEnabled, ttsBackend, ttsVoiceIdentifier, ttsRate
+        case ttsServerURL, ttsServerModel, ttsServerVoice, showAnswerPanelWithTTS
     }
 
     /// Forward/backward-compatible decoding: adding new fields preserves all previously saved settings.
@@ -179,6 +221,14 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.sttTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .sttTimeoutSeconds) ?? d.sttTimeoutSeconds
         self.maxScreenshotEdge = try c.decodeIfPresent(Int.self, forKey: .maxScreenshotEdge) ?? d.maxScreenshotEdge
         self.jpegQuality = try c.decodeIfPresent(Double.self, forKey: .jpegQuality) ?? d.jpegQuality
+        self.ttsEnabled = try c.decodeIfPresent(Bool.self, forKey: .ttsEnabled) ?? d.ttsEnabled
+        self.ttsBackend = try c.decodeIfPresent(TTSBackendChoice.self, forKey: .ttsBackend) ?? d.ttsBackend
+        self.ttsVoiceIdentifier = try c.decodeIfPresent(String.self, forKey: .ttsVoiceIdentifier)
+        self.ttsRate = try c.decodeIfPresent(Double.self, forKey: .ttsRate) ?? d.ttsRate
+        self.ttsServerURL = try c.decodeIfPresent(URL.self, forKey: .ttsServerURL)
+        self.ttsServerModel = try c.decodeIfPresent(String.self, forKey: .ttsServerModel) ?? d.ttsServerModel
+        self.ttsServerVoice = try c.decodeIfPresent(String.self, forKey: .ttsServerVoice) ?? d.ttsServerVoice
+        self.showAnswerPanelWithTTS = try c.decodeIfPresent(Bool.self, forKey: .showAnswerPanelWithTTS) ?? d.showAnswerPanelWithTTS
     }
 }
 

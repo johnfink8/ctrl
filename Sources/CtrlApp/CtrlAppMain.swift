@@ -15,6 +15,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     private var setupNeededItem: NSMenuItem!
     private var commandBarMenuItem: NSMenuItem!
     private var liveToggleItem: NSMenuItem!
+    private var ttsToggleItem: NSMenuItem!
     private var reopenAnswerItem: NSMenuItem!
     private var settingsWindow: NSWindow?
     private var settingsPaneState = SettingsPaneSelection()
@@ -109,6 +110,10 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         liveToggleItem.target = self
         menu.addItem(liveToggleItem)
 
+        ttsToggleItem = NSMenuItem(title: "Speak Replies", action: #selector(handleToggleTTS), keyEquivalent: "s")
+        ttsToggleItem.target = self
+        menu.addItem(ttsToggleItem)
+
         let newThreadItem = NSMenuItem(title: "New Thread", action: #selector(handleNewThread), keyEquivalent: "n")
         newThreadItem.target = self
         menu.addItem(newThreadItem)
@@ -171,6 +176,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             liveToggleItem?.title = "Toggle Live Listening"
         }
+        ttsToggleItem?.state = controller.config.ttsEnabled ? .on : .off
         reopenAnswerItem?.isHidden = !controller.answerDeck.hasHistory || controller.answerDeck.isVisible
     }
 
@@ -184,6 +190,11 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleToggleLive() {
         controller.toggleLiveListening()
+        refreshMenuState()
+    }
+
+    @objc private func handleToggleTTS() {
+        controller.toggleTTS()
         refreshMenuState()
     }
 

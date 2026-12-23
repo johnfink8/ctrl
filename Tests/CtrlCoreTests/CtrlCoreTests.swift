@@ -219,6 +219,9 @@ struct CtrlCoreTests {
         #expect(decoded.schemaVersion == CtrlConfig.currentSchemaVersion)
         #expect(decoded.sttBackend == .appleDictation)
         #expect(decoded.sttLocaleIdentifier == "en_US")
+        #expect(decoded.ttsEnabled == true)
+        #expect(decoded.ttsBackend == .appleSystem)
+        #expect(decoded.showAnswerPanelWithTTS == true)
         #expect(decoded.commandBarShortcut == "option+space")
         #expect(decoded.vadSilenceMs == 800)
     }
@@ -746,5 +749,39 @@ struct CtrlCoreTests {
         #expect(contents.contains("Second question"))
         #expect(contents.contains("Here is reply two."))
         #expect(!contents.contains("scroll down"))
+    }
+
+    @Test("SpeechTextSanitizer strips markdown syntax and URLs for natural TTS")
+    func speechTextSanitizerCleansMarkdown() {
+        let raw = """
+        ### Summary
+        - Fixed **`axSetValue`** in [Executor.swift](file:///tmp/Executor.swift).
+        Check https://example.com/some/long/path?x=1 for details.
+        ```swift
+        let hidden = 42
+        ```
+        """
+        let clean = SpeechTextSanitizer.cleanForSpeech(raw)
+        #expect(!clean.contains("#"))
+        #expect(!clean.contains("**"))
+        #expect(!clean.contains("`"))
+        #expect(!clean.contains("file://"))
+        #expect(!clean.contains("let hidden = 42"))
+        #expect(clean.contains("Summary"))
+        #expect(clean.contains("Fixed axSetValue in Executor.swift."))
+        #expect(clean.contains("example.com"))
+    }
+
+    @Test("SentenceStreamBuffer emits sentences on real boundaries without splitting filenames or abbreviations")
+    func sentenceStreamBufferBoundaries() {
+        var buf = SentenceStreamBuffer()
+        let first = buf.append("Checked Executor.swift ")
+        #expect(first.isEmpty)
+        let second = buf.append("e.g. version 1.2 works. ")
+        #expect(second == ["Checked Executor.swift e.g. version 1.2 works."])
+        let third = buf.append("Next sentence")
+        #expect(third.isEmpty)
+        let flushed = buf.flushRemaining()
+        #expect(flushed == ["Next sentence"])
     }
 }

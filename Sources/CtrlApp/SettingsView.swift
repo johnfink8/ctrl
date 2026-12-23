@@ -228,6 +228,9 @@ private struct InteractionSettingsPane: View {
     let controller: AppController
     @State private var customPTTDraft = ""
     @State private var commandBarDraft = ""
+    @State private var ttsURLDraft = ""
+    @State private var ttsModelDraft = ""
+    @State private var ttsVoiceDraft = ""
     @State private var shortcutError: String?
 
     /// M3: Global shortcuts MUST include at least one modifier key so bare letters (e.g. `o`)
@@ -394,13 +397,115 @@ private struct InteractionSettingsPane: View {
                     step: 50
                 )
             }
+
+            Section("Spoken Output (Text-to-Speech)") {
+                Toggle("Speak Replies Aloud", isOn: Binding(
+                    get: { controller.config.ttsEnabled },
+                    set: { on in controller.applyConfig { $0.ttsEnabled = on } }
+                ))
+
+                if controller.config.ttsEnabled {
+                    Picker("TTS Engine", selection: Binding(
+                        get: { controller.config.ttsBackend },
+                        set: { b in controller.applyConfig { $0.ttsBackend = b } }
+                    )) {
+                        ForEach(TTSBackendChoice.allCases, id: \.self) { choice in
+                            Text(choice.displayName).tag(choice)
+                        }
+                    }
+
+                    if controller.config.ttsBackend == .appleSystem {
+                        HStack {
+                            Picker("Voice", selection: Binding(
+                                get: { controller.config.ttsVoiceIdentifier ?? "" },
+                                set: { id in controller.applyConfig { $0.ttsVoiceIdentifier = id.isEmpty ? nil : id } }
+                            )) {
+                                Text("Auto (Best Installed)").tag("")
+                                ForEach(controller.availableTTSVoices) { v in
+                                    Text(v.displayName).tag(v.identifier)
+                                }
+                            }
+                            Button("Test") {
+                                controller.testTTSVoice()
+                            }
+                        }
+                        if !controller.availableTTSVoices.contains(where: { $0.qualityRank >= 2 }) {
+                            Text("Tip: Download Premium or Enhanced voices in System Settings → Accessibility → Read & Speak → Voices for much more natural speech.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        HStack {
+                            TextField("TTS Server Base URL (blank = inference server)", text: $ttsURLDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { commitTTSServerURL() }
+                            Button("Apply") { commitTTSServerURL() }
+                            Button("Test") { controller.testTTSVoice() }
+                        }
+                        HStack {
+                            TextField("Model (e.g. kokoro)", text: $ttsModelDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: ttsModelDraft) { _, next in
+                                    let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !clean.isEmpty { controller.applyConfig { $0.ttsServerModel = clean } }
+                                }
+                            TextField("Voice (e.g. af_heart)", text: $ttsVoiceDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: ttsVoiceDraft) { _, next in
+                                    let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !clean.isEmpty { controller.applyConfig { $0.ttsServerVoice = clean } }
+                                }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Speaking Rate")
+                            Spacer()
+                            Text(String(format: "%.2f×", controller.config.ttsRate))
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { controller.config.ttsRate },
+                                set: { v in controller.applyConfig { $0.ttsRate = v } }
+                            ),
+                            in: 0.75...1.45,
+                            step: 0.05
+                        )
+                    }
+
+                    Toggle("Also show floating text panel", isOn: Binding(
+                        get: { controller.config.showAnswerPanelWithTTS },
+                        set: { on in controller.applyConfig { $0.showAnswerPanelWithTTS = on } }
+                    ))
+
+                    Text("Live Listening pauses automatically while speaking to avoid echo. Hold ⌃ Control or press Esc anytime to interrupt.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped)
         .onAppear {
             commandBarDraft = controller.config.commandBarShortcut
+            ttsURLDraft = controller.config.ttsServerURL?.absoluteString ?? ""
+            ttsModelDraft = controller.config.ttsServerModel
+            ttsVoiceDraft = controller.config.ttsServerVoice
             if case .customCombo(let c) = controller.config.pushToTalkTrigger {
                 customPTTDraft = c
             }
+        }
+    }
+
+    private func commitTTSServerURL() {
+        let trimmed = ttsURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            controller.applyConfig { $0.ttsServerURL = nil }
+            return
+        }
+        if let u = URL(string: trimmed), (u.scheme == "http" || u.scheme == "https"), u.host != nil {
+            controller.applyConfig { $0.ttsServerURL = u }
         }
     }
 }

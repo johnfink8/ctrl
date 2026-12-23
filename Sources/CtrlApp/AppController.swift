@@ -50,6 +50,7 @@ final class AppController {
     var micPermission: AVAuthorizationStatus = .notDetermined
     var availableMicrophones: [AudioInputDevice] = []
     var availableSTTLocaleOptions: [STTLocaleOption] = []
+    var availableTTSVoices: [TTSVoiceOption] = []
     var sttLocaleStatus: String?
     var inventory: SystemInventory
 
@@ -76,6 +77,7 @@ final class AppController {
     // Backing services
     let configStore = CtrlConfigStore()
     let replyLog = ReplyLogWriter()
+    let speaker = SpeechSpeaker()
     private(set) var store: CtrlStore?
     private var coordinator: TurnCoordinator?
     private let inputMonitor: GlobalInputMonitor
@@ -99,6 +101,7 @@ final class AppController {
     private var pttActive = false
     private var liveSessionStarted = false
     private var liveHasTranscript = false
+    private var turnSpeechState: [UUID: (buffer: SentenceStreamBuffer, spokeAny: Bool)] = [:]
 
     // Panel visibility hooks wired by CtrlAppDelegate
     var onHUDStateChanged: ((HUDState) -> Void)?
@@ -135,6 +138,10 @@ final class AppController {
         rebuildCoordinator()
         reloadMemorySnapshots()
         wireInputMonitor()
+        speaker.onSpeakingStateChanged = { [weak self] speaking in
+            guard let self else { return }
+            self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening || speaking)
+        }
     }
 
     // MARK: - Lifecycle & Live Settings Apply
@@ -159,6 +166,7 @@ final class AppController {
         // M1: App quit stops the mic WITHOUT flipping persisted `config.liveVADEnabled` off!
         cancelIdleCompaction()
         stopAnswerExpiryTimer()
+        speaker.stop()
         utteranceQueue.clear()
         voiceGeneration &+= 1
         finalizeTask?.cancel()
@@ -233,9 +241,15 @@ final class AppController {
             }
         }
 
-        if oldLocale != config.sttLocaleIdentifier && config.sttBackend == .appleDictation {
-            let nextLocale = config.sttLocaleIdentifier
-            Task { await ensureSTTLocaleAssets(nextLocale) }
+        if oldLocale != config.sttLocaleIdentifier {
+            availableTTSVoices = SpeechSpeaker.availableAppleVoices(preferredLocaleIdentifier: config.sttLocaleIdentifier)
+            if config.sttBackend == .appleDictation {
+                let nextLocale = config.sttLocaleIdentifier
+                Task { await ensureSTTLocaleAssets(nextLocale) }
+            }
+        }
+        if !config.ttsEnabled {
+            speaker.stop()
         }
 
         if oldLive != config.liveVADEnabled {
@@ -252,6 +266,7 @@ final class AppController {
         hasScreenRecording = ScreenCapturer.hasPermission
         micPermission = MicStreamer.permission
         availableMicrophones = AudioDeviceCatalog.inputDevices()
+        availableTTSVoices = SpeechSpeaker.availableAppleVoices(preferredLocaleIdentifier: config.sttLocaleIdentifier)
         if !hotkeysActive && hasAccessibility {
             hotkeysActive = inputMonitor.start()
             hotkeysError = inputMonitor.error
@@ -381,15 +396,18 @@ final class AppController {
 
         cancelIdleCompaction()
         pillDismissTask?.cancel()
+        speaker.stop()
         activeTurnCount += 1
         let turnID = UUID()
         onStatusGlyphAccentChanged?(true)
         setHUD(.acting(status: text))
 
         Task {
+            self.turnSpeechState[turnID] = (SentenceStreamBuffer(), false)
             defer {
+                self.turnSpeechState.removeValue(forKey: turnID)
                 self.activeTurnCount = max(0, self.activeTurnCount - 1)
-                self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening)
+                self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening || self.speaker.isSpeaking)
                 self.flushQueuedUtterancesIfReady()
             }
             let result = await coord.runTurn(
@@ -400,10 +418,21 @@ final class AppController {
                         guard let self else { return }
                         switch event {
                         case .textDelta(let delta):
-                            self.answerDeck.appendStreamDelta(turnID: turnID, prompt: text, delta: delta)
+                            let showPanel = !self.config.ttsEnabled || self.config.showAnswerPanelWithTTS
+                            if showPanel {
+                                self.answerDeck.appendStreamDelta(turnID: turnID, prompt: text, delta: delta)
+                            }
+                            if self.config.ttsEnabled, var st = self.turnSpeechState[turnID] {
+                                let sentences = st.buffer.append(delta)
+                                for sentence in sentences {
+                                    st.spokeAny = true
+                                    self.speaker.speakSentence(sentence, config: self.config)
+                                }
+                                self.turnSpeechState[turnID] = st
+                            }
                             // Clear "Reasoning…" / "Acting…" as soon as real reply text starts streaming
                             // so the inline status strip doesn't steal height and jump when the turn finishes.
-                            if self.answerDeck.isVisible {
+                            if self.answerDeck.isVisible || self.config.ttsEnabled {
                                 switch self.hudState {
                                 case .thinking, .acting:
                                     self.hudState = .idle
@@ -431,8 +460,27 @@ final class AppController {
             switch result.status {
             case .completed:
                 if !result.answerText.isEmpty {
-                    self.answerDeck.finishTurn(turnID: turnID, prompt: text, finalText: result.answerText)
-                    self.ensureAnswerExpiryTimer()
+                    let showPanel = !self.config.ttsEnabled || self.config.showAnswerPanelWithTTS
+                    if showPanel {
+                        self.answerDeck.finishTurn(turnID: turnID, prompt: text, finalText: result.answerText)
+                        self.ensureAnswerExpiryTimer()
+                    }
+                    if self.config.ttsEnabled {
+                        var st = self.turnSpeechState[turnID] ?? (SentenceStreamBuffer(), false)
+                        let tail = st.buffer.flushRemaining()
+                        if !tail.isEmpty {
+                            for sentence in tail {
+                                st.spokeAny = true
+                                self.speaker.speakSentence(sentence, config: self.config)
+                            }
+                        } else if !st.spokeAny {
+                            let cleaned = SpeechTextSanitizer.cleanForSpeech(result.answerText)
+                            if !cleaned.isEmpty {
+                                self.speaker.speakSentence(cleaned, config: self.config)
+                            }
+                        }
+                        self.turnSpeechState[turnID] = st
+                    }
                     do {
                         try self.replyLog.append(prompt: text, reply: result.answerText)
                     } catch {
@@ -451,6 +499,7 @@ final class AppController {
                 self.setHUD(.acting(status: result.answerText))
                 self.scheduleAutoDismiss(after: 0.9)
             case .cancelled:
+                self.speaker.stop()
                 self.answerDeck.stopStreaming(turnID: turnID)
                 self.ensureAnswerExpiryTimer()
                 self.utteranceQueue.clear()
@@ -465,9 +514,19 @@ final class AppController {
         }
     }
 
+    func toggleTTS() {
+        applyConfig { $0.ttsEnabled.toggle() }
+    }
+
+    func testTTSVoice() {
+        speaker.stop()
+        speaker.speakSentence("Hey, I'm control. Ready when you are.", config: config)
+    }
+
     func dismissHUD() {
         pillDismissTask?.cancel()
         stopAnswerExpiryTimer()
+        speaker.stop()
         isHUDHovered = false
         answerDeck.dismiss()
         if !isTurnRunning && !isCapturingVoice {
@@ -663,6 +722,21 @@ final class AppController {
     }
 
     private func handleLiveVADChunk(_ pcm: Data) {
+        // Gate Live VAD while ctrl is speaking aloud (+ short acoustic tail) so speakers never self-trigger.
+        if speaker.isWithinEchoGuard() {
+            if liveSessionStarted {
+                liveSessionStarted = false
+                liveHasTranscript = false
+                streamingSTT?.cancel()
+                streamingSTT = nil
+                streamingStartTask?.cancel()
+                streamingStartTask = nil
+            }
+            eosDetector.reset()
+            preRoll = AudioPreRollBuffer(maxChunks: 20)
+            return
+        }
+
         let samples = pcm.withUnsafeBytes { raw -> [Int16] in
             let ptr = raw.bindMemory(to: Int16.self)
             return Array(ptr)
@@ -740,6 +814,7 @@ final class AppController {
 
     private func handlePTTStartListening() {
         cancelIdleCompaction()
+        speaker.stop()
         guard MicStreamer.permission == .authorized else {
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 Task { @MainActor [weak self] in self?.refreshPermissionsAndDevices() }
@@ -1128,6 +1203,9 @@ final class AppController {
         inputMonitor.onEscape = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if self.speaker.isSpeaking {
+                    self.speaker.stop()
+                }
                 if self.answerDeck.isVisible {
                     self.dismissHUD()
                 }
@@ -1139,6 +1217,7 @@ final class AppController {
                 let wasLive = self.isLiveListening
                 // B3: Bump generation, cancel finalizing speech, stop Live, and flush ALL queued turns!
                 self.cancelIdleCompaction()
+                self.speaker.stop()
                 self.utteranceQueue.clear()
                 self.voiceGeneration &+= 1
                 self.finalizeTask?.cancel()
