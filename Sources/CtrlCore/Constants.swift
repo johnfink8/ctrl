@@ -97,7 +97,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         schemaVersion: Int = CtrlConfig.currentSchemaVersion,
         serverBaseURL: URL = Ctrl.defaultServerURL,
         modelID: String = Ctrl.defaultModelID,
-        thinkingMode: ThinkingMode = .off,
+        thinkingMode: ThinkingMode = .escalate,
         coordinateSpace: CoordinateSpace = .norm1000,
         sttBackend: STTBackendChoice = .appleDictation,
         sttModelID: String = "whisper-1",

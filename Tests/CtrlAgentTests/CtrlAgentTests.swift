@@ -118,7 +118,7 @@ struct CtrlAgentTests {
         let initial = store.load()
         #expect(initial.pushToTalkTrigger == .controlKey)
         #expect(initial.coordinateSpace == .norm1000)
-        #expect(initial.thinkingMode == .off)
+        #expect(initial.thinkingMode == .escalate)
 
         try store.update { $0.pushToTalkTrigger = .rightControl; $0.liveVADEnabled = true }
         let reloaded = store.load()

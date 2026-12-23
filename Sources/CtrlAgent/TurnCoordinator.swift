@@ -735,6 +735,7 @@ public actor TurnCoordinator {
         var lastCallSignature: String?
         var repeatedCallCount = 0
         var totalCallCounts: [String: Int] = [:]
+        var semanticRepeatCounts: [String: Int] = [:]
         var lastAXTableHash: String? = axContext.map { ElementOrdering.tableHash(of: $0.elements) }
         var unchangedAXStreak = 0
         var stuckRecoveryAttempts = 0
@@ -874,9 +875,28 @@ public actor TurnCoordinator {
                 if isCycleCapped {
                     totalCallCounts[sig, default: 0] += 1
                 }
-                let cycleHit = isCycleCapped && totalCallCounts[sig, default: 0] >= max(limits.maxRepeatedIdenticalCalls, 3)
+                // Semantic repeat tracking: catches loops where table_id or scroll pages increment
+                // (`scroll(top, pages=5/10/15)` or `ax_press` on the exact same label across fresh tables).
+                var semanticKey: String? = nil
+                if call.name == "scroll", let dir = try? call.arguments.optionalString("direction")?.lowercased() {
+                    semanticKey = "scroll::\(dir)"
+                } else if call.name == "ax_press",
+                          let tid = try? call.arguments.optionalString("table_id"),
+                          let eid = try? call.arguments.optionalInt("element_id"),
+                          let el = await environment.lookupElement(tableID: tid, elementID: eid) {
+                    semanticKey = "ax_press::\(el.role)::\(el.displayName.lowercased())"
+                }
+                if let sk = semanticKey {
+                    semanticRepeatCounts[sk, default: 0] += 1
+                }
+                let semanticThreshold = call.name == "scroll" ? 4 : max(limits.maxRepeatedIdenticalCalls, 3)
+                let semanticHit = semanticKey.map { semanticRepeatCounts[$0, default: 0] >= semanticThreshold } ?? false
+                let cycleHit = (isCycleCapped && totalCallCounts[sig, default: 0] >= max(limits.maxRepeatedIdenticalCalls, 3)) || semanticHit
                 if repeatedCallCount >= limits.maxRepeatedIdenticalCalls || cycleHit {
-                    let count = max(repeatedCallCount, totalCallCounts[sig, default: 0])
+                    let count = max(
+                        repeatedCallCount,
+                        max(totalCallCounts[sig, default: 0], semanticKey.map { semanticRepeatCounts[$0, default: 0] } ?? 0)
+                    )
                     if stuckRecoveryAttempts == 0 {
                         // First loop signal: send one thinking+planning recovery turn with a system note
                         // instead of aborting immediately so the model can reason its way out!
@@ -885,7 +905,9 @@ public actor TurnCoordinator {
                         repeatedCallCount = 0
                         lastCallSignature = nil
                         totalCallCounts.removeAll()
-                        let note = "System note: you seem to be repeating '\(call.name)' (\(count)x) without making progress. Stop repeating this call — step back, reason about why it didn't work, and either try a different tool (such as browser, get_ax_elements with filter, menu_bar, windows, scroll, open_app, or query_app) or explain concisely to the user what you see."
+                        semanticRepeatCounts.removeAll()
+                        let targetDesc = semanticKey ?? call.name
+                        let note = "System note: you seem to be repeating '\(targetDesc)' (\(count)x) without making progress. Stop repeating this action — step back, reason about why it didn't work, and either try a genuinely different approach (such as get_ax_elements with filter, browser, menu_bar, windows, or open_app) or explain concisely to the user what you see."
                         let payload = encodeToolJSON([
                             "ok": .bool(false),
                             "error": .string("loop_detected"),

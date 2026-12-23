@@ -136,8 +136,8 @@ private struct ServerSettingsPane: View {
                     get: { controller.config.thinkingMode },
                     set: { m in controller.applyConfig { $0.thinkingMode = m } }
                 )) {
-                    Text("Off (Fastest — recommended)").tag(ThinkingMode.off)
-                    Text("Escalate on complex / stuck").tag(ThinkingMode.escalate)
+                    Text("Escalate on complex / stuck (Recommended)").tag(ThinkingMode.escalate)
+                    Text("Off (Fastest)").tag(ThinkingMode.off)
                     Text("Always On").tag(ThinkingMode.on)
                 }
 
