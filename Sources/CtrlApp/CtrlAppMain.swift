@@ -260,16 +260,28 @@ struct CtrlAppMain {
         let args = Array(CommandLine.arguments.dropFirst())
         if let idx = args.firstIndex(of: "--probe-ax") {
             let targetName = (idx + 1 < args.count) ? args[idx + 1] : nil
-            let app = targetName.flatMap { Apps.find($0) }
-            print("AXPermission.trusted=\(AXPermission.trusted) target=\(app?.localizedName ?? targetName ?? "frontmost")")
-            if let snap = AXSearch.captureTable(of: app, limit: 40) {
+            let filterArg = (idx + 2 < args.count) ? args[idx + 2] : nil
+            let app = targetName.flatMap { BrowserInspector.findRunningBrowserApp($0) ?? Apps.find($0) }
+            print("AXPermission.trusted=\(AXPermission.trusted) target=\(app?.localizedName ?? targetName ?? "frontmost") filter=\(filterArg ?? "-")")
+            if let snap = AXSearch.captureTable(of: app, limit: 50, filter: filterArg) {
                 print("Captured \(snap.elements.count) elements in \(snap.captureMs)ms for \(snap.appName) (\(snap.bundleID ?? "")):")
-                for el in snap.elements.prefix(20) {
+                for el in snap.elements.prefix(40) {
                     print("  #\(el.n ?? 0) \(el.role) title=\(el.title ?? "-") label=\(el.label ?? "-") ph=\(el.placeholder ?? "-") val=\(el.value ?? "-")")
                 }
             } else {
                 print("captureTable returned nil")
             }
+            return
+        }
+        if let idx = args.firstIndex(of: "--probe-web") {
+            let targetName = (idx + 1 < args.count) ? args[idx + 1] : nil
+            let filterArg = (idx + 2 < args.count) ? args[idx + 2] : nil
+            let start = DispatchTime.now().uptimeNanoseconds
+            let res = BrowserInspector.readPage(app: targetName, filter: filterArg)
+            let ms = Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000.0
+            print("readPage ok=\(res.ok) elapsed=\(String(format: "%.1f", ms))ms app=\(res.app) url=\(res.pageURL ?? "-")")
+            if let err = res.error { print("error: \(err)") }
+            print(res.output)
             return
         }
         let app = NSApplication.shared

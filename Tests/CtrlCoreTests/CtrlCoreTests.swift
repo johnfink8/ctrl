@@ -485,6 +485,40 @@ struct CtrlCoreTests {
         } else {
             Issue.record("Expected windows focus on 1Password to be hard-denied")
         }
+
+        let excludedBrowserArg = SafetyContext(
+            toolName: "browser",
+            arguments: ToolArguments(["action": .string("read_page"), "app": .string("1Password")]),
+            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs,
+            targetBundleID: "com.1password.1password"
+        )
+        if case .hardDeny(let risk, _) = SafetyGate.evaluate(excludedBrowserArg) {
+            #expect(risk == .excludedApp)
+        } else {
+            Issue.record("Expected browser tool targeting excluded app to be hard-denied")
+        }
+
+        let excludedBrowserFrontmost = SafetyContext(
+            toolName: "browser",
+            arguments: ToolArguments(["action": .string("read_page")]),
+            frontmostAppName: "1Password",
+            frontmostBundleID: "com.1password.1password",
+            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs
+        )
+        if case .hardDeny(let risk, _) = SafetyGate.evaluate(excludedBrowserFrontmost) {
+            #expect(risk == .excludedApp)
+        } else {
+            Issue.record("Expected browser tool with excluded frontmost app to be hard-denied")
+        }
+
+        let allowedBrowserRead = SafetyContext(
+            toolName: "browser",
+            arguments: ToolArguments(["action": .string("read_page")]),
+            frontmostAppName: "Google Chrome",
+            frontmostBundleID: "com.google.Chrome",
+            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs
+        )
+        #expect(SafetyGate.evaluate(allowedBrowserRead) == .allow)
     }
 
     @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events")

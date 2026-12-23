@@ -1065,6 +1065,8 @@ final class AppController {
         case "get_ax_elements": return "Scanning window…"
         case "menu_bar": return "Using menu bar…"
         case "windows": return "Managing windows…"
+        case "browser": return "Using browser…"
+        case "clipboard": return "Using clipboard…"
         case "read_clipboard": return "Reading clipboard…"
         case "set_clipboard": return "Copying to clipboard…"
         case "search_history": return "Searching history…"

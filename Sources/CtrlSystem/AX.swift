@@ -36,6 +36,7 @@ public struct AXNode: CustomStringConvertible, @unchecked Sendable {
     public func string(_ name: String) -> String? {
         guard let v = attr(name) else { return nil }
         if let s = v as? String { return s }
+        if let u = v as? URL { return u.absoluteString }
         if let n = v as? NSNumber { return n.stringValue }
         return nil
     }

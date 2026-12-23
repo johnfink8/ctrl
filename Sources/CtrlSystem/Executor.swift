@@ -71,7 +71,17 @@ public final class DesktopExecutor: @unchecked Sendable {
         injected.begin()
         defer { injected.end() }
 
-        let supportsAXPress = entry.ref.actions.contains(kAXPressAction)
+        let actions = entry.ref.actions
+        // If pressing an off-screen web/scroll element found by filtered AX search (either outside all
+        // displays or clipped to <=1px by Chromium), scroll it into view first.
+        let clippedZero = entry.snapshot.frame.count == 4 && (entry.snapshot.frame[2] <= 1 || entry.snapshot.frame[3] <= 1)
+        let offDisplay = entry.snapshot.center.map { Displays.containing(CGPoint(x: $0.x, y: $0.y)) == nil } ?? true
+        if actions.contains("AXScrollToVisible"), (clippedZero || offDisplay) {
+            _ = entry.ref.perform("AXScrollToVisible")
+            usleep(40_000)
+        }
+
+        let supportsAXPress = actions.contains(kAXPressAction)
         if supportsAXPress {
             let err = entry.ref.performWithError(kAXPressAction)
             switch err {
@@ -109,7 +119,7 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
 
         // Single coordinate-click fallback ONLY when the element does not support AXPress.
-        if let center = entry.snapshot.center {
+        if let center = AXSearch.snapshot(entry.ref)?.center ?? entry.snapshot.center {
             let events = EventPlanner.clickGlobal(x: center.x, y: center.y)
             do {
                 try postAll(events, to: .system)

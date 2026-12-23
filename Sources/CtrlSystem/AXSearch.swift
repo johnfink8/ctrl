@@ -55,7 +55,7 @@ public enum AXSearch {
     private static let wokenPIDs = LockedPIDSet()
 
     public static let roles: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union([
-        "AXStaticText", "AXCell", "AXRow", "AXImage", "AXLink", "AXDisclosureTriangle",
+        "AXStaticText", "AXHeading", "AXCell", "AXRow", "AXImage", "AXLink", "AXDisclosureTriangle",
     ])
 
     public static let interactiveRoles: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union([
@@ -92,11 +92,33 @@ public enum AXSearch {
         )
     }
 
+    /// Pure token matcher for `get_ax_elements(filter: ...)`:
+    /// returns `2` when every query token matches (order-independent, so `"changed files"` matches `"Files changed"`),
+    /// `1` when a multi-token query matches at least one >=3-char token, and `0` otherwise.
+    public static func filterMatchScore(info: AXElementInfo, filter: String) -> Int {
+        let tokens = BrowserInspector.filterTokens(filter)
+        guard !tokens.isEmpty else { return 2 }
+        let haystack = [
+            info.title, info.label, info.placeholder, info.value, info.help, info.id, info.role, info.ancestor,
+        ].compactMap { $0 }.joined(separator: " ").lowercased()
+        if tokens.allSatisfy({ haystack.contains($0) }) { return 2 }
+        if tokens.count > 1 {
+            let longTokens = tokens.filter { $0.count >= 3 }
+            if !longTokens.isEmpty && longTokens.contains(where: { haystack.contains($0) }) {
+                return 1
+            }
+        }
+        return 0
+    }
+
     /// Capture a numbered AX table for `app` (defaulting to the frontmost non-self app).
+    /// When `filter` is non-empty, walks the full node budget and returns matching elements
+    /// (order-independent word matching, e.g. `"changed files"` matches `"Files changed"`).
     public static func captureTable(
         of app: NSRunningApplication? = nil,
         mapping: Mapping? = nil,
         limit: Int = ElementOrdering.defaultLimit,
+        filter: String? = nil,
         maxNodes: Int = 2500,
         messagingTimeout: Float = 0.25,
         deadlineSeconds: Double = 0.45
@@ -111,37 +133,44 @@ public enum AXSearch {
         }
         guard let targetApp else { return nil }
 
+        let trimmedFilter = filter?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeFilter = (trimmedFilter?.isEmpty == false) ? trimmedFilter : nil
+
         let pid = targetApp.processIdentifier
         let appRoot = AXNode.application(pid: pid, timeout: messagingTimeout)
         let alreadyWoken = isAlreadyWoken(pid: pid)
         let wokeElectron = appRoot.enableElectronAccessibility()
 
         let activeMapping = mapping ?? defaultMapping(for: pid)
-        var (found, hitBudget) = collect(
+        let effectiveMaxNodes = activeFilter != nil ? max(maxNodes, 7500) : maxNodes
+        let effectiveDeadline = activeFilter != nil ? max(deadlineSeconds, 0.70) : deadlineSeconds
+        var (found, hitBudget, seenNodes) = collect(
             pid: pid,
             mapping: activeMapping,
             limit: limit * 3,
-            maxNodes: maxNodes,
+            filter: activeFilter,
+            maxNodes: effectiveMaxNodes,
             messagingTimeout: messagingTimeout,
-            deadlineSeconds: deadlineSeconds
+            deadlineSeconds: effectiveDeadline
         )
         // Cold Electron/Chromium apps (or apps finishing a macOS Space switch) build/expose their AX
         // tree asynchronously (~150-700ms). Poll up to 3 brief steps whenever a PID hasn't materialized
-        // > 3 elements yet, re-sending AXManualAccessibility each step until real controls appear!
-        if !alreadyWoken && found.count <= 3 {
+        // real tree nodes yet (never retry just because a keyword filter narrowed results to 1-3 items!).
+        if !alreadyWoken && found.count <= 3 && seenNodes <= 25 {
             let beforeCount = found.count
             for delay in [0.15, 0.25, 0.35] {
                 Thread.sleep(forTimeInterval: delay)
                 _ = appRoot.enableElectronAccessibility()
-                (found, hitBudget) = collect(
+                (found, hitBudget, seenNodes) = collect(
                     pid: pid,
                     mapping: activeMapping,
                     limit: limit * 3,
-                    maxNodes: max(maxNodes, 6500),
+                    filter: activeFilter,
+                    maxNodes: max(effectiveMaxNodes, 6500),
                     messagingTimeout: max(messagingTimeout, 0.40),
-                    deadlineSeconds: max(deadlineSeconds, 0.75)
+                    deadlineSeconds: max(effectiveDeadline, 0.75)
                 )
-                if found.count > 3 { break }
+                if found.count > 3 || seenNodes > 25 { break }
             }
             if wokeElectron || found.count > beforeCount {
                 var diag = ""
@@ -155,24 +184,63 @@ public enum AXSearch {
                 )
             }
         }
-        if found.count > 3 {
+        if (found.count > 3 && activeFilter == nil) || seenNodes > 25 {
             markWoken(pid: pid)
         }
-        let entries: [ElementEntry<AXNode>] = found.compactMap { node, info in
-            guard let snap = snapshot(node) else { return nil }
-            return ElementEntry(info: info, actionable: actionable.contains(info.role), snapshot: snap, ref: node)
+
+        // Web-native budgeting: when an app contains a live AXWebArea (Chrome, Safari, Arc, Brave,
+        // Electron), browser chrome (tab strip, 20 tab Close buttons, bookmarks, extensions) MUST NOT
+        // crowd out the actual webpage content! Reserve ~80% of slots for AXWebArea elements and keep
+        // only concise high-value browser chrome (address/search bar, Back/Forward/Reload, New Tab).
+        let hasWebArea = found.contains(where: { $0.inWebArea })
+        let allEntries: [(entry: ElementEntry<AXNode>, inWebArea: Bool)] = found.compactMap { item in
+            guard let snap = snapshot(item.node) else { return nil }
+            let entry = ElementEntry(info: item.info, actionable: actionable.contains(item.info.role), snapshot: snap, ref: item.node)
+            return (entry, item.inWebArea)
         }
-        // Guarantee text inputs (chat boxes / search fields) at the bottom of deep Electron DOMs
-        // are never truncated away by 40+ top-toolbar buttons when capping to `limit`.
-        let textEntries = entries.filter { AXNode.textRoles.contains($0.info.role) }
-        let otherEntries = entries.filter { !AXNode.textRoles.contains($0.info.role) }
+
         let keptForOrdering: [ElementEntry<AXNode>]
-        if entries.count > limit && !textEntries.isEmpty {
-            let otherBudget = max(0, limit - min(textEntries.count, limit / 3))
-            let (topOther, _) = ElementOrdering.numbered(otherEntries, limit: otherBudget)
-            keptForOrdering = textEntries.prefix(limit / 3) + topOther
+        if activeFilter != nil {
+            keptForOrdering = allEntries.map(\.entry)
+        } else if hasWebArea && allEntries.count > limit {
+            let webItems = allEntries.filter(\.inWebArea).map(\.entry)
+            let chromeItems = allEntries.filter { !$0.inWebArea }.map(\.entry).filter { e in
+                // Keep essential browser chrome (address bar, nav buttons, New Tab, open sheets/menus);
+                // drop noisy per-tab Close buttons and long tab strips (handled cleanly by `browser` tool).
+                if e.info.layer != nil { return true }
+                if AXNode.textRoles.contains(e.info.role) { return true }
+                let name = e.info.displayName.lowercased()
+                if name == "close" || e.info.role == "AXRadioButton" { return false }
+                return ["back", "forward", "reload", "refresh", "new tab", "address and search bar"].contains(where: { name.contains($0) })
+            }
+            let chromeCap = min(chromeItems.count, max(4, limit / 6))
+            let webBudget = max(1, limit - chromeCap)
+            let webTexts = webItems.filter { AXNode.textRoles.contains($0.info.role) }
+            let webOthers = webItems.filter { !AXNode.textRoles.contains($0.info.role) }
+            let selectedWeb: [ElementEntry<AXNode>]
+            if webItems.count > webBudget && !webTexts.isEmpty {
+                let textCap = min(webTexts.count, max(3, webBudget / 4))
+                let (topWebOthers, _) = ElementOrdering.numbered(webOthers, limit: max(0, webBudget - textCap))
+                selectedWeb = Array(webTexts.prefix(textCap)) + topWebOthers
+            } else {
+                let (topWeb, _) = ElementOrdering.numbered(webItems, limit: webBudget)
+                selectedWeb = topWeb
+            }
+            let (topChrome, _) = ElementOrdering.numbered(chromeItems, limit: chromeCap)
+            keptForOrdering = topChrome + selectedWeb
+        } else if allEntries.count > limit {
+            let entries = allEntries.map(\.entry)
+            let textEntries = entries.filter { AXNode.textRoles.contains($0.info.role) }
+            let otherEntries = entries.filter { !AXNode.textRoles.contains($0.info.role) }
+            if !textEntries.isEmpty {
+                let otherBudget = max(0, limit - min(textEntries.count, limit / 3))
+                let (topOther, _) = ElementOrdering.numbered(otherEntries, limit: otherBudget)
+                keptForOrdering = Array(textEntries.prefix(limit / 3)) + topOther
+            } else {
+                keptForOrdering = entries
+            }
         } else {
-            keptForOrdering = entries
+            keptForOrdering = allEntries.map(\.entry)
         }
         let (numbered, cut) = ElementOrdering.numbered(keptForOrdering, limit: limit)
         let hash = ElementOrdering.tableHash(of: numbered.map(\.info))
@@ -227,26 +295,35 @@ public enum AXSearch {
         return Displays.mapping(for: Displays.main)
     }
 
+    struct CollectedItem {
+        let node: AXNode
+        let info: AXElementInfo
+        let inWebArea: Bool
+    }
+
     static func collect(
         pid: pid_t,
         mapping m: Mapping,
         limit: Int,
+        filter: String? = nil,
         maxNodes: Int,
         messagingTimeout: Float,
         deadlineSeconds: Double
-    ) -> (elements: [(AXNode, AXElementInfo)], hitBudget: Bool) {
+    ) -> (elements: [CollectedItem], hitBudget: Bool, seenNodes: Int) {
         let root = AXNode.application(pid: pid, timeout: messagingTimeout)
         var effectiveMaxNodes = maxNodes
         var deadline = ProcessInfo.processInfo.systemUptime + deadlineSeconds
         var expandedForWebArea = false
 
-        // Three-bucket collection so:
-        // 1. Text inputs at the bottom of deep Electron DOMs are NEVER starved by 100+ buttons/text nodes,
-        // 2. Interactive controls (buttons, tabs, links) are NEVER starved by chat transcript AXStaticText,
-        // 3. Redundant nested React/Electron AXStaticText spans on the same row are deduplicated.
-        var textInputsOut: [(AXNode, AXElementInfo)] = []
-        var interactiveOut: [(AXNode, AXElementInfo)] = []
-        var informationalOut: [(AXNode, AXElementInfo)] = []
+        // Separate buckets for web-page content (`AXWebArea`) vs outer browser/app chrome so
+        // 40 Chrome tabs/bookmarks/Close buttons NEVER exhaust the budget before the web page is walked!
+        var textInputsOut: [CollectedItem] = []
+        var webInteractiveOut: [CollectedItem] = []
+        var chromeInteractiveOut: [CollectedItem] = []
+        var webInfoOut: [CollectedItem] = []
+        var chromeInfoOut: [CollectedItem] = []
+        var filterExactOut: [CollectedItem] = []
+        var filterPartialOut: [CollectedItem] = []
         var recentStaticTexts: [(y: Int, text: String)] = []
         var emittedElements: [AXUIElement] = []
 
@@ -254,46 +331,69 @@ public enum AXSearch {
             emittedElements.contains { CFEqual($0, el) }
         }
 
-        func tryEmit(_ n: AXNode, role: String, subrole: String, ancestor: String, dialog: String, layer: String?) {
+        func tryEmit(_ n: AXNode, role: String, subrole: String, ancestor: String, dialog: String, layer: String?, inWebArea: Bool) {
             guard !alreadyEmitted(n.element) else { return }
             let editableWeb = n.isEditableWebControl
             let isTextInput = AXNode.textRoles.contains(role) || editableWeb
             let isInteractive = isTextInput || interactiveRoles.contains(role)
             guard isInteractive || roles.contains(role) else { return }
-            if !isInteractive && informationalOut.count >= limit { return }
 
-            guard let f = n.frame, f.width > 1, f.height > 1,
-                  let p0 = m.toShot(f.minX, f.minY),
-                  let p1 = m.toShot(
-                      min(f.maxX, m.display.x + m.display.widthPt - 0.5),
-                      min(f.maxY, m.display.y + m.display.heightPt - 0.5)
-                  ) else { return }
+            if filter == nil && !isInteractive {
+                if inWebArea && webInfoOut.count >= limit { return }
+                if !inWebArea && chromeInfoOut.count >= limit { return }
+            }
 
-            let title = n.title
-            var label = n.label
+            let frameOpt = n.frame
+            let shotOrigin: (x: Int, y: Int)
+            let shotEnd: (x: Int, y: Int)
+            if let f = frameOpt, f.width > 1, f.height > 1,
+               let p0 = m.toShot(f.minX, f.minY),
+               let p1 = m.toShot(
+                   min(f.maxX, m.display.x + m.display.widthPt - 0.5),
+                   min(f.maxY, m.display.y + m.display.heightPt - 0.5)
+               ) {
+                shotOrigin = p0
+                shotEnd = p1
+            } else if filter != nil && inWebArea && isInteractive {
+                // Allow filtered searches to find scrolled off-screen web controls (which Chromium may
+                // report outside the display or with clipped 0x0 bounds) so ax_press can scroll+press!
+                shotOrigin = (0, 0)
+                shotEnd = (max(1, Int(frameOpt?.width ?? 1)), max(1, Int(frameOpt?.height ?? 1)))
+            } else {
+                return
+            }
+            let p0 = shotOrigin
+            let p1 = shotEnd
+
+            let title = n.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            var label = n.label.trimmingCharacters(in: .whitespacesAndNewlines)
             let id = !n.identifier.isEmpty ? n.identifier : n.domIdentifier
             let placeholder = n.string("AXPlaceholderValue") ?? ""
             let help = String((n.string(kAXHelpAttribute) ?? "").prefix(ElementContext.nameLimit))
             let value = String((n.value ?? "").prefix(120))
 
-            // Deduplicate nested Electron/React AXStaticText spans on the same row (e.g. a card's
-            // combined summary text immediately followed by its child title/subtitle spans).
-            if role == "AXStaticText" {
-                let text = (value.isEmpty ? (title.isEmpty ? label : title) : value).trimmingCharacters(in: .whitespacesAndNewlines)
+            // Deduplicate nested Electron/React/web AXStaticText spans on the same row.
+            if role == "AXStaticText" || role == "AXHeading" {
+                var text = (value.isEmpty ? (title.isEmpty ? label : title) : value).trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.isEmpty && role == "AXHeading" {
+                    text = n.synthesizedChildLabel()
+                    if !text.isEmpty { label = text }
+                }
                 guard !text.isEmpty else { return }
                 let lower = text.lowercased()
-                if recentStaticTexts.suffix(6).contains(where: { abs($0.y - p0.y) <= 28 && ($0.text == lower || $0.text.contains(lower)) }) {
+                if role == "AXStaticText",
+                   recentStaticTexts.suffix(6).contains(where: { abs($0.y - p0.y) <= 28 && ($0.text == lower || $0.text.contains(lower)) }) {
                     return
                 }
                 recentStaticTexts.append((p0.y, lower))
             }
 
-            // Electron/React buttons often put text inside child AXStaticText instead of AXTitle/AXDescription.
-            if title.isEmpty && label.isEmpty && AXNode.pressRoles.contains(role) {
+            // Web & Electron links/buttons/tabs frequently place their visible text inside child spans (`<a><span>Files changed</span></a>`).
+            if title.isEmpty && label.isEmpty && (AXNode.pressRoles.contains(role) || role == "AXLink" || role == "AXTab") {
                 let synth = n.synthesizedChildLabel()
                 if !synth.isEmpty { label = synth }
             }
-            // Empty Electron textareas/contenteditable inputs must NEVER be dropped!
+            // Empty textareas/contenteditable inputs must NEVER be dropped!
             if isTextInput && title.isEmpty && label.isEmpty && placeholder.isEmpty && id.isEmpty && value.isEmpty {
                 let rd = n.roleDescription.trimmingCharacters(in: .whitespacesAndNewlines)
                 label = rd.isEmpty ? "Text Input" : rd
@@ -320,36 +420,57 @@ public enum AXSearch {
                 dialog: dialog.isEmpty ? nil : dialog,
                 layer: layer
             )
+
+            if let filter {
+                let score = filterMatchScore(info: info, filter: filter)
+                guard score > 0 else { return }
+                emittedElements.append(n.element)
+                let item = CollectedItem(node: n, info: info, inWebArea: inWebArea)
+                if score >= 2 {
+                    if filterExactOut.count < limit { filterExactOut.append(item) }
+                } else {
+                    if filterPartialOut.count < limit { filterPartialOut.append(item) }
+                }
+                return
+            }
+
             emittedElements.append(n.element)
+            let item = CollectedItem(node: n, info: info, inWebArea: inWebArea)
             if isTextInput {
-                textInputsOut.append((n, info))
+                textInputsOut.append(item)
             } else if isInteractive {
-                if interactiveOut.count < limit {
-                    interactiveOut.append((n, info))
+                if inWebArea {
+                    if webInteractiveOut.count < limit { webInteractiveOut.append(item) }
+                } else {
+                    if chromeInteractiveOut.count < limit { chromeInteractiveOut.append(item) }
                 }
             } else {
-                informationalOut.append((n, info))
+                if inWebArea {
+                    webInfoOut.append(item)
+                } else {
+                    chromeInfoOut.append(item)
+                }
             }
         }
 
-        // Priority 0: Always capture the currently focused element first (often the active chat box/editor in Electron!)
+        // Priority 0: Always capture the currently focused element first
         if let focused = root.focused {
             let fRole = focused.role
             let fSub = focused.subrole
             if !ElementContext.isSecure(role: fRole, subrole: fSub) {
-                tryEmit(focused, role: fRole, subrole: fSub, ancestor: "focused", dialog: "", layer: nil)
+                tryEmit(focused, role: fRole, subrole: fSub, ancestor: "focused", dialog: "", layer: nil, inWebArea: false)
             }
         }
 
         let windows = root.allWindows
         let transient = transientRoots(root, windows: windows)
 
-        var stack: [(AXNode, String, String, String?, Bool)] = windows.map { ($0, "", "", nil, false) }
-        stack += transient.reversed().map { ($0.node, "", ElementContext.inheritedDialogText($0.node), $0.layer, true) }
+        var stack: [(AXNode, String, String, String?, Bool, Bool)] = windows.map { ($0, "", "", nil, false, false) }
+        stack += transient.reversed().map { ($0.node, "", ElementContext.inheritedDialogText($0.node), $0.layer, true, false) }
 
         var seen = 0
         var hitBudget = false
-        while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast() {
+        while let (n, ancestor, dialog, inherited, isRoot, inWebArea) = stack.popLast() {
             if seen >= effectiveMaxNodes || ProcessInfo.processInfo.systemUptime >= deadline {
                 hitBudget = true
                 break
@@ -360,15 +481,16 @@ public enum AXSearch {
             let subrole = n.subrole
             if ElementContext.isSecure(role: role, subrole: subrole) { continue }
 
-            // Automatically expand node & time budget when walking an Electron/Chromium AXWebArea!
+            let nextInWebArea = inWebArea || role == "AXWebArea"
+            // Automatically expand node & time budget when walking a live browser/Electron AXWebArea!
             if role == "AXWebArea" && !expandedForWebArea {
                 expandedForWebArea = true
-                effectiveMaxNodes = max(effectiveMaxNodes, 6500)
-                deadline = max(deadline, ProcessInfo.processInfo.systemUptime + 0.40)
+                effectiveMaxNodes = max(effectiveMaxNodes, 7000)
+                deadline = max(deadline, ProcessInfo.processInfo.systemUptime + 0.45)
             }
 
             let layer = ElementContext.layer(role: role, subrole: subrole) ?? inherited
-            tryEmit(n, role: role, subrole: subrole, ancestor: ancestor, dialog: dialog, layer: layer)
+            tryEmit(n, role: role, subrole: subrole, ancestor: ancestor, dialog: dialog, layer: layer, inWebArea: nextInWebArea)
 
             if !AXNode.textRoles.contains(role) && !n.isEditableWebControl {
                 let title = n.title
@@ -378,10 +500,14 @@ public enum AXSearch {
                 let childDialog = ElementContext.isDialog(role: role, subrole: subrole, title: own)
                     ? ElementContext.dialogText(of: n, title: own)
                     : dialog
-                stack.append(contentsOf: n.children.reversed().map { ($0, childAncestor, childDialog, layer, false) })
+                stack.append(contentsOf: n.children.reversed().map { ($0, childAncestor, childDialog, layer, false, nextInWebArea) })
             }
         }
-        return (textInputsOut + interactiveOut + informationalOut, hitBudget)
+        if filter != nil {
+            let matched = !filterExactOut.isEmpty ? filterExactOut : filterPartialOut
+            return (matched, hitBudget, seen)
+        }
+        return (textInputsOut + webInteractiveOut + chromeInteractiveOut + webInfoOut + chromeInfoOut, hitBudget, seen)
     }
 
     static func transientRoots(_ root: AXNode, windows: [AXNode]) -> [(node: AXNode, layer: String)] {

@@ -7,7 +7,7 @@ public enum ToolRegistry {
     public static let tier1Tools: [ToolDefinition] = [
         ToolDefinition(
             name: "ask_confirmation",
-            description: "Ask the user for explicit approval BEFORE executing any destructive, irreversible, shell-executing, financial, or external-sending action (e.g. sending Mail/Slack, deleting files, emptying trash, submitting terminal commands). Never narrate a confirmation question in prose — always call this tool.",
+            description: "Ask the user for explicit approval BEFORE executing any destructive, irreversible, shell-executing, financial, or external-sending action (e.g. sending Mail/Slack, deleting files, emptying trash, submitting terminal commands). Never call for harmless UI clicks, navigation, or read-only actions. Never narrate a confirmation question in prose — always call this tool.",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -69,8 +69,39 @@ public enum ToolRegistry {
             ]
         ),
         ToolDefinition(
+            name: "browser",
+            description: "Native macOS web browser control: list open tabs (`action=\"tabs\"`), switch tabs (`action=\"switch_tab\"` by `tab_index` or `title_contains`), close a tab (`action=\"close_tab\"`), or read the active web page's headings, tabs, links, buttons, and text directly via Accessibility (`action=\"read_page\"`, optional `filter`). Prefer `read_page` or `get_ax_elements(filter=...)` over blind scrolling on web pages.",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["tabs", "switch_tab", "close_tab", "read_page"],
+                        "description": "Browser action to perform.",
+                    ],
+                    "app": [
+                        "type": "string",
+                        "description": "Optional browser name or bundle ID (e.g. \"Safari\", \"Chrome\", \"Arc\", \"Brave\", \"Edge\"). Omit for the frontmost app.",
+                    ],
+                    "tab_index": [
+                        "type": "integer",
+                        "description": "For switch_tab or close_tab: 1-based tab number from action=\"tabs\".",
+                    ],
+                    "title_contains": [
+                        "type": "string",
+                        "description": "For switch_tab or close_tab: case-insensitive substring of the tab title or URL.",
+                    ],
+                    "filter": [
+                        "type": "string",
+                        "description": "For read_page: optional keyword filter to jump to matching sections/links/headings.",
+                    ],
+                ],
+                "required": ["action"],
+            ]
+        ),
+        ToolDefinition(
             name: "get_ax_elements",
-            description: "Capture a fresh Accessibility (AX) table for the frontmost app (or a named running app), optionally with a higher row limit when the target control wasn't in the initial 50-row table.",
+            description: "Capture a fresh Accessibility (AX) table for the frontmost app (or a named running app). Pass `filter` (e.g. \"files changed\" or \"merge\") to search the entire window/web page for specific buttons, links, tabs, or fields and get fresh #N handles to press.",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -81,6 +112,10 @@ public enum ToolRegistry {
                     "limit": [
                         "type": "integer",
                         "description": "Max elements to list (default 50, max 150).",
+                    ],
+                    "filter": [
+                        "type": "string",
+                        "description": "Optional case-insensitive word filter (order-independent) to find specific controls anywhere in a large window or web page.",
                     ],
                 ],
                 "required": [],
@@ -157,25 +192,35 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "query_app",
-            description: "Read-only OS-native inspection of Safari, Chrome, Arc, Brave (active tab URL/title + open tabs), Finder (current folder + selected files), Mail (inbox unread + recent subjects), Notes (recent note titles), Calendar (today & tomorrow's events), or Reminders (incomplete items). Faster and cleaner than scrolling AX trees.",
+            description: "Read-only OS-native inspection of Finder (current folder + selected files), Mail (inbox unread + recent subjects), Notes (recent note titles), Calendar (today & tomorrow's events), or Reminders (incomplete items). For web browsers, use the `browser` tool.",
             parameters: [
                 "type": "object",
                 "properties": [
                     "app": [
                         "type": "string",
-                        "description": "App to inspect: \"Safari\", \"Chrome\", \"Arc\", \"Brave\", \"Finder\", \"Mail\", \"Notes\", \"Calendar\", \"Reminders\", or \"frontmost\".",
+                        "description": "App to inspect: \"Finder\", \"Mail\", \"Notes\", \"Calendar\", \"Reminders\", or \"frontmost\".",
                     ],
                 ],
                 "required": ["app"],
             ]
         ),
         ToolDefinition(
-            name: "read_clipboard",
-            description: "Read the current plain-text contents of the macOS clipboard.",
+            name: "clipboard",
+            description: "Read (`action=\"read\"`) or write (`action=\"write\"` with `text`) plain text on the macOS clipboard.",
             parameters: [
                 "type": "object",
-                "properties": [:],
-                "required": [],
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["read", "write"],
+                        "description": "Whether to read from or write to the clipboard.",
+                    ],
+                    "text": [
+                        "type": "string",
+                        "description": "For action=\"write\": plain text to copy to the clipboard.",
+                    ],
+                ],
+                "required": ["action"],
             ]
         ),
         ToolDefinition(
@@ -231,20 +276,6 @@ public enum ToolRegistry {
                     ],
                 ],
                 "required": ["query"],
-            ]
-        ),
-        ToolDefinition(
-            name: "set_clipboard",
-            description: "Write plain text to the macOS clipboard.",
-            parameters: [
-                "type": "object",
-                "properties": [
-                    "text": [
-                        "type": "string",
-                        "description": "Plain text to copy to the clipboard.",
-                    ],
-                ],
-                "required": ["text"],
             ]
         ),
         ToolDefinition(

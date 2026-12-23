@@ -188,12 +188,12 @@ public enum SafetyGate {
             let explicitAppArg = (try? ctx.arguments.optionalString("app"))
             let targetsAppArg = [
                 "get_ax_elements", "open_app", "query_app", "look_at_screen",
-                "menu_bar", "windows",
+                "menu_bar", "windows", "browser",
             ].contains(ctx.toolName)
             let actsOnFrontmost = [
                 "get_ax_elements", "look_at_screen", "ax_press", "ax_set_value",
-                "key_chord", "type_text", "click_point", "scroll", "drag", "read_clipboard",
-                "menu_bar",
+                "key_chord", "type_text", "click_point", "scroll", "drag", "read_clipboard", "clipboard",
+                "menu_bar", "browser",
             ].contains(ctx.toolName)
 
             if targetsAppArg,
@@ -215,8 +215,8 @@ public enum SafetyGate {
 
         switch ctx.toolName {
         // Strictly read-only / navigation tools
-        case "get_ax_elements", "look_at_screen", "query_app", "read_clipboard", "search_history",
-             "open_app", "ask_confirmation", "windows":
+        case "get_ax_elements", "look_at_screen", "query_app", "read_clipboard", "clipboard", "search_history",
+             "open_app", "ask_confirmation", "windows", "browser":
             return .allow
 
         case "menu_bar":

@@ -86,4 +86,54 @@ struct CtrlSystemTests {
         #expect(MenuBarInspector.splitPath("View > Command Palette...") == ["view", "command palette…"])
         #expect(MenuBarInspector.splitPath("File → New Window") == ["file", "new window"])
     }
+
+    @Test("BrowserInspector matches browser kinds, filters page text order-independently, and flags sensitive webmail")
+    func browserInspectorHelpers() {
+        #expect(BrowserInspector.matchBrowserKind(bundle: "com.google.chrome", name: "google chrome") == .chrome)
+        #expect(BrowserInspector.matchBrowserKind(bundle: "com.apple.safari", name: "safari") == .safari)
+        #expect(BrowserInspector.matchBrowserKind(bundle: "company.thebrowser.browser", name: "arc") == .arc)
+        #expect(BrowserInspector.matchBrowserKind(bundle: "com.brave.browser", name: "brave") == .brave)
+        #expect(BrowserInspector.matchBrowserKind(bundle: "com.microsoft.edgemac", name: "edge") == .edge)
+        #expect(BrowserInspector.matchBrowserKind(bundle: "com.apple.finder", name: "finder") == nil)
+
+        // Order-independent word matching: "changed files" matches "Files changed 12"
+        #expect(BrowserInspector.matchesTokenFilter("[Tab] Files changed 12", filter: "changed files"))
+        #expect(!BrowserInspector.matchesTokenFilter("[Tab] Conversation 4", filter: "changed files"))
+
+        let page = BrowserInspector.formatPageOutput(
+            appName: "Google Chrome",
+            pageTitle: "PR #62",
+            pageURL: "https://github.com/acme/repo/pull/62",
+            lines: [
+                "[H] Fix parser",
+                "[H] Fix parser",
+                "[Tab*] Conversation 3",
+                "[Tab] Commits 2",
+                "[Tab] Files changed 7",
+                "[Btn] Merge pull request",
+            ],
+            filter: "changed files",
+            maxChars: 2000
+        )
+        #expect(page.contains("PR #62"))
+        #expect(page.contains("[Tab] Files changed 7"))
+        #expect(page.contains("[Tab] Commits 2")) // +/-1 context line
+        #expect(!page.contains("[H] Fix parser"))
+
+        #expect(BrowserInspector.isSensitiveWebURL("https://mail.google.com/mail/u/0/#inbox"))
+        #expect(BrowserInspector.isSensitiveWebURL("https://app.slack.com/client/T1/C1"))
+        #expect(!BrowserInspector.isSensitiveWebURL("https://github.com/acme/repo/pull/62"))
+    }
+
+    @Test("AXSearch.filterMatchScore matches reordered keywords and falls back to partial multi-word tokens")
+    func axSearchFilterMatching() {
+        let filesTab = AXElementInfo(role: "AXLink", title: "Files changed 7", x: 10, y: 20, w: 80, h: 24)
+        let convoTab = AXElementInfo(role: "AXLink", title: "Conversation 3", x: 10, y: 20, w: 80, h: 24)
+        let mergeBtn = AXElementInfo(role: "AXButton", label: "Merge pull request", x: 10, y: 80, w: 120, h: 30)
+
+        #expect(AXSearch.filterMatchScore(info: filesTab, filter: "changed files") == 2)
+        #expect(AXSearch.filterMatchScore(info: convoTab, filter: "changed files") == 0)
+        #expect(AXSearch.filterMatchScore(info: mergeBtn, filter: "merge") == 2)
+        #expect(AXSearch.filterMatchScore(info: filesTab, filter: "files diff") == 1)
+    }
 }

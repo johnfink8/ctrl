@@ -52,6 +52,7 @@ public protocol DesktopEnvironment: Sendable {
     func frontmostApp() async -> FrontmostAppInfo?
     func captureFrontmostAX(limit: Int) async -> CapturedAXContext?
     func captureAppAX(appName: String?, limit: Int) async -> CapturedAXContext?
+    func captureAppAX(appName: String?, limit: Int, filter: String?) async -> CapturedAXContext?
     func lookupElement(tableID: String, elementID: Int) async -> AXElementInfo?
     func axPress(tableID: String, elementID: Int) async -> ToolExecutionResult
     func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool) async -> ToolExecutionResult
@@ -68,6 +69,7 @@ public protocol DesktopEnvironment: Sendable {
     func clickMenuItem(appName: String?, path: String) async -> ToolExecutionResult
     func listWindows(appName: String?, excludedBundleIDs: [String]) async -> [WindowInfo]
     func focusWindow(appName: String, titleContains: String) async -> ToolExecutionResult
+    func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?) async -> BrowserActionResult
     func runningAppNames(excluding excludedBundleIDs: [String]) async -> [String]
     func releaseHeldInput() async
     func resolveBundleID(for appName: String) async -> String?
@@ -75,6 +77,12 @@ public protocol DesktopEnvironment: Sendable {
 
 public extension DesktopEnvironment {
     func resolveBundleID(for appName: String) async -> String? { nil }
+    func captureAppAX(appName: String?, limit: Int, filter: String?) async -> CapturedAXContext? {
+        await captureAppAX(appName: appName, limit: limit)
+    }
+    func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?) async -> BrowserActionResult {
+        BrowserActionResult(ok: false, app: app ?? "frontmost", output: "", error: "Browser tool unavailable in this environment.")
+    }
     func runningAppNames(excluding excludedBundleIDs: [String]) async -> [String] { [] }
     func scrollPage(direction: Int, fraction: Double, pages: Int) async -> ToolExecutionResult {
         var last = ToolExecutionResult(ok: true, detail: "Scrolled", via: "stub")
@@ -132,19 +140,23 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
     }
 
     public func captureFrontmostAX(limit: Int) -> CapturedAXContext? {
-        captureAppAX(appName: nil, limit: limit)
+        captureAppAX(appName: nil, limit: limit, filter: nil)
     }
 
     public func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? {
+        captureAppAX(appName: appName, limit: limit, filter: nil)
+    }
+
+    public func captureAppAX(appName: String?, limit: Int, filter: String?) -> CapturedAXContext? {
         guard AXPermission.trusted else { return nil }
         let app: NSRunningApplication?
         if let appName, !appName.isEmpty {
-            app = Apps.find(appName)
+            app = BrowserInspector.findRunningBrowserApp(appName) ?? Apps.find(appName)
             guard app != nil else { return nil }
         } else {
             app = nil
         }
-        guard let snap = AXSearch.captureTable(of: app, limit: min(max(1, limit), 150)) else { return nil }
+        guard let snap = AXSearch.captureTable(of: app, limit: min(max(1, limit), 150), filter: filter) else { return nil }
         let (id, _) = tables.add(snap.entries)
         return CapturedAXContext(
             appName: snap.appName,
@@ -295,6 +307,21 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
 
     public func focusWindow(appName: String, titleContains: String) -> ToolExecutionResult {
         WindowInspector.focusWindow(appName: appName, titleContains: titleContains, dryRun: executor.dryRun)
+    }
+
+    public func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?) -> BrowserActionResult {
+        switch action.lowercased() {
+        case "tabs":
+            return BrowserInspector.listTabs(app: app)
+        case "switch_tab":
+            return BrowserInspector.switchTab(app: app, tabIndex: tabIndex, titleContains: titleContains, dryRun: executor.dryRun)
+        case "close_tab":
+            return BrowserInspector.closeTab(app: app, tabIndex: tabIndex, titleContains: titleContains, dryRun: executor.dryRun)
+        case "read_page":
+            return BrowserInspector.readPage(app: app, filter: filter)
+        default:
+            return BrowserActionResult(ok: false, app: app ?? "frontmost", output: "", error: "Unknown browser action '\(action)'; expected tabs, switch_tab, close_tab, or read_page.")
+        }
     }
 
     public func runningAppNames(excluding excludedBundleIDs: [String]) -> [String] {
@@ -843,7 +870,7 @@ public actor TurnCoordinator {
                     lastCallSignature = sig
                     repeatedCallCount = 1
                 }
-                let isCycleCapped = ["open_app", "query_app", "windows", "search_history"].contains(call.name)
+                let isCycleCapped = ["open_app", "query_app", "windows", "search_history", "browser"].contains(call.name)
                 if isCycleCapped {
                     totalCallCounts[sig, default: 0] += 1
                 }
@@ -858,7 +885,7 @@ public actor TurnCoordinator {
                         repeatedCallCount = 0
                         lastCallSignature = nil
                         totalCallCounts.removeAll()
-                        let note = "System note: you seem to be repeating '\(call.name)' (\(count)x) without making progress. Stop repeating this call — step back, reason about why it didn't work, and either try a different tool (such as menu_bar, windows, scroll, open_app, or query_app) or explain concisely to the user what you see."
+                        let note = "System note: you seem to be repeating '\(call.name)' (\(count)x) without making progress. Stop repeating this call — step back, reason about why it didn't work, and either try a different tool (such as browser, get_ax_elements with filter, menu_bar, windows, scroll, open_app, or query_app) or explain concisely to the user what you see."
                         let payload = encodeToolJSON([
                             "ok": .bool(false),
                             "error": .string("loop_detected"),
@@ -1073,7 +1100,7 @@ public actor TurnCoordinator {
                                 forceThinkingNextStep = true
                                 unchangedAXStreak = 0
                                 breakForThinkingRecovery = true
-                                let note = "System note: the app's Accessibility tree has not changed across 4 consecutive inspections. Stop repeating the same shortcut/inspection cycle — step back, reason about what's happening, and either try a different tool (like menu_bar, windows, scroll, or query_app) or tell the user clearly what you found."
+                                let note = "System note: the app's Accessibility tree has not changed across 4 consecutive inspections. Stop repeating the same shortcut/inspection cycle — step back, reason about what's happening, and either try a different tool (like browser, get_ax_elements with filter, menu_bar, windows, scroll, or query_app) or tell the user clearly what you found."
                                 if let data = dispatched.json.data(using: .utf8),
                                    var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
                                     obj["system_note"] = note
@@ -1220,23 +1247,54 @@ public actor TurnCoordinator {
                     return DispatchOutcome(ok: true, detail: "Listed \(windows.count) windows", json: payload)
                 }
 
+            case "browser":
+                let action = (try call.arguments.requireString("action")).lowercased()
+                let app = try call.arguments.optionalString("app")
+                let tabIndex = try call.arguments.optionalInt("tab_index")
+                let titleContains = try call.arguments.optionalString("title_contains")
+                let filter = try call.arguments.optionalString("filter")
+                let res = await environment.browserAction(
+                    action: action,
+                    app: app,
+                    tabIndex: tabIndex,
+                    titleContains: titleContains,
+                    filter: filter
+                )
+                let payload = encodeToolJSON([
+                    "ok": .bool(res.ok),
+                    "app": .string(res.app),
+                    "output": .string(res.output),
+                    "url": res.pageURL.map(JSONValue.string) ?? .null,
+                    "error": res.error.map(JSONValue.string) ?? .null,
+                ])
+                let sensitive = BrowserInspector.isSensitiveWebURL(res.pageURL)
+                return DispatchOutcome(
+                    ok: res.ok,
+                    detail: res.ok ? res.output : (res.error ?? "browser action failed"),
+                    json: payload,
+                    readSensitive: sensitive
+                )
+
             case "get_ax_elements":
                 let app = try call.arguments.optionalString("app")
                 let limit = min(max(1, (try call.arguments.optionalInt("limit")) ?? ElementOrdering.defaultLimit), 150)
-                guard let snap = await environment.captureAppAX(appName: app, limit: limit) else {
+                let filter = try call.arguments.optionalString("filter")
+                guard let snap = await environment.captureAppAX(appName: app, limit: limit, filter: filter) else {
                     let msg = "Could not capture AX elements (app not found or Accessibility permission missing)."
                     return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("ax_unavailable"), "detail": .string(msg)]))
                 }
-                thread.recordAXBaseline(appName: snap.appName, bundleID: snap.bundleID, tableID: snap.tableID, elements: snap.elements)
+                if filter == nil {
+                    thread.recordAXBaseline(appName: snap.appName, bundleID: snap.bundleID, tableID: snap.tableID, elements: snap.elements)
+                }
                 let tableText = ElementOrdering.formatPromptTable(
                     tableID: snap.tableID, appName: snap.appName, bundleID: snap.bundleID,
                     elements: snap.elements, truncated: snap.truncated
                 )
                 let sensitive = SafetyGate.isMessagingApp(appName: snap.appName, bundleID: snap.bundleID)
-                let tableHash = ElementOrdering.tableHash(of: snap.elements)
+                let tableHash = filter == nil ? ElementOrdering.tableHash(of: snap.elements) : nil
                 return DispatchOutcome(
                     ok: true,
-                    detail: "Captured \(snap.elements.count) elements for \(snap.appName)",
+                    detail: "Captured \(snap.elements.count) elements for \(snap.appName)" + (filter.map { " (filter=\"\($0)\")" } ?? ""),
                     json: encodeToolJSON(["ok": .bool(true), "table_id": .string(snap.tableID), "ax_table": .string(tableText)]),
                     readSensitive: sensitive,
                     axTableHash: tableHash
@@ -1271,6 +1329,27 @@ public actor TurnCoordinator {
                 let text = try call.arguments.requireString("text")
                 let res = await environment.typeText(text)
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
+
+            case "clipboard":
+                let action = ((try? call.arguments.optionalString("action")) ?? "read").lowercased()
+                if action == "write" || action == "set" {
+                    let text = try call.arguments.requireString("text")
+                    let res = await environment.setClipboard(text)
+                    return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
+                } else {
+                    let res = await environment.readClipboard()
+                    let text = res.data["text"] ?? ""
+                    let truncated = String(text.prefix(4000))
+                    let payload = encodeToolJSON(["ok": .bool(res.ok), "text": .string(truncated), "truncated": .bool(text.count > 4000)])
+                    return DispatchOutcome(
+                        ok: res.ok,
+                        detail: res.detail,
+                        json: payload,
+                        readSensitive: true,
+                        clipboardRead: truncated,
+                        redactDiskPersistence: true
+                    )
+                }
 
             case "read_clipboard":
                 let res = await environment.readClipboard()
