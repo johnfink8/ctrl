@@ -34,6 +34,8 @@ final class AppController {
     var answerDeck = AnswerDeck(capacity: 12)
     /// Coalesces rapid follow-up voice utterances that arrive while a turn is already active.
     var utteranceQueue = UtteranceQueue()
+    /// Tracks the strongest input source in `utteranceQueue` (explicit PTT/typed overrides `live-mic`).
+    private var queuedTurnSource: TurnInputSource = .liveVoice
     var isLiveListening: Bool = false
     /// True when Live Mode is paused via `"pause control"` (ignores all speech except `"resume control"` / `"mute control"`).
     var isLivePaused: Bool = false
@@ -415,7 +417,7 @@ final class AppController {
 
     // MARK: - Running Commands (Voice or Command Bar)
 
-    func submitUserRequest(_ rawText: String) {
+    func submitUserRequest(_ rawText: String, source: TurnInputSource = .commandBar) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
@@ -446,6 +448,7 @@ final class AppController {
         // Tier 0 `"stop"` / `"cancel"` / `"be quiet"` ALWAYS preempts immediately ahead of excluded-app checks!
         if Tier0Matcher.match(text) == .cancel {
             utteranceQueue.clear()
+            queuedTurnSource = .liveVoice
             speaker.stop()
             if let coord = coordinator {
                 Task { await coord.cancelCurrentTurn(reason: "Tier 0 stop command") }
@@ -463,6 +466,9 @@ final class AppController {
         // If a turn is running OR a spoken reply is still playing/synthesizing, queue follow-ups cleanly
         // so we never clobber an active turn or cut off the previous spoken answer.
         if isTurnRunning || speaker.isSpeaking || speaker.hasPendingSpeech {
+            if utteranceQueue.isEmpty || source != .liveVoice {
+                queuedTurnSource = source
+            }
             utteranceQueue.enqueue(text)
             notifyHUDUpdated()
             return
@@ -470,15 +476,17 @@ final class AppController {
 
         // Preserve strict chronological order if earlier follow-ups are still sitting in the queue.
         if !utteranceQueue.isEmpty {
+            let effectiveSource = (source != .liveVoice) ? source : queuedTurnSource
             utteranceQueue.enqueue(text)
+            queuedTurnSource = .liveVoice
             if let merged = utteranceQueue.drainMerged() {
                 notifyHUDUpdated()
-                dispatchTurn(merged, coordinator: coord)
+                dispatchTurn(merged, source: effectiveSource, coordinator: coord)
             }
             return
         }
 
-        dispatchTurn(text, coordinator: coord)
+        dispatchTurn(text, source: source, coordinator: coord)
     }
 
     private func flushQueuedUtterancesIfReady() {
@@ -486,11 +494,13 @@ final class AppController {
               !speaker.isSpeaking, !speaker.hasPendingSpeech,
               let coord = coordinator else { return }
         guard let merged = utteranceQueue.drainMerged() else { return }
+        let source = queuedTurnSource
+        queuedTurnSource = .liveVoice
         notifyHUDUpdated()
-        dispatchTurn(merged, coordinator: coord)
+        dispatchTurn(merged, source: source, coordinator: coord)
     }
 
-    private func dispatchTurn(_ text: String, coordinator coord: TurnCoordinator) {
+    private func dispatchTurn(_ text: String, source: TurnInputSource, coordinator coord: TurnCoordinator) {
         // Respect excluded apps (e.g. password managers) before touching AX or posting input!
         if let frontBundle = Apps.frontmost?.bundleIdentifier,
            SafetyGate.isExcluded(bundleID: frontBundle, appName: Apps.frontmost?.localizedName, excludedBundleIDs: config.excludedBundleIDs) {
@@ -516,6 +526,7 @@ final class AppController {
             let result = await coord.runTurn(
                 userText: text,
                 captureAX: true,
+                inputSource: source,
                 onEvent: { [weak self] event in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -594,6 +605,13 @@ final class AppController {
                 } else {
                     self.setHUD(.acting(status: "Done"))
                     self.scheduleAutoDismiss(after: 1.0)
+                }
+            case .ignored:
+                // Non-ctrl room audio in Live Mode: disappear invisibly with zero "Done" flash, speech, or panel.
+                self.answerDeck.stopStreaming(turnID: turnID)
+                self.ensureAnswerExpiryTimer()
+                if !self.isCapturingVoice {
+                    self.setHUD(.idle)
                 }
             case .tier0Executed:
                 self.answerDeck.stopStreaming(turnID: turnID)
@@ -1290,7 +1308,7 @@ final class AppController {
                     return
                 }
                 CtrlLogger.shared.info("stt", "provider=\(sttResult.provider) post_eos=\(sttResult.elapsedMs)ms chars=\(text.count) text=\"\(text)\"")
-                self.submitUserRequest(text)
+                self.submitUserRequest(text, source: liveMode ? .liveVoice : .pushToTalk)
             } catch is CancellationError {
                 return
             } catch {

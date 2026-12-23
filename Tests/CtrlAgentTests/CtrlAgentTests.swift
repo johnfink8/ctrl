@@ -1195,4 +1195,63 @@ struct CtrlAgentTests {
         let actions = await env.executedActions
         #expect(actions == Array(repeating: "key_chord:cmd+z", count: 5))
     }
+
+    @Test("Ignored live-mic background utterance returns .ignored, rolls back Zone 2 for KV cache, and skips turns table")
+    func ignoredLiveMicRollsBackZone2AndSkipsTurns() async throws {
+        let openCall = try ToolCall.parse(id: "o1", name: "open_app", rawArguments: "{\"app\":\"Safari\"}")
+        let mock = ScriptedInferenceBackend([
+            // Turn 1: real user turn
+            ChatResponse(content: "{\"speak\":\"Ready.\",\"print\":\"\"}", finishReason: "stop"),
+            // Turn 2: live-mic TV chatter ignored (0 tools, empty speak & print)
+            ChatResponse(content: "{\"speak\":\"\",\"print\":\"\"}", finishReason: "stop"),
+            // Turn 3: live-mic real UI action with silent JSON (1 tool, empty speak & print -> .completed, NOT .ignored!)
+            ChatResponse(content: "", toolCalls: [openCall], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Finder", bundleID: "com.apple.finder", elements: []))
+        let store = try CtrlStore(path: ":memory:")
+        let coord = try TurnCoordinator(inference: mock, environment: env, store: store, systemPrompt: "System.")
+
+        let r1 = await coord.runTurn(userText: "Hey ctrl", captureAX: false, inputSource: .pushToTalk)
+        #expect(r1.status == .completed)
+        let messagesAfterTurn1 = await coord.thread.messages
+        #expect(messagesAfterTurn1.count == 2)
+        if case .user(let parts) = messagesAfterTurn1[0], case .text(let body) = parts[0] {
+            #expect(body.contains("Input: push-to-talk"))
+        }
+
+        // Turn 2: live-mic TV chatter -> .ignored, Zone 2 rolled back byte-identically!
+        let r2 = await coord.runTurn(userText: "And now back to the game after these messages", captureAX: false, inputSource: .liveVoice)
+        #expect(r2.status == .ignored)
+        #expect(r2.speakText == "")
+        #expect(r2.printText == "")
+        #expect(await coord.thread.messages == messagesAfterTurn1)
+        // Ignored TV chatter was NOT written into SQLite `turns` (only trace recorded as ignored)
+        let storedTurnsAfterIgnore = try store.loadTurns(threadID: await coord.thread.id)
+        #expect(storedTurnsAfterIgnore.allSatisfy { !($0.content?.contains("back to the game") ?? false) })
+        let trace2 = try store.loadTrace(id: r2.traceID)
+        #expect(trace2?.status == "ignored")
+
+        // Verify the request sent for Turn 2 tagged `Input: live-mic`
+        let req2 = mock.recordedRequests[1]
+        if case .user(let parts) = req2.last, case .text(let body) = parts[0] {
+            #expect(body.contains("Input: live-mic"))
+        } else {
+            Issue.record("Expected Input: live-mic user message")
+        }
+
+        // Turn 3: live-mic real UI action returning silent JSON -> .completed (NOT .ignored)
+        let r3 = await coord.runTurn(userText: "Open Safari", captureAX: false, inputSource: .liveVoice)
+        #expect(r3.status == .completed)
+        #expect(r3.toolInvocations.count == 1)
+        // Turn 3 strictly extended messagesAfterTurn1 with zero TV chatter in between!
+        let req3 = mock.recordedRequests[2]
+        let hasTVChatter = req3.contains { msg in
+            if case .user(let parts) = msg {
+                return parts.contains { if case .text(let t) = $0 { return t.contains("back to the game") } else { return false } }
+            }
+            return false
+        }
+        #expect(!hasTVChatter)
+    }
 }

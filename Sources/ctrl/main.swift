@@ -234,7 +234,7 @@ struct CtrlCLI {
     static func runAsk(_ args: [String]) async throws {
         let parsed = try ParsedCLIArgs.parse(
             args,
-            booleanFlags: ["--dry-run", "--live", "--no-ax"],
+            booleanFlags: ["--dry-run", "--live", "--no-ax", "--live-mic"],
             valueFlags: ["--url", "--model"]
         )
         var config = CtrlConfigStore().load()
@@ -248,6 +248,7 @@ struct CtrlCLI {
         let live = parsed.hasFlag("--live") && !parsed.hasFlag("--dry-run")
         let dryRun = !live
         let captureAX = !parsed.hasFlag("--no-ax")
+        let inputSource: TurnInputSource = parsed.hasFlag("--live-mic") ? .liveVoice : .commandBar
 
         let userText = parsed.positionals.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !userText.isEmpty else {
@@ -284,6 +285,7 @@ struct CtrlCLI {
         let result = await coordinator.runTurn(
             userText: userText,
             captureAX: captureAX,
+            inputSource: inputSource,
             onEvent: { event in
                 switch event {
                 case .toolStarted(let name, let rawArgs):
@@ -298,12 +300,15 @@ struct CtrlCLI {
             }
         )
 
-        if !result.answerText.isEmpty {
-            print(result.answerText)
+        if !result.speakText.isEmpty {
+            print("[SPEAK] \(result.speakText)")
+        }
+        if !result.printText.isEmpty {
+            print("[PRINT]\n\(result.printText)")
         }
         let ttftStr = result.firstTTFTMs.map { String(format: "%.1fms", $0) } ?? "n/a"
         let hitPct = result.promptTokens > 0 ? String(format: "%.1f%%", Double(result.cachedTokens) / Double(result.promptTokens) * 100) : "0.0%"
-        fputs("\n[trace=\(result.traceID) mode=\(dryRun ? "dry-run" : "live") status=\(result.status.rawValue) steps=\(result.steps) tools=\(result.toolInvocations.count) ttft=\(ttftStr) total=\(result.totalMs)ms cached=\(result.cachedTokens)/\(result.promptTokens) (\(hitPct))]\n", stderr)
+        fputs("\n[trace=\(result.traceID) mode=\(dryRun ? "dry-run" : "live") input=\(inputSource.rawValue) status=\(result.status.rawValue) steps=\(result.steps) tools=\(result.toolInvocations.count) ttft=\(ttftStr) total=\(result.totalMs)ms cached=\(result.cachedTokens)/\(result.promptTokens) (\(hitPct))]\n", stderr)
         if let err = result.error {
             fputs("ERROR: \(err)\n", stderr)
             exit(1)

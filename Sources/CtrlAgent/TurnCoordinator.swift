@@ -868,6 +868,8 @@ public struct RecordedToolInvocation: Codable, Equatable, Sendable {
 
 public enum TurnStatus: String, Codable, Equatable, Sendable {
     case completed
+    /// `live-mic` utterance classified as background audio / not addressed to `ctrl` (zero tools, zero output, rolled back from Zone 2).
+    case ignored
     case tier0Executed = "tier0"
     case cancelled
     case stuckAborted = "stuck"
@@ -1333,6 +1335,7 @@ public actor TurnCoordinator {
     public func runTurn(
         userText: String,
         captureAX: Bool = true,
+        inputSource: TurnInputSource = .commandBar,
         onEvent: (@Sendable (TurnEvent) -> Void)? = nil
     ) async -> TurnResult {
         // Tier 0 `"stop"` / `"cancel"` preempts any running turn immediately without waiting in the queue!
@@ -1381,6 +1384,7 @@ public actor TurnCoordinator {
             await self.executeTurnBody(
                 userText: userText,
                 captureAX: captureAX,
+                inputSource: inputSource,
                 onEvent: onEvent
             )
         }
@@ -1430,6 +1434,7 @@ public actor TurnCoordinator {
     private func executeTurnBody(
         userText: String,
         captureAX: Bool,
+        inputSource: TurnInputSource,
         onEvent: (@Sendable (TurnEvent) -> Void)?
     ) async -> TurnResult {
         await environment.resetCancellation()
@@ -1581,9 +1586,27 @@ public actor TurnCoordinator {
             }
         }
 
-        let userMsg = thread.appendUserTurn(userText: userText, observation: observation, screenshot: initialScreenshot)
+        // Snapshot thread state BEFORE appending the user turn so ignored `live-mic` background utterances
+        // roll back cleanly (preserving `sfnx`'s already-cached Zone 2 prefix and keeping history unpolluted).
+        let threadBeforeTurn = thread
+        let userTurnsBeforeTurn = userTurnsInThread
+        let activeShotsBeforeTurn = activeShotsByHash
+
+        let userMsg = thread.appendUserTurn(
+            userText: userText,
+            observation: observation,
+            screenshot: initialScreenshot,
+            inputSource: inputSource
+        )
+        let extractedUserMsgText = extractUserText(userMsg)
+        var userTurnPersisted = false
+        func persistUserTurnIfNeeded() {
+            if !userTurnPersisted {
+                userTurnPersisted = true
+                persistTurnSafe(role: "user", content: extractedUserMsgText)
+            }
+        }
         userTurnsInThread += 1
-        persistTurnSafe(role: "user", content: extractUserText(userMsg))
 
         var invocations: [RecordedToolInvocation] = []
         var totalPromptTokens = 0
@@ -1705,7 +1728,8 @@ public actor TurnCoordinator {
             // #19: Tool calls cut off at `finish_reason == "length"` — tell the model the call was too long
             // so it splits large text into smaller chunks instead of retrying the same oversized call as "Malformed JSON".
             if !response.toolCalls.isEmpty && response.finishReason == "length" {
-                persistTurnSafe(role: "assistant", content: nil)
+                persistUserTurnIfNeeded()
+            persistTurnSafe(role: "assistant", content: nil)
                 for call in response.toolCalls {
                     let msg = "Tool call '\(call.name)' was truncated at max_tokens (finish_reason=length). Break the text or action into smaller chunks and try again."
                     let payload = encodeToolJSON([
@@ -1725,6 +1749,23 @@ public actor TurnCoordinator {
                 do {
                     let parsed = try StructuredReply.parse(response.content, ttsEnabled: config.ttsEnabled)
                     finalAnswer = parsed.combinedDisplayText
+
+                    // Ignored `live-mic` room audio (zero tools, empty speak & print):
+                    // roll back Zone 2 to the pre-turn cached prefix and skip SQLite turns persistence.
+                    if inputSource == .liveVoice && invocations.isEmpty && parsed.speak.isEmpty && parsed.print.isEmpty {
+                        self.thread = threadBeforeTurn
+                        self.userTurnsInThread = userTurnsBeforeTurn
+                        self.activeShotsByHash = activeShotsBeforeTurn
+                        return finishTurn(
+                            traceID: traceID, status: .ignored, userText: userText, frontApp: initialFront?.name,
+                            answer: "", speakText: "", printText: "",
+                            invocations: [], steps: step,
+                            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
+                            ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration
+                        )
+                    }
+
+                    persistUserTurnIfNeeded()
                     persistTurnSafe(role: "assistant", content: finalAnswer.isEmpty ? nil : finalAnswer)
                     return finishTurn(
                         traceID: traceID, status: .completed, userText: userText, frontApp: initialFront?.name,
@@ -1768,6 +1809,7 @@ public actor TurnCoordinator {
                 }
             }
 
+            persistUserTurnIfNeeded()
             persistTurnSafe(role: "assistant", content: nil)
 
             // Execute each tool call; EVERY early exit balances all remaining tool calls in history!

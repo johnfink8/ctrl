@@ -3,6 +3,14 @@ import CtrlInference
 import CtrlSystem
 import Foundation
 
+/// How a turn's user input arrived, so the Addressing Rubric distinguishes always-open live room mic
+/// audio (which can contain background TV/chatter to ignore) from explicit Push-to-Talk or typed input.
+public enum TurnInputSource: String, Codable, Equatable, Sendable {
+    case liveVoice = "live-mic"
+    case pushToTalk = "push-to-talk"
+    case commandBar = "typed"
+}
+
 /// Observation of the frontmost macOS desktop state captured at turn start.
 public struct DesktopObservation: Sendable {
     public var appName: String?
@@ -129,10 +137,8 @@ public struct ThreadSession: Sendable {
             ## Output Mode
             - Speech output is **ON**.
             - Every final non-tool reply MUST be a single raw JSON object with **both** string keys: `{"speak": "...", "print": "..."}`.
-            - No markdown code fences, no prose before or after the JSON object, and no extra keys.
-            - `speak`: spoken aloud via TTS. Keep it brief, natural, and conversational (1–2 short sentences). Never put markdown, code, URLs, file paths, or bullet lists in `speak`. Use `""` when nothing needs to be spoken.
-            - `print`: shown in the floating visual panel. Use `print` only for visual details that are easier to read than hear (lists, code, exact paths, URLs, tables, multi-line summaries). Leave `print` as `""` when `speak` alone is sufficient so you do not clutter the screen.
-            - After completing a routine UI action that needs no confirmation, return `{"speak": "", "print": ""}`.
+            - No outer markdown code fences, no prose before or after the JSON object, and no extra keys.
+            - Follow the **Output Channel Rubric**: `{"speak": "", "print": ""}` for visually obvious UI actions or ignored `live-mic` room audio; `speak` only for brief answers/confirmations/errors; `print` only for purely visual payloads; both only when a 1-sentence spoken headline pairs with scannable visual details (never duplicate prose).
             """
         } else {
             return """
@@ -140,8 +146,8 @@ public struct ThreadSession: Sendable {
             - Speech output is **OFF** (text-only floating panel).
             - Every final non-tool reply MUST be a single raw JSON object with ONLY the `"print"` string key: `{"print": "..."}`.
             - **Do NOT include a `"speak"` key** (not even `""`) — any `"speak"` key will be refused.
-            - No markdown code fences, no prose before or after the JSON object, and no extra keys.
-            - `print`: concise reply shown in the floating panel. After completing a routine UI action, return `{"print": ""}` unless answering a question, summarizing requested info, or reporting a blocker.
+            - No outer markdown code fences, no prose before or after the JSON object, and no extra keys.
+            - Follow the **Output Channel Rubric**: `{"print": ""}` for visually obvious UI actions or ignored `live-mic` room audio; concise visual `print` for answers, summaries, or blockers.
             """
         }
     }
@@ -213,12 +219,13 @@ public struct ThreadSession: Sendable {
     public mutating func appendUserTurn(
         userText: String,
         observation: DesktopObservation?,
-        screenshot: (shotID: String, jpeg: Data, caption: String)? = nil
+        screenshot: (shotID: String, jpeg: Data, caption: String)? = nil,
+        inputSource: TurnInputSource = .commandBar
     ) -> ChatMessage {
         var sections: [String] = []
 
         if let obs = observation {
-            var header = "Time: \(Self.formatMinuteTimestamp(obs.timestamp))"
+            var header = "Time: \(Self.formatMinuteTimestamp(obs.timestamp)) | Input: \(inputSource.rawValue)"
             if let app = obs.appName {
                 let b = obs.bundleID.map { " (\($0))" } ?? ""
                 header += " | Frontmost: \(app)\(b)"
