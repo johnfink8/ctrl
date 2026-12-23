@@ -49,6 +49,8 @@ final class AppController {
     var hasScreenRecording: Bool = false
     var micPermission: AVAuthorizationStatus = .notDetermined
     var availableMicrophones: [AudioInputDevice] = []
+    var availableSTTLocaleOptions: [STTLocaleOption] = []
+    var sttLocaleStatus: String?
     var inventory: SystemInventory
 
     /// True when core permissions needed for `⌃ Control` Push-to-Talk are still missing.
@@ -141,13 +143,10 @@ final class AppController {
         hotkeysActive = inputMonitor.start()
         hotkeysError = inputMonitor.error
         Task {
+            self.availableSTTLocaleOptions = await AppleDictationSTT.supportedLocales()
             // M10: Ensure macOS 26 Apple Dictation ANE assets are installed proactively.
             if config.sttBackend == .appleDictation {
-                do {
-                    try await AppleDictationSTT().ensureAssetsInstalled()
-                } catch {
-                    CtrlLogger.shared.warn("stt", "Apple Dictation asset check failed: \(error)")
-                }
+                await ensureSTTLocaleAssets(config.sttLocaleIdentifier)
             }
             await discoverAndWarmUp()
             if config.liveVADEnabled {
@@ -186,6 +185,7 @@ final class AppController {
         let oldLive = config.liveVADEnabled
         let oldMic = config.microphoneDeviceID
         let oldTrigger = config.pushToTalkTrigger
+        let oldLocale = config.sttLocaleIdentifier
         mutate(&config)
         do {
             try configStore.save(config)
@@ -231,6 +231,11 @@ final class AppController {
             if oldModel != config.modelID {
                 Task { await resetThreadAndWarmUp() }
             }
+        }
+
+        if oldLocale != config.sttLocaleIdentifier && config.sttBackend == .appleDictation {
+            let nextLocale = config.sttLocaleIdentifier
+            Task { await ensureSTTLocaleAssets(nextLocale) }
         }
 
         if oldLive != config.liveVADEnabled {
@@ -838,7 +843,11 @@ final class AppController {
                 activeAXElements: [],
                 profileText: profileText
             )
-        let session = StreamingDictationSession(hotwords: terms, preRollPCM24kMono: preRollPCM) { [weak self] text, isFinal in
+        let session = StreamingDictationSession(
+            localeIdentifier: config.sttLocaleIdentifier,
+            hotwords: terms,
+            preRollPCM24kMono: preRollPCM
+        ) { [weak self] text, isFinal in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if liveMode {
@@ -1029,6 +1038,17 @@ final class AppController {
         } catch {
             CtrlLogger.shared.error("db", "Failed to search history: \(error)")
             historyResults = []
+        }
+    }
+
+    private func ensureSTTLocaleAssets(_ localeID: String) async {
+        sttLocaleStatus = "Checking on-device speech assets…"
+        do {
+            try await AppleDictationSTT(localeIdentifier: localeID).ensureAssetsInstalled()
+            sttLocaleStatus = nil
+        } catch {
+            sttLocaleStatus = "Speech asset error: \(error)"
+            CtrlLogger.shared.warn("stt", "Apple Dictation asset check failed for \(localeID): \(error)")
         }
     }
 

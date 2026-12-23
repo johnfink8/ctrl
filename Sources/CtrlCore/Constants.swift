@@ -66,6 +66,8 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     public var coordinateSpace: CoordinateSpace
     public var sttBackend: STTBackendChoice
     public var sttModelID: String
+    /// BCP-47 / Apple locale identifier for `DictationTranscriber` (e.g. `"en_US"`, `"es_ES"`, `"ja_JP"`).
+    public var sttLocaleIdentifier: String
     public var pushToTalkTrigger: PushToTalkTrigger
     /// Hold duration (ms) before bare modifier PTT engages, preventing misfires on `Ctrl+C` etc.
     public var modifierHoldThresholdMs: Int
@@ -101,6 +103,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         coordinateSpace: CoordinateSpace = .norm1000,
         sttBackend: STTBackendChoice = .appleDictation,
         sttModelID: String = "whisper-1",
+        sttLocaleIdentifier: String = "en_US",
         pushToTalkTrigger: PushToTalkTrigger = .controlKey,
         modifierHoldThresholdMs: Int = 180,
         commandBarShortcut: String = "option+space",
@@ -123,6 +126,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.coordinateSpace = coordinateSpace
         self.sttBackend = sttBackend
         self.sttModelID = sttModelID
+        self.sttLocaleIdentifier = sttLocaleIdentifier
         self.pushToTalkTrigger = pushToTalkTrigger
         self.modifierHoldThresholdMs = modifierHoldThresholdMs
         self.commandBarShortcut = commandBarShortcut
@@ -141,7 +145,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, serverBaseURL, modelID, thinkingMode, coordinateSpace
-        case sttBackend, sttModelID
+        case sttBackend, sttModelID, sttLocaleIdentifier
         case pushToTalkTrigger, modifierHoldThresholdMs, commandBarShortcut, microphoneDeviceID
         case liveVADEnabled, vadSensitivity, vadSilenceMs
         case pointerTolerance, excludedBundleIDs
@@ -160,6 +164,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.coordinateSpace = try c.decodeIfPresent(CoordinateSpace.self, forKey: .coordinateSpace) ?? d.coordinateSpace
         self.sttBackend = try c.decodeIfPresent(STTBackendChoice.self, forKey: .sttBackend) ?? d.sttBackend
         self.sttModelID = try c.decodeIfPresent(String.self, forKey: .sttModelID) ?? d.sttModelID
+        self.sttLocaleIdentifier = try c.decodeIfPresent(String.self, forKey: .sttLocaleIdentifier) ?? d.sttLocaleIdentifier
         self.pushToTalkTrigger = try c.decodeIfPresent(PushToTalkTrigger.self, forKey: .pushToTalkTrigger) ?? d.pushToTalkTrigger
         self.modifierHoldThresholdMs = try c.decodeIfPresent(Int.self, forKey: .modifierHoldThresholdMs) ?? d.modifierHoldThresholdMs
         self.commandBarShortcut = try c.decodeIfPresent(String.self, forKey: .commandBarShortcut) ?? d.commandBarShortcut

@@ -218,6 +218,7 @@ struct CtrlCoreTests {
         #expect(decoded.coordinateSpace == .norm1000)
         #expect(decoded.schemaVersion == CtrlConfig.currentSchemaVersion)
         #expect(decoded.sttBackend == .appleDictation)
+        #expect(decoded.sttLocaleIdentifier == "en_US")
         #expect(decoded.commandBarShortcut == "option+space")
         #expect(decoded.vadSilenceMs == 800)
     }

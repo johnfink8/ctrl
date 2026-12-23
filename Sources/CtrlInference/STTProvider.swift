@@ -37,6 +37,17 @@ public protocol STTProvider: Sendable {
     func transcribe(audioFileURL: URL, hotwords: [String]) async throws -> STTResult
 }
 
+public struct STTLocaleOption: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { identifier }
+    public let identifier: String
+    public let displayName: String
+
+    public init(identifier: String, displayName: String) {
+        self.identifier = identifier
+        self.displayName = displayName
+    }
+}
+
 /// Native macOS 26 `DictationTranscriber` provider running on Apple Silicon Neural Engine
 /// with dynamic `AnalysisContext.contextualStrings[.general]` hotword biasing (capped at 95 terms).
 public final class AppleDictationSTT: STTProvider, Sendable {
@@ -47,6 +58,20 @@ public final class AppleDictationSTT: STTProvider, Sendable {
 
     public init(localeIdentifier: String = "en_US") {
         self.localeIdentifier = localeIdentifier
+    }
+
+    /// Queries the system's supported on-device `DictationTranscriber` locales sorted by display name.
+    public static func supportedLocales() async -> [STTLocaleOption] {
+        let locales = await DictationTranscriber.supportedLocales
+        var seen = Set<String>()
+        var options: [STTLocaleOption] = []
+        for locale in locales {
+            let id = locale.identifier
+            guard seen.insert(id).inserted else { continue }
+            let name = Locale.current.localizedString(forIdentifier: id) ?? id
+            options.append(STTLocaleOption(identifier: id, displayName: name))
+        }
+        return options.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
     }
 
     /// Ensures the local Apple speech asset is installed before live dictation.

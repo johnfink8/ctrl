@@ -160,7 +160,30 @@ private struct ServerSettingsPane: View {
                     }
                 }
 
-                if controller.config.sttBackend == .sfnx {
+                if controller.config.sttBackend == .appleDictation {
+                    let selectedID = controller.config.sttLocaleIdentifier
+                    let localeOptions: [STTLocaleOption] = {
+                        var list = controller.availableSTTLocaleOptions
+                        if !list.contains(where: { $0.identifier == selectedID }) {
+                            let label = Locale.current.localizedString(forIdentifier: selectedID) ?? selectedID
+                            list.insert(STTLocaleOption(identifier: selectedID, displayName: label), at: 0)
+                        }
+                        return list
+                    }()
+                    Picker("Dictation Language", selection: Binding(
+                        get: { controller.config.sttLocaleIdentifier },
+                        set: { id in controller.applyConfig { $0.sttLocaleIdentifier = id } }
+                    )) {
+                        ForEach(localeOptions) { opt in
+                            Text(opt.displayName).tag(opt.identifier)
+                        }
+                    }
+                    if let status = controller.sttLocaleStatus {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
                     TextField("Server STT Model", text: $sttModelDraft)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: sttModelDraft) { _, next in
