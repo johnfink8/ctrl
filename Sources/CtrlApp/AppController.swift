@@ -32,6 +32,8 @@ final class AppController {
     // Live UI & voice state
     var hudState: HUDState = .idle
     var isLiveListening: Bool = false
+    /// True when Live Mode is paused via `"pause control"` (ignores all speech except `"resume control"` / `"mute control"`).
+    var isLivePaused: Bool = false
     /// H8: Ref-counted active turns so overlapping/queued turns never drop takeover protection early.
     private var activeTurnCount: Int = 0
     var isTurnRunning: Bool { activeTurnCount > 0 }
@@ -292,14 +294,21 @@ final class AppController {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
-        // Instant local voice recourse: stop Live Listening without a model round-trip.
-        let normalized = text.lowercased()
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-        if isLiveListening && Self.isStopListeningPhrase(normalized) {
-            stopLiveListening(disablePersisted: true)
-            setHUD(.acting(status: "Live listening off"))
-            scheduleAutoDismiss(after: 1.2)
-            return
+        // Instant local voice recourse: pause / resume / mute Live Listening without a model round-trip.
+        if isLiveListening, let cmd = LiveVoiceCommand.match(text) {
+            switch cmd {
+            case .pause:
+                pauseLiveListening()
+                return
+            case .resume:
+                resumeLiveListening()
+                return
+            case .stopLive:
+                stopLiveListening(disablePersisted: true)
+                setHUD(.acting(status: "Live listening off"))
+                scheduleAutoDismiss(after: 1.2)
+                return
+            }
         }
 
         guard let coord = coordinator else {
@@ -493,6 +502,7 @@ final class AppController {
             return
         }
         isLiveListening = true
+        isLivePaused = false
         liveSessionStarted = false
         liveHasTranscript = false
         eosDetector.reset()
@@ -505,10 +515,37 @@ final class AppController {
             onHUDStateChanged?(hudState)
         } catch {
             isLiveListening = false
+            isLivePaused = false
             onStatusGlyphAccentChanged?(false)
             setHUD(.error("Microphone error: \(error.localizedDescription)"))
             scheduleAutoDismiss(after: 3.0)
         }
+    }
+
+    func pauseLiveListening() {
+        guard isLiveListening, !isLivePaused else { return }
+        isLivePaused = true
+        liveSessionStarted = false
+        liveHasTranscript = false
+        streamingSTT?.cancel()
+        streamingSTT = nil
+        streamingStartTask?.cancel()
+        streamingStartTask = nil
+        eosDetector.reset()
+        onStatusGlyphAccentChanged?(isTurnRunning)
+        setHUD(.acting(status: "Paused — say \"resume control\""))
+        scheduleAutoDismiss(after: 1.4)
+    }
+
+    func resumeLiveListening() {
+        guard isLiveListening, isLivePaused else { return }
+        isLivePaused = false
+        liveSessionStarted = false
+        liveHasTranscript = false
+        eosDetector.reset()
+        onStatusGlyphAccentChanged?(true)
+        setHUD(.acting(status: "Resumed"))
+        scheduleAutoDismiss(after: 1.0)
     }
 
     /// Stops Hands-Free Live Mode. Pass `disablePersisted: true` for explicit user stop actions
@@ -517,6 +554,7 @@ final class AppController {
     func stopLiveListening(disablePersisted: Bool = true) {
         let wasLive = isLiveListening
         isLiveListening = false
+        isLivePaused = false
         liveSessionStarted = false
         liveHasTranscript = false
         if disablePersisted && config.liveVADEnabled {
@@ -559,6 +597,7 @@ final class AppController {
         }
 
         let ev = eosDetector.feed(rms: rms, at: now)
+        let paused = isLivePaused
         switch ev {
         case .speechStarted:
             liveSessionStarted = true
@@ -569,15 +608,18 @@ final class AppController {
                 sfnxPCMBuffer.append(chunk)
                 preRollBytes.append(chunk)
             }
-            setHUD(.listening(transcript: "Listening…", level: level, liveMode: true))
+            // While paused, never show a listening pill or react visually — only listen locally for "resume control".
+            if !paused {
+                setHUD(.listening(transcript: "Listening…", level: level, liveMode: true))
+            }
             if config.sttBackend == .appleDictation {
-                startStreamingDictation(liveMode: true, preRollPCM: preRollBytes)
+                startStreamingDictation(liveMode: true, preRollPCM: preRollBytes, silentWhilePaused: paused)
             }
         case .speechEnded:
             liveSessionStarted = false
             let hadText = liveHasTranscript
             liveHasTranscript = false
-            finalizeVoiceAndDispatch(liveMode: true, hadLivePartial: hadText)
+            finalizeVoiceAndDispatch(liveMode: true, hadLivePartial: hadText, wasPaused: paused)
         case .falseTriggerDiscarded:
             liveSessionStarted = false
             liveHasTranscript = false
@@ -586,9 +628,11 @@ final class AppController {
             streamingStartTask?.cancel()
             streamingStartTask = nil
             sfnxPCMBuffer.removeAll(keepingCapacity: true)
-            setHUD(.idle)
+            if !paused {
+                setHUD(.idle)
+            }
         case .none:
-            if liveSessionStarted, case .listening(let partial, _, _) = hudState {
+            if !paused, liveSessionStarted, case .listening(let partial, _, _) = hudState {
                 setHUD(.listening(transcript: partial, level: level, liveMode: true))
             }
         }
@@ -701,14 +745,16 @@ final class AppController {
         sfnxPCMBuffer.removeAll(keepingCapacity: true)
     }
 
-    private func startStreamingDictation(liveMode: Bool, preRollPCM: Data = Data()) {
+    private func startStreamingDictation(liveMode: Bool, preRollPCM: Data = Data(), silentWhilePaused: Bool = false) {
         // Never block audio startup on a synchronous AX tree walk (up to 250ms); use fast in-memory hotwords.
-        let terms = HotwordBuilder.build(
-            store: store,
-            inventory: inventory,
-            activeAXElements: [],
-            profileText: profileText
-        )
+        let terms = silentWhilePaused
+            ? ["resume control", "resume ctrl", "mute control", "stop listening"]
+            : HotwordBuilder.build(
+                store: store,
+                inventory: inventory,
+                activeAXElements: [],
+                profileText: profileText
+            )
         let session = StreamingDictationSession(hotwords: terms, preRollPCM24kMono: preRollPCM) { [weak self] text, isFinal in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -718,7 +764,7 @@ final class AppController {
                         self.liveHasTranscript = true
                     }
                 }
-                if !text.isEmpty, case .listening(_, let lvl, let lm) = self.hudState {
+                if !silentWhilePaused, !text.isEmpty, case .listening(_, let lvl, let lm) = self.hudState {
                     self.setHUD(.listening(transcript: text, level: lvl, liveMode: lm))
                 }
             }
@@ -729,13 +775,15 @@ final class AppController {
                 try await session.start()
             } catch {
                 CtrlLogger.shared.error("stt", "StreamingDictationSession start failed: \(error)")
-                self.setHUD(.error("Dictation unavailable: \(error.localizedDescription)"))
-                self.scheduleAutoDismiss(after: 2.5)
+                if !silentWhilePaused {
+                    self.setHUD(.error("Dictation unavailable: \(error.localizedDescription)"))
+                    self.scheduleAutoDismiss(after: 2.5)
+                }
             }
         }
     }
 
-    private func finalizeVoiceAndDispatch(liveMode: Bool, hadLivePartial: Bool) {
+    private func finalizeVoiceAndDispatch(liveMode: Bool, hadLivePartial: Bool, wasPaused: Bool = false) {
         let backend = config.sttBackend
         let activeSession = streamingSTT
         let startTask = streamingStartTask
@@ -764,7 +812,7 @@ final class AppController {
                     }
                 case .sfnx:
                     guard !capturedPCM.isEmpty else {
-                        if case .listening = self.hudState { self.setHUD(.idle) }
+                        if !wasPaused, case .listening = self.hudState { self.setHUD(.idle) }
                         return
                     }
                     let wav = WAVEncoder.encodePCM16Mono(capturedPCM, sampleRate: 24_000)
@@ -780,14 +828,33 @@ final class AppController {
                 guard !Task.isCancelled && self.voiceGeneration == gen else { return }
 
                 let text = sttResult.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                // While Live Mode is paused, silently drop ALL speech (zero logging, zero HUD, zero LLM)
+                // unless the user explicitly says "resume control" or "mute control"!
+                if liveMode && (wasPaused || self.isLivePaused) {
+                    if let cmd = LiveVoiceCommand.match(text) {
+                        switch cmd {
+                        case .resume:
+                            self.resumeLiveListening()
+                        case .stopLive:
+                            self.stopLiveListening(disablePersisted: true)
+                            self.setHUD(.acting(status: "Live listening off"))
+                            self.scheduleAutoDismiss(after: 1.2)
+                        case .pause:
+                            break
+                        }
+                    }
+                    return
+                }
+
                 if text.isEmpty {
-                    self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening)
+                    self.onStatusGlyphAccentChanged?(self.isTurnRunning || (self.isLiveListening && !self.isLivePaused))
                     if case .listening = self.hudState { self.setHUD(.idle) }
                     return
                 }
                 // H4: Suppress pure noise triggers in Live Mode if transcriber produced only punctuation.
                 if liveMode && !hadLivePartial && text.unicodeScalars.allSatisfy({ !CharacterSet.alphanumerics.contains($0) }) {
-                    self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening)
+                    self.onStatusGlyphAccentChanged?(self.isTurnRunning || (self.isLiveListening && !self.isLivePaused))
                     if case .listening = self.hudState { self.setHUD(.idle) }
                     return
                 }
@@ -797,9 +864,11 @@ final class AppController {
                 return
             } catch {
                 guard !Task.isCancelled && self.voiceGeneration == gen else { return }
-                self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening)
-                self.setHUD(.error("STT error: \(error.localizedDescription)"))
-                self.scheduleAutoDismiss(after: 2.5)
+                if !wasPaused {
+                    self.onStatusGlyphAccentChanged?(self.isTurnRunning || (self.isLiveListening && !self.isLivePaused))
+                    self.setHUD(.error("STT error: \(error.localizedDescription)"))
+                    self.scheduleAutoDismiss(after: 2.5)
+                }
             }
         }
     }
@@ -978,22 +1047,6 @@ final class AppController {
                 self.setHUD(.idle)
             }
         }
-    }
-
-    private static func isStopListeningPhrase(_ normalized: String) -> Bool {
-        let phrases: Set<String> = [
-            "stop listening",
-            "pause listening",
-            "stop live listening",
-            "stop live mode",
-            "turn off live listening",
-            "turn off live mode",
-            "disable live mode",
-            "mute ctrl",
-            "mute control",
-            "go quiet",
-        ]
-        return phrases.contains(normalized)
     }
 
     private static func friendlyToolStatus(_ name: String) -> String {

@@ -98,7 +98,7 @@ final class AmbientHUDManager {
         case .idle:
             if controller.isLiveListening {
                 nextLayout = .liveArmed
-                size = CGSize(width: 158, height: 30)
+                size = CGSize(width: 224, height: 30)
                 dismissOnClickAway = false
             } else {
                 hide()
@@ -212,14 +212,29 @@ struct LiveArmedPillView: View {
     let controller: AppController
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Circle()
-                .fill(Color.green)
+                .fill(controller.isLivePaused ? Color.orange : Color.green)
                 .frame(width: 7, height: 7)
-            Text("Live")
+            Text(controller.isLivePaused ? "Paused" : "Live")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.primary)
             Spacer(minLength: 2)
+            if controller.isLivePaused {
+                Button("Resume") {
+                    controller.resumeLiveListening()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .help("Resume Live Listening (or say \"resume control\")")
+            } else {
+                Button("Pause") {
+                    controller.pauseLiveListening()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Pause Live Listening (or say \"pause control\")")
+            }
             Button("Stop") {
                 controller.stopLiveListening(disablePersisted: true)
             }
@@ -236,11 +251,11 @@ struct LiveArmedPillView: View {
             .buttonStyle(.plain)
             .help("Open ctrl Settings")
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.green.opacity(0.35), lineWidth: 0.75))
+        .overlay(Capsule().strokeBorder((controller.isLivePaused ? Color.orange : Color.green).opacity(0.35), lineWidth: 0.75))
     }
 }
 

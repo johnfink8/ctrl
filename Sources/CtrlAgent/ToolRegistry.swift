@@ -171,7 +171,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "search_history",
-            description: "Full-text search over past episodic task summaries stored locally in SQLite FTS5.",
+            description: "Full-text search over ctrl's own past session summaries in SQLite FTS5. Use ONLY to recall prior ctrl tasks/conversations — NEVER to find content inside live apps like Claude, Safari, Mail, or Finder (use open_app/query_app/get_ax_elements for those).",
             parameters: [
                 "type": "object",
                 "properties": [

@@ -46,3 +46,36 @@ public enum Tier0Matcher {
         }
     }
 }
+
+/// Local voice-control commands handled inside `CtrlApp` without touching the LLM or logging.
+/// Supports both `"ctrl"` and its spoken pronunciation `"control"` (as well as `"c t r l"`).
+public enum LiveVoiceCommand: Equatable, Sendable {
+    case pause
+    case resume
+    case stopLive
+
+    public static func match(_ rawInput: String) -> LiveVoiceCommand? {
+        let normalized = rawInput
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+
+        switch normalized {
+        case "pause control", "pause ctrl", "pause c t r l", "pause see tee arr ell",
+             "pause listening", "pause live listening", "pause live mode":
+            return .pause
+        case "resume control", "resume ctrl", "resume c t r l", "resume see tee arr ell",
+             "resume listening", "resume live listening", "resume live mode",
+             "unpause control", "unpause ctrl", "unpause listening", "unpause":
+            return .resume
+        case "mute control", "mute ctrl", "mute c t r l", "mute see tee arr ell",
+             "stop listening", "stop live listening", "stop live mode",
+             "turn off live listening", "turn off live mode", "disable live mode",
+             "go quiet":
+            return .stopLive
+        default:
+            return nil
+        }
+    }
+}

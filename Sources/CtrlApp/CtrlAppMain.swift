@@ -155,7 +155,11 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
             setupNeededItem?.isHidden = true
         }
         liveToggleItem?.state = controller.isLiveListening ? .on : .off
-        liveToggleItem?.title = controller.isLiveListening ? "Live Listening (On)" : "Toggle Live Listening"
+        if controller.isLiveListening {
+            liveToggleItem?.title = controller.isLivePaused ? "Live Listening (Paused)" : "Live Listening (On)"
+        } else {
+            liveToggleItem?.title = "Toggle Live Listening"
+        }
     }
 
     @objc private func handleOpenPermissions() {

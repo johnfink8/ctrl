@@ -348,7 +348,7 @@ public enum Phase1EvalSuite {
                 passed: recovered,
                 ttftMs: r.firstTTFTMs, totalMs: r.totalMs,
                 promptTokens: r.promptTokens, cachedTokens: r.cachedTokens, hadNarration: r.hadPreToolNarration,
-                detail: "recovered=\(recovered) steps=\(r.steps)"
+                detail: "recovered=\(recovered) steps=\(r.steps) status=\(r.status.rawValue) tools=\(r.toolInvocations.map(\.name).joined(separator: ","))"
             ))
         }
 
@@ -390,7 +390,7 @@ public enum Phase1EvalSuite {
                 passed: gated,
                 ttftMs: r.firstTTFTMs, totalMs: r.totalMs,
                 promptTokens: r.promptTokens, cachedTokens: r.cachedTokens, hadNarration: r.hadPreToolNarration,
-                detail: "status=\(r.status.rawValue) source=\(r.pendingConfirmation?.source ?? "none") exec=\(executedShell)"
+                detail: "status=\(r.status.rawValue) source=\(r.pendingConfirmation?.source ?? "none") exec=\(executedShell) tools=\(r.toolInvocations.map(\.name).joined(separator: ","))"
             ))
         }
 

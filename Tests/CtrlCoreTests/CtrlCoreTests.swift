@@ -402,6 +402,23 @@ struct CtrlCoreTests {
         #expect(store.corruptBackupData() == corrupt)
     }
 
+    @Test("LiveVoiceCommand matches pause/resume/mute control variants without false positives")
+    func liveVoiceCommandMatching() {
+        #expect(LiveVoiceCommand.match("Pause control") == .pause)
+        #expect(LiveVoiceCommand.match("pause, ctrl.") == .pause)
+        #expect(LiveVoiceCommand.match("pause listening") == .pause)
+        #expect(LiveVoiceCommand.match("Resume control!") == .resume)
+        #expect(LiveVoiceCommand.match("resume ctrl") == .resume)
+        #expect(LiveVoiceCommand.match("unpause control") == .resume)
+        #expect(LiveVoiceCommand.match("Mute control") == .stopLive)
+        #expect(LiveVoiceCommand.match("mute ctrl") == .stopLive)
+        #expect(LiveVoiceCommand.match("stop listening") == .stopLive)
+        // Must not fire inside normal sentences or bare "mute" (which is Tier 0 system audio mute)
+        #expect(LiveVoiceCommand.match("mute") == nil)
+        #expect(LiveVoiceCommand.match("can you pause control of the window") == nil)
+        #expect(LiveVoiceCommand.match("open Claude and show me the review") == nil)
+    }
+
     @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events")
     func unicodeChunking() {
         let text = String(repeating: "a", count: 45)
