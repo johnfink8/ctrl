@@ -42,13 +42,16 @@ public enum AXSearch {
     private final class LockedPIDSet: @unchecked Sendable {
         private let lock = NSLock()
         private var pids: Set<pid_t> = []
-        func insertFirst(_ pid: pid_t) -> Bool {
-            lock.withLock { pids.insert(pid).inserted }
+        func contains(_ pid: pid_t) -> Bool {
+            lock.withLock { pids.contains(pid) }
+        }
+        func markWoken(_ pid: pid_t) {
+            lock.withLock { _ = pids.insert(pid) }
         }
     }
 
-    /// Tracks PIDs whose Electron/Chromium accessibility tree has already been woken up so we only
-    /// pay the one-time 140ms Chromium tree-materialization settle pause once per app process.
+    /// Tracks PIDs whose Electron/Chromium accessibility tree has ACTUALLY materialized (> 3 elements),
+    /// so cold Electron apps poll briefly on first touch and never get stuck in a 1-element state.
     private static let wokenPIDs = LockedPIDSet()
 
     public static let roles: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union([
@@ -67,8 +70,12 @@ public enum AXSearch {
         return role
     }
 
-    private static func markAndCheckFirstWake(pid: pid_t) -> Bool {
-        wokenPIDs.insertFirst(pid)
+    private static func isAlreadyWoken(pid: pid_t) -> Bool {
+        wokenPIDs.contains(pid)
+    }
+
+    private static func markWoken(pid: pid_t) {
+        wokenPIDs.markWoken(pid)
     }
 
     /// Snapshot one element for pre-action staleness verification (`ElementCheck.changed`).
@@ -106,7 +113,7 @@ public enum AXSearch {
 
         let pid = targetApp.processIdentifier
         let appRoot = AXNode.application(pid: pid, timeout: messagingTimeout)
-        let firstWake = markAndCheckFirstWake(pid: pid)
+        let alreadyWoken = isAlreadyWoken(pid: pid)
         let wokeElectron = appRoot.enableElectronAccessibility()
 
         let activeMapping = mapping ?? defaultMapping(for: pid)
@@ -118,20 +125,24 @@ public enum AXSearch {
             messagingTimeout: messagingTimeout,
             deadlineSeconds: deadlineSeconds
         )
-        // Electron/Chromium builds its AX tree asynchronously on the first AXManualAccessibility flip,
-        // and the first AXChildren IPC on a large webview can take ~150-350ms. Pause once and re-walk
-        // with a wider per-IPC timeout so we don't silently drop AXWebArea at 100ms!
-        if firstWake && wokeElectron && found.count <= 3 {
+        // Cold Electron/Chromium apps build their AX tree asynchronously after the first
+        // AXManualAccessibility flip (often 150-700ms). Poll up to 3 brief steps until > 3 elements
+        // materialize, and only mark the PID as woken once real content appears!
+        if !alreadyWoken && wokeElectron && found.count <= 3 {
             let beforeCount = found.count
-            Thread.sleep(forTimeInterval: 0.28)
-            (found, hitBudget) = collect(
-                pid: pid,
-                mapping: activeMapping,
-                limit: limit * 3,
-                maxNodes: max(maxNodes, 6500),
-                messagingTimeout: max(messagingTimeout, 0.40),
-                deadlineSeconds: max(deadlineSeconds, 0.75)
-            )
+            for delay in [0.15, 0.25, 0.35] {
+                Thread.sleep(forTimeInterval: delay)
+                _ = appRoot.enableElectronAccessibility()
+                (found, hitBudget) = collect(
+                    pid: pid,
+                    mapping: activeMapping,
+                    limit: limit * 3,
+                    maxNodes: max(maxNodes, 6500),
+                    messagingTimeout: max(messagingTimeout, 0.40),
+                    deadlineSeconds: max(deadlineSeconds, 0.75)
+                )
+                if found.count > 3 { break }
+            }
             var diag = ""
             if found.count <= 3 {
                 let winRoles = appRoot.allWindows.flatMap { $0.children.map(\.role) }.prefix(12)
@@ -142,11 +153,26 @@ public enum AXSearch {
                 "Woke Electron/Chromium AX for \(targetApp.localizedName ?? "pid:\(pid)"): \(beforeCount) -> \(found.count) elements\(diag)"
             )
         }
+        if found.count > 3 {
+            markWoken(pid: pid)
+        }
         let entries: [ElementEntry<AXNode>] = found.compactMap { node, info in
             guard let snap = snapshot(node) else { return nil }
             return ElementEntry(info: info, actionable: actionable.contains(info.role), snapshot: snap, ref: node)
         }
-        let (numbered, cut) = ElementOrdering.numbered(entries, limit: limit)
+        // Guarantee text inputs (chat boxes / search fields) at the bottom of deep Electron DOMs
+        // are never truncated away by 40+ top-toolbar buttons when capping to `limit`.
+        let textEntries = entries.filter { AXNode.textRoles.contains($0.info.role) }
+        let otherEntries = entries.filter { !AXNode.textRoles.contains($0.info.role) }
+        let keptForOrdering: [ElementEntry<AXNode>]
+        if entries.count > limit && !textEntries.isEmpty {
+            let otherBudget = max(0, limit - min(textEntries.count, limit / 3))
+            let (topOther, _) = ElementOrdering.numbered(otherEntries, limit: otherBudget)
+            keptForOrdering = textEntries.prefix(limit / 3) + topOther
+        } else {
+            keptForOrdering = entries
+        }
+        let (numbered, cut) = ElementOrdering.numbered(keptForOrdering, limit: limit)
         let hash = ElementOrdering.tableHash(of: numbered.map(\.info))
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000.0
         return AXTableSnapshot(
@@ -212,10 +238,14 @@ public enum AXSearch {
         var deadline = ProcessInfo.processInfo.systemUptime + deadlineSeconds
         var expandedForWebArea = false
 
-        // Two-bucket collection so a long chat transcript of AXStaticText never starves
-        // interactive controls (chat inputs, buttons, tabs, links) deeper in an Electron DOM!
+        // Three-bucket collection so:
+        // 1. Text inputs at the bottom of deep Electron DOMs are NEVER starved by 100+ buttons/text nodes,
+        // 2. Interactive controls (buttons, tabs, links) are NEVER starved by chat transcript AXStaticText,
+        // 3. Redundant nested React/Electron AXStaticText spans on the same row are deduplicated.
+        var textInputsOut: [(AXNode, AXElementInfo)] = []
         var interactiveOut: [(AXNode, AXElementInfo)] = []
         var informationalOut: [(AXNode, AXElementInfo)] = []
+        var recentStaticTexts: [(y: Int, text: String)] = []
         var emittedElements: [AXUIElement] = []
 
         func alreadyEmitted(_ el: AXUIElement) -> Bool {
@@ -243,6 +273,18 @@ public enum AXSearch {
             let placeholder = n.string("AXPlaceholderValue") ?? ""
             let help = String((n.string(kAXHelpAttribute) ?? "").prefix(ElementContext.nameLimit))
             let value = String((n.value ?? "").prefix(120))
+
+            // Deduplicate nested Electron/React AXStaticText spans on the same row (e.g. a card's
+            // combined summary text immediately followed by its child title/subtitle spans).
+            if role == "AXStaticText" {
+                let text = (value.isEmpty ? (title.isEmpty ? label : title) : value).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return }
+                let lower = text.lowercased()
+                if recentStaticTexts.suffix(6).contains(where: { abs($0.y - p0.y) <= 28 && ($0.text == lower || $0.text.contains(lower)) }) {
+                    return
+                }
+                recentStaticTexts.append((p0.y, lower))
+            }
 
             // Electron/React buttons often put text inside child AXStaticText instead of AXTitle/AXDescription.
             if title.isEmpty && label.isEmpty && AXNode.pressRoles.contains(role) {
@@ -277,8 +319,12 @@ public enum AXSearch {
                 layer: layer
             )
             emittedElements.append(n.element)
-            if isInteractive {
-                interactiveOut.append((n, info))
+            if isTextInput {
+                textInputsOut.append((n, info))
+            } else if isInteractive {
+                if interactiveOut.count < limit {
+                    interactiveOut.append((n, info))
+                }
             } else {
                 informationalOut.append((n, info))
             }
@@ -302,7 +348,7 @@ public enum AXSearch {
         var seen = 0
         var hitBudget = false
         while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast() {
-            if seen >= effectiveMaxNodes || interactiveOut.count >= limit || ProcessInfo.processInfo.systemUptime >= deadline {
+            if seen >= effectiveMaxNodes || ProcessInfo.processInfo.systemUptime >= deadline {
                 hitBudget = true
                 break
             }
@@ -333,7 +379,7 @@ public enum AXSearch {
                 stack.append(contentsOf: n.children.reversed().map { ($0, childAncestor, childDialog, layer, false) })
             }
         }
-        return (interactiveOut + informationalOut, hitBudget)
+        return (textInputsOut + interactiveOut + informationalOut, hitBudget)
     }
 
     static func transientRoots(_ root: AXNode, windows: [AXNode]) -> [(node: AXNode, layer: String)] {

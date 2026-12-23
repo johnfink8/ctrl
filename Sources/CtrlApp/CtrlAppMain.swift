@@ -1,4 +1,5 @@
 import AppKit
+import CtrlSystem
 import SwiftUI
 
 /// Monochrome `⌃` menu-bar delegate (`LSUIElement`) wiring the ambient HUD panels,
@@ -256,6 +257,21 @@ private struct SettingsHostView: View {
 @main
 struct CtrlAppMain {
     static func main() {
+        let args = Array(CommandLine.arguments.dropFirst())
+        if let idx = args.firstIndex(of: "--probe-ax") {
+            let targetName = (idx + 1 < args.count) ? args[idx + 1] : nil
+            let app = targetName.flatMap { Apps.find($0) }
+            print("AXPermission.trusted=\(AXPermission.trusted) target=\(app?.localizedName ?? targetName ?? "frontmost")")
+            if let snap = AXSearch.captureTable(of: app, limit: 40) {
+                print("Captured \(snap.elements.count) elements in \(snap.captureMs)ms for \(snap.appName) (\(snap.bundleID ?? "")):")
+                for el in snap.elements.prefix(20) {
+                    print("  #\(el.n ?? 0) \(el.role) title=\(el.title ?? "-") label=\(el.label ?? "-") ph=\(el.placeholder ?? "-") val=\(el.value ?? "-")")
+                }
+            } else {
+                print("captureTable returned nil")
+            }
+            return
+        }
         let app = NSApplication.shared
         let delegate = CtrlAppDelegate()
         app.delegate = delegate
