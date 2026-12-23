@@ -6,8 +6,10 @@ import Foundation
 /// note its results currently only support error handling). Combines:
 /// 1. Adaptive RMS noise-floor tracking during silence,
 /// 2. Hysteresis speech onset (`onsetFrames` consecutive frames above noise floor + margin),
-/// 3. Trailing silence timeout (`silenceTimeoutSeconds`, shortened slightly when the streaming
-///    transcriber has already produced a finalized clause),
+/// 3. Adaptive trailing silence timeout anchored on `silenceTimeoutSeconds` (`vadSilenceMs`):
+///    short commands (<1.5 s) close snappily (~0.75× base), medium utterances (1.5–4 s) ramp through
+///    baseline, and longer multi-clause dictation (4–10+ s) scales smoothly up to ~2.25× base (capped at 2.2 s).
+///    `DictationTranscriber`'s `isFinal` acts only as a gentle 15% hint on short utterances (<3 s), never chopping long dictation.
 /// 4. Minimum speech duration guard to reject brief desk bumps / coughs.
 public struct LocalEOSDetector: Sendable {
     public enum Phase: Equatable, Sendable {
@@ -48,7 +50,7 @@ public struct LocalEOSDetector: Sendable {
         sensitivity: Double = 0.5,
         silenceTimeoutMs: Int = 800,
         minSpeechDurationMs: Int = 120,
-        maxUtteranceSeconds: Double = 25.0,
+        maxUtteranceSeconds: Double = 45.0,
         onsetFramesRequired: Int = 2
     ) {
         self.sensitivity = min(max(sensitivity, 0.1), 1.0)
@@ -56,6 +58,44 @@ public struct LocalEOSDetector: Sendable {
         self.minSpeechDurationSeconds = Double(max(80, minSpeechDurationMs)) / 1000.0
         self.maxUtteranceSeconds = max(3.0, maxUtteranceSeconds)
         self.onsetFramesRequired = max(1, onsetFramesRequired)
+    }
+
+    public static let minAdaptiveSilenceSeconds: Double = 0.35
+    public static let maxAdaptiveSilenceSeconds: Double = 2.20
+
+    /// Computes the adaptive trailing-silence closing pause from the active speech span (`lastVoiceAt - startedAt`),
+    /// anchored to `silenceTimeoutSeconds` (`vadSilenceMs`):
+    /// - `<= 1.5 s` (short command): `0.75 × base` (600 ms at default 800 ms)
+    /// - `1.5 s ... 4.0 s` (medium sentence): linear ramp `0.75 × base` → `1.15 × base` (600 → 920 ms)
+    /// - `4.0 s ... 10.0 s` (long multi-clause dictation): linear ramp `1.15 × base` → `2.25 × base` (920 → 1800 ms, capped at 2.2 s)
+    /// - `transcriptFinal` trims 15% ONLY on short utterances (`< 3.0 s`); ignored on longer dictation.
+    public func adaptiveSilenceTimeout(forActiveSpeechSeconds activeSpeechSpan: Double, transcriptFinal: Bool = false) -> Double {
+        let base = max(0.20, silenceTimeoutSeconds)
+        let span = max(0.0, activeSpeechSpan)
+
+        let shortLimit = max(Self.minAdaptiveSilenceSeconds, base * 0.75)
+        let mediumHighLimit = min(Self.maxAdaptiveSilenceSeconds, max(shortLimit, base * 1.15))
+        let longLimit = min(Self.maxAdaptiveSilenceSeconds, max(mediumHighLimit, base * 2.25))
+
+        var limit: Double
+        if span <= 1.5 {
+            limit = shortLimit
+        } else if span <= 4.0 {
+            let t = (span - 1.5) / 2.5
+            limit = shortLimit + t * (mediumHighLimit - shortLimit)
+        } else if span <= 10.0 {
+            let t = (span - 4.0) / 6.0
+            limit = mediumHighLimit + t * (longLimit - mediumHighLimit)
+        } else {
+            limit = longLimit
+        }
+
+        // Soft `isFinal` hint ONLY on short utterances (< 3.0 s) so long dictation clauses never get prematurely chopped.
+        if transcriptFinal && span < 3.0 {
+            limit = max(Self.minAdaptiveSilenceSeconds, limit * 0.85)
+        }
+
+        return min(Self.maxAdaptiveSilenceSeconds, max(Self.minAdaptiveSilenceSeconds, limit))
     }
 
     /// Speech threshold derived from adaptive noise floor + sensitivity.
@@ -128,6 +168,10 @@ public struct LocalEOSDetector: Sendable {
 
         case .speaking(let startedAt, var lastVoiceAt):
             if clampedRMS >= releaseThresholdRMS {
+                if (time - lastVoiceAt) >= 0.25 {
+                    // User resumed speaking after a pause — clear stale `isFinal` from the previous clause.
+                    lastTranscriptFinal = false
+                }
                 lastVoiceAt = time
                 phase = .speaking(startedAt: startedAt, lastVoiceAt: lastVoiceAt)
             }
@@ -152,15 +196,17 @@ public struct LocalEOSDetector: Sendable {
             }
 
             let utteranceDuration = time - startedAt
+            let activeSpeechSpan = max(0, lastVoiceAt - startedAt)
             let silenceDuration = time - lastVoiceAt
-            // If DictationTranscriber already finalized a clause, trim trailing wait by 25% for snappier EOS.
-            let effectiveSilenceLimit = lastTranscriptFinal ? (silenceTimeoutSeconds * 0.75) : silenceTimeoutSeconds
+            let effectiveSilenceLimit = adaptiveSilenceTimeout(
+                forActiveSpeechSeconds: activeSpeechSpan,
+                transcriptFinal: lastTranscriptFinal
+            )
 
             if utteranceDuration >= maxUtteranceSeconds || silenceDuration >= effectiveSilenceLimit {
                 phase = .idle
                 lastTranscriptFinal = false
                 speakingFlatSince = nil
-                let activeSpeechSpan = max(0, lastVoiceAt - startedAt)
                 if activeSpeechSpan < minSpeechDurationSeconds {
                     return .falseTriggerDiscarded
                 }

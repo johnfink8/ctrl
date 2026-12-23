@@ -397,15 +397,24 @@ private struct InteractionSettingsPane: View {
                     )
                 }
 
-                Stepper(
-                    "End-of-Speech Trailing Silence: \(controller.config.vadSilenceMs) ms",
-                    value: Binding(
-                        get: { controller.config.vadSilenceMs },
-                        set: { v in controller.applyConfig { $0.vadSilenceMs = v } }
-                    ),
-                    in: 300...1500,
-                    step: 50
-                )
+                VStack(alignment: .leading, spacing: 4) {
+                    Stepper(
+                        "End-of-Speech Base Pause: \(controller.config.vadSilenceMs) ms",
+                        value: Binding(
+                            get: { controller.config.vadSilenceMs },
+                            set: { v in controller.applyConfig { $0.vadSilenceMs = v } }
+                        ),
+                        in: 300...1500,
+                        step: 50
+                    )
+                    let probeEOS = LocalEOSDetector(sensitivity: controller.config.vadSensitivity, silenceTimeoutMs: controller.config.vadSilenceMs)
+                    let shortMs = Int((probeEOS.adaptiveSilenceTimeout(forActiveSpeechSeconds: 1.0) * 1000).rounded())
+                    let medMs = Int((probeEOS.adaptiveSilenceTimeout(forActiveSpeechSeconds: 3.0) * 1000).rounded())
+                    let longSec = probeEOS.adaptiveSilenceTimeout(forActiveSpeechSeconds: 10.0)
+                    Text(String(format: "Adaptive pause: ~%d ms short commands → %d ms medium → %.1f s long dictation.", shortMs, medMs, longSec))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("Spoken Output (Text-to-Speech)") {

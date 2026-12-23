@@ -328,24 +328,69 @@ struct CtrlCoreTests {
         #expect(eos.phase == .idle)
     }
 
-    @Test("LocalEOSDetector default 800ms timeout survives 720ms mid-clause pauses without premature cutoff")
+    @Test("LocalEOSDetector adaptive pause closes short commands fast and gives medium/long dictation progressive mid-thought grace")
     func localEOSSurvivesMidClausePause() {
         var eos = LocalEOSDetector() // default sensitivity=0.5, silenceTimeoutMs=800
+
+        // Verify the adaptive curve directly at default 800 ms anchor
+        #expect(abs(eos.adaptiveSilenceTimeout(forActiveSpeechSeconds: 0.8) - 0.60) < 0.001)
+        #expect(abs(eos.adaptiveSilenceTimeout(forActiveSpeechSeconds: 0.8, transcriptFinal: true) - 0.51) < 0.001)
+        #expect(abs(eos.adaptiveSilenceTimeout(forActiveSpeechSeconds: 3.0) - 0.792) < 0.01)
+        #expect(abs(eos.adaptiveSilenceTimeout(forActiveSpeechSeconds: 4.0) - 0.92) < 0.001)
+        #expect(abs(eos.adaptiveSilenceTimeout(forActiveSpeechSeconds: 10.0) - 1.80) < 0.001)
+        // `isFinal` must NOT trim long dictation (>= 3.0 s)
+        #expect(eos.adaptiveSilenceTimeout(forActiveSpeechSeconds: 6.0, transcriptFinal: true) == eos.adaptiveSilenceTimeout(forActiveSpeechSeconds: 6.0, transcriptFinal: false))
+
+        // Hard cap at 2.2 s even when user sets vadSilenceMs = 1500 ms
+        let slowEOS = LocalEOSDetector(silenceTimeoutMs: 1500)
+        #expect(slowEOS.adaptiveSilenceTimeout(forActiveSpeechSeconds: 12.0) == 2.20)
+
+        // 1. Short command (~0.8 s) closes snappily after ~600 ms
         for i in 0..<4 {
             #expect(eos.feed(rms: 0.0006, at: Double(i) * 0.04) == .none)
         }
         #expect(eos.feed(rms: 0.012, at: 0.20) == .none)
         #expect(eos.feed(rms: 0.014, at: 0.24) == .speechStarted)
-        #expect(eos.feed(rms: 0.011, at: 0.40) == .none)
-        // 720ms pause mid-clause must NOT end speech
         for step in 1...18 {
-            #expect(eos.feed(rms: 0.0006, at: 0.40 + Double(step) * 0.04) == .none)
+            let rms = (step % 2 == 0) ? 0.014 : 0.007
+            #expect(eos.feed(rms: rms, at: 0.24 + Double(step) * 0.04) == .none) // last voice at 0.96s (span=0.72s)
         }
-        // Resume speaking
-        #expect(eos.feed(rms: 0.012, at: 1.16) == .none)
-        #expect(eos.feed(rms: 0.010, at: 1.24) == .none)
-        // 840ms trailing silence ends cleanly
-        #expect(eos.feed(rms: 0.0006, at: 2.08) == .speechEnded(durationSeconds: 1.84))
+        #expect(eos.feed(rms: 0.0006, at: 1.50) == .none) // 540ms silence: still open
+        if case .speechEnded = eos.feed(rms: 0.0006, at: 1.60) { // 640ms silence: closed snappily!
+            // expected
+        } else {
+            Issue.record("Expected short command to close snappily at 640ms silence")
+        }
+
+        // 2. Long multi-clause dictation (~7 s) survives a 1.2 s mid-thought pause even with `isFinal = true`!
+        var longEOS = LocalEOSDetector()
+        for i in 0..<4 {
+            #expect(longEOS.feed(rms: 0.0006, at: Double(i) * 0.04) == .none)
+        }
+        #expect(longEOS.feed(rms: 0.012, at: 0.20) == .none)
+        #expect(longEOS.feed(rms: 0.015, at: 0.24) == .speechStarted)
+        // Modulated speech for 7.2 s (from 0.24 s to 7.44 s)
+        for step in 1...180 {
+            let rms = (step % 3 == 0) ? 0.005 : 0.016
+            #expect(longEOS.feed(rms: rms, at: 0.24 + Double(step) * 0.04) == .none)
+        }
+        // Apple Dictation marks clause 1 final right as user pauses 1.2 s to think!
+        longEOS.noteTranscriptUpdate(isFinal: true)
+        for step in 1...30 { // 1.20 s of silence (7.44 -> 8.64) — adaptive limit at 7.2s span is ~1.39s!
+            #expect(longEOS.feed(rms: 0.0006, at: 7.44 + Double(step) * 0.04) == .none)
+        }
+        // User resumes clause 2 (8.68 -> 9.48, span now 9.24 s -> limit ~1.69 s)
+        for step in 1...20 {
+            let rms = (step % 2 == 0) ? 0.015 : 0.006
+            #expect(longEOS.feed(rms: rms, at: 8.68 + Double(step) * 0.04) == .none)
+        }
+        // Still open at 1.4 s silence, closes cleanly at 1.8 s silence
+        #expect(longEOS.feed(rms: 0.0006, at: 10.88) == .none)
+        if case .speechEnded(let dur) = longEOS.feed(rms: 0.0006, at: 11.30) {
+            #expect(dur > 10.0)
+        } else {
+            Issue.record("Expected long dictation to end cleanly after 1.82s trailing silence")
+        }
     }
 
     @Test("H4: LocalEOSDetector adapts noise floor in 120s of steady background noise with zero dispatches")
