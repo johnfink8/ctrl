@@ -52,7 +52,7 @@ struct CtrlCLI {
           ctrl probe [--url <base>] [--model <id>] [--thinking]
           ctrl ax    [--app <name>] [--limit <n>] [--json]
           ctrl snap  [--scope window|display] [--app <name>] [--max-edge <px>] [--out <file.jpg>]
-          ctrl ask   [--dry-run | --live] [--url <base>] [--model <id>] [--no-ax] [--] "<prompt>"
+          ctrl ask   [--dry-run | --live] [--persist] [--live-mic] [--url <base>] [--model <id>] [--no-ax] [--] "<prompt>"
           ctrl trace list [--limit <n>] | show <trace_id> | replay <trace_id> [--url <base>] [--model <id>]
           ctrl eval  [--url <base>] [--model <id>] [<suite.json>]
         """)
@@ -234,7 +234,7 @@ struct CtrlCLI {
     static func runAsk(_ args: [String]) async throws {
         let parsed = try ParsedCLIArgs.parse(
             args,
-            booleanFlags: ["--dry-run", "--live", "--no-ax", "--live-mic"],
+            booleanFlags: ["--dry-run", "--live", "--persist", "--no-ax", "--live-mic"],
             valueFlags: ["--url", "--model"]
         )
         var config = CtrlConfigStore().load()
@@ -247,6 +247,7 @@ struct CtrlCLI {
         }
         let live = parsed.hasFlag("--live") && !parsed.hasFlag("--dry-run")
         let dryRun = !live
+        let persist = live || parsed.hasFlag("--persist")
         let captureAX = !parsed.hasFlag("--no-ax")
         let inputSource: TurnInputSource = parsed.hasFlag("--live-mic") ? .liveVoice : .commandBar
 
@@ -257,7 +258,9 @@ struct CtrlCLI {
         }
 
         let systemPrompt = try PromptLoader.load("system.md")
-        let store = try CtrlStore()
+        // Dry-run CLI invocations use an in-memory store unless --persist is passed,
+        // so ad-hoc smoke tests never pollute the live Ctrl.app traces/history database.
+        let store = try persist ? CtrlStore() : CtrlStore(path: ":memory:")
         let client = SfnxClient(baseURL: config.serverBaseURL)
         let env = LiveDesktopEnvironment(dryRun: dryRun)
         let coordinator = try TurnCoordinator(
