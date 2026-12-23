@@ -20,9 +20,9 @@ public enum Tier0Matcher {
         case "stop", "cancel", "abort", "never mind", "nevermind":
             return .cancel
         case "scroll down":
-            return .scroll(dyPx: 280)
+            return .scroll(dyPx: 760)
         case "scroll up":
-            return .scroll(dyPx: -280)
+            return .scroll(dyPx: -760)
         case "page down":
             return .keyChord("pagedown")
         case "page up":

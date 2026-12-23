@@ -563,6 +563,8 @@ public actor TurnCoordinator {
         var hadPreToolNarration = false
         var lastCallSignature: String?
         var repeatedCallCount = 0
+        var lastAXTableHash: String? = axContext.map { ElementOrdering.tableHash(of: $0.elements) }
+        var unchangedAXStreak = 0
         var lastStepHadFailure = false
 
         // 3. Bounded Tier 1 loop
@@ -877,6 +879,29 @@ public actor TurnCoordinator {
                 invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: dispatched.ok, detail: dispatched.detail))
                 onEvent?(.toolFinished(name: call.name, ok: dispatched.ok, detail: dispatched.detail))
                 appendAndPersistTool(call: call, json: dispatched.json, redactDisk: dispatched.redactDiskPersistence)
+
+                // Zero-progress loop guard: if repeated `get_ax_elements` calls keep returning the
+                // exact same unchanged AX table (even while alternating with blind key_chord guesses),
+                // abort cleanly instead of spinning through random shortcuts!
+                if let h = dispatched.axTableHash {
+                    if h == lastAXTableHash {
+                        unchangedAXStreak += 1
+                        if unchangedAXStreak >= 4 {
+                            balanceSkippedTools(Array(remaining.dropFirst()), reason: "stuck loop: AX tree unchanged across \(unchangedAXStreak) inspections")
+                            return finishTurn(
+                                traceID: traceID, status: .stuckAborted, userText: userText, frontApp: liveFrontBefore?.name ?? initialFront?.name,
+                                answer: "Stopped: the app's UI did not change across repeated inspections.",
+                                invocations: invocations, pending: nil, steps: step,
+                                prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
+                                ttft: firstTTFT, startNanos: tStart, error: "stuck loop: AX tree unchanged \(unchangedAXStreak)x",
+                                hadNarration: hadPreToolNarration
+                            )
+                        }
+                    } else {
+                        lastAXTableHash = h
+                        unchangedAXStreak = 0
+                    }
+                }
             }
         }
 
@@ -898,6 +923,7 @@ public actor TurnCoordinator {
         var readSensitive: Bool = false
         var clipboardRead: String? = nil
         var redactDiskPersistence: Bool = false
+        var axTableHash: String? = nil
     }
 
     private func dispatchTool(_ call: ToolCall) async -> DispatchOutcome {
@@ -937,11 +963,13 @@ public actor TurnCoordinator {
                     elements: snap.elements, truncated: snap.truncated
                 )
                 let sensitive = SafetyGate.isMessagingApp(appName: snap.appName, bundleID: snap.bundleID)
+                let tableHash = ElementOrdering.tableHash(of: snap.elements)
                 return DispatchOutcome(
                     ok: true,
                     detail: "Captured \(snap.elements.count) elements for \(snap.appName)",
                     json: encodeToolJSON(["ok": .bool(true), "table_id": .string(snap.tableID), "ax_table": .string(tableText)]),
-                    readSensitive: sensitive
+                    readSensitive: sensitive,
+                    axTableHash: tableHash
                 )
 
             case "ax_press":

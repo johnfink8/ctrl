@@ -164,19 +164,26 @@ public final class DesktopExecutor: @unchecked Sendable {
             wrote = verifyValueSet(node: entry.ref, expected: text)
         }
         if !wrote, entry.ref.isSettable(kAXSelectedTextAttribute), entry.ref.set(kAXSelectedTextAttribute, text as CFString) {
-            wrote = true
-            via = "ax-selected-text"
+            // Verify mutation actually stuck: Electron contenteditable editors (ProseMirror/Lexical)
+            // often return .success on AXSelectedText while ignoring the write.
+            if verifyValueSet(node: entry.ref, expected: text) {
+                wrote = true
+                via = "ax-selected-text"
+            }
         }
         if !wrote {
-            // Fallback: focus via click + unicode typing
+            // Electron/web-editor fallback: click center to focus renderer caret, pause 35ms, then type Unicode.
             if let center = entry.snapshot.center {
-                let events = EventPlanner.clickGlobal(x: center.x, y: center.y) + EventPlanner.typeUnicode(text)
+                let clickEvents = EventPlanner.clickGlobal(x: center.x, y: center.y)
+                let typeEvents = EventPlanner.typeUnicode(text)
                 do {
-                    try postAll(events, to: .system)
+                    try postAll(clickEvents, to: .system)
+                    usleep(35_000)
+                    try postAll(typeEvents, to: .system)
                     wrote = true
                     via = "hid-type-fallback"
                 } catch {
-                    return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: "hid-events", planned: events)
+                    return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: "hid-events", planned: clickEvents + typeEvents)
                 }
             }
         }

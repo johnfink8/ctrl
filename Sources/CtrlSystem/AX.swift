@@ -42,11 +42,56 @@ public struct AXNode: CustomStringConvertible, @unchecked Sendable {
 
     public var role: String { string(kAXRoleAttribute) ?? "" }
     public var subrole: String { string(kAXSubroleAttribute) ?? "" }
+    public var roleDescription: String { string(kAXRoleDescriptionAttribute) ?? "" }
     public var title: String { string(kAXTitleAttribute) ?? "" }
     public var identifier: String { string(kAXIdentifierAttribute) ?? "" }
+    public var domIdentifier: String { string("AXDOMIdentifier") ?? "" }
     public var label: String { string(kAXDescriptionAttribute) ?? "" }
     public var value: String? { string(kAXValueAttribute) }
     public var enabled: Bool { (attr(kAXEnabledAttribute) as? Bool) ?? true }
+
+    /// Detects Chromium/Electron `<div contenteditable="true" role="textbox">` inputs that
+    /// sometimes report `AXGroup` with `AXEditable` / editable `AXRoleDescription` / settable value.
+    public var isEditableWebControl: Bool {
+        if Self.textRoles.contains(role) { return true }
+        guard role == "AXGroup" || role == "AXScrollArea" || role == "AXGenericElement" else { return false }
+        if subrole == "AXContentEditable" || subrole == "AXTextInput" { return true }
+        if (attr("AXEditable") as? Bool) == true { return true }
+        let rd = roleDescription.lowercased()
+        if rd.contains("text entry") || rd.contains("text area") || rd.contains("text field") || rd.contains("textbox") {
+            return true
+        }
+        return false
+    }
+
+    /// React/Electron buttons (`<button><span>Send</span></button>`) frequently leave `AXTitle` and
+    /// `AXDescription` empty on the `AXButton` while placing the visible text in child `AXStaticText`.
+    public func synthesizedChildLabel(maxDepth: Int = 2, maxChildren: Int = 8) -> String {
+        var parts: [String] = []
+        var stack: [(AXNode, Int)] = children.prefix(maxChildren).reversed().map { ($0, 1) }
+        var visited = 0
+        while let (node, depth) = stack.popLast(), visited < 20 {
+            visited += 1
+            let candidate = [node.title, node.label, node.role == "AXStaticText" ? (node.value ?? "") : ""]
+                .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if let c = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+                parts.append(c)
+                if parts.joined(separator: " ").count >= 60 { break }
+            } else if depth < maxDepth {
+                stack.append(contentsOf: node.children.prefix(maxChildren).reversed().map { ($0, depth + 1) })
+            }
+        }
+        return String(parts.joined(separator: " ").prefix(80))
+    }
+
+    /// Enables Chromium/Electron/WebKit manual Accessibility tree materialization on an application element.
+    /// Returns `true` if either attribute succeeded.
+    @discardableResult
+    public func enableElectronAccessibility() -> Bool {
+        let manual = AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success
+        let enhanced = AXUIElementSetAttributeValue(element, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) == .success
+        return manual || enhanced
+    }
 
     public var pid: pid_t {
         var p: pid_t = 0

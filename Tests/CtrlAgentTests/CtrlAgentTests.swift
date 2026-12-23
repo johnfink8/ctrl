@@ -646,4 +646,29 @@ struct CtrlAgentTests {
         #expect(r2.status == .cancelled)
         #expect(await env.executedActions.isEmpty)
     }
+
+    @Test("Zero-progress AX loop guard aborts alternating get_ax_elements + random key_chord guessing")
+    func unchangedAXLoopGuardAbortsAlternatingChords() async throws {
+        let getAX = try ToolCall.parse(id: "g", name: "get_ax_elements", rawArguments: "{}")
+        let chords = ["cmd+k", "cmd+l", "cmd+i", "cmd+shift+a", "cmd+shift+p"]
+        var scripted: [ChatResponse] = []
+        for (i, ch) in chords.enumerated() {
+            let k = try ToolCall.parse(id: "k\(i)", name: "key_chord", rawArguments: "{\"keys\":\"\(ch)\"}")
+            scripted.append(ChatResponse(content: "", toolCalls: [getAX], finishReason: "tool_calls"))
+            scripted.append(ChatResponse(content: "", toolCalls: [k], finishReason: "tool_calls"))
+        }
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "OpaqueApp", bundleID: "com.example.opaque", elements: []
+        ))
+        let coord = try TurnCoordinator(
+            inference: ScriptedInferenceBackend(scripted),
+            environment: env,
+            store: try CtrlStore(path: ":memory:"),
+            systemPrompt: "System."
+        )
+        let res = await coord.runTurn(userText: "Type hello", captureAX: true)
+        #expect(res.status == .stuckAborted)
+        #expect(res.error?.contains("AX tree unchanged") == true)
+        #expect(res.steps < 10)
+    }
 }

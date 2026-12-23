@@ -34,17 +34,41 @@ public struct AXTableSnapshot: Sendable {
 }
 
 /// Bounded DFS Accessibility walker + numbered element table builder.
-/// Excludes `AXSecureTextField` (and everything under it), prioritizes open menus/popovers/sheets/dialogs,
+/// Speaks Electron/Chromium natively (`AXManualAccessibility` + `AXEnhancedUserInterface`, focused-node
+/// priority, two-bucket interactive/text separation, contenteditable detection, and child-text button
+/// label synthesis). Excludes `AXSecureTextField`, prioritizes open menus/popovers/sheets/dialogs,
 /// and enforces a 0.1s per-app messaging timeout so a hung app never stalls `ctrl`.
 public enum AXSearch {
+    private final class LockedPIDSet: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pids: Set<pid_t> = []
+        func insertFirst(_ pid: pid_t) -> Bool {
+            lock.withLock { pids.insert(pid).inserted }
+        }
+    }
+
+    /// Tracks PIDs whose Electron/Chromium accessibility tree has already been woken up so we only
+    /// pay the one-time 140ms Chromium tree-materialization settle pause once per app process.
+    private static let wokenPIDs = LockedPIDSet()
+
     public static let roles: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union([
         "AXStaticText", "AXCell", "AXRow", "AXImage", "AXLink", "AXDisclosureTriangle",
     ])
 
-    public static let actionable: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union(["AXCell", "AXRow"])
+    public static let interactiveRoles: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union([
+        "AXLink", "AXDisclosureTriangle",
+    ])
 
-    public static func reportedRole(role: String, subrole: String) -> String {
-        role == "AXTextField" && subrole == "AXSearchField" ? "AXSearchField" : role
+    public static let actionable: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union(["AXCell", "AXRow", "AXLink"])
+
+    public static func reportedRole(role: String, subrole: String, isEditableWeb: Bool = false) -> String {
+        if role == "AXTextField" && subrole == "AXSearchField" { return "AXSearchField" }
+        if isEditableWeb && !AXNode.textRoles.contains(role) { return "AXTextArea" }
+        return role
+    }
+
+    private static func markAndCheckFirstWake(pid: pid_t) -> Bool {
+        wokenPIDs.insertFirst(pid)
     }
 
     /// Snapshot one element for pre-action staleness verification (`ElementCheck.changed`).
@@ -80,15 +104,38 @@ public enum AXSearch {
         }
         guard let targetApp else { return nil }
 
-        let activeMapping = mapping ?? defaultMapping(for: targetApp.processIdentifier)
-        let (found, hitBudget) = collect(
-            pid: targetApp.processIdentifier,
+        let pid = targetApp.processIdentifier
+        let appRoot = AXNode.application(pid: pid, timeout: messagingTimeout)
+        let firstWake = markAndCheckFirstWake(pid: pid)
+        let wokeElectron = appRoot.enableElectronAccessibility()
+
+        let activeMapping = mapping ?? defaultMapping(for: pid)
+        var (found, hitBudget) = collect(
+            pid: pid,
             mapping: activeMapping,
             limit: limit * 3,
             maxNodes: maxNodes,
             messagingTimeout: messagingTimeout,
             deadlineSeconds: deadlineSeconds
         )
+        // Electron/Chromium builds its AX tree asynchronously on the first AXManualAccessibility flip;
+        // if the initial snapshot was sparse (<= 3 elements) on first wake, pause 140ms once and re-walk!
+        if firstWake && wokeElectron && found.count <= 3 {
+            let beforeCount = found.count
+            Thread.sleep(forTimeInterval: 0.14)
+            (found, hitBudget) = collect(
+                pid: pid,
+                mapping: activeMapping,
+                limit: limit * 3,
+                maxNodes: max(maxNodes, 6500),
+                messagingTimeout: messagingTimeout,
+                deadlineSeconds: max(deadlineSeconds, 0.45)
+            )
+            CtrlLogger.shared.info(
+                "ax",
+                "Woke Electron/Chromium AX for \(targetApp.localizedName ?? "pid:\(pid)"): \(beforeCount) -> \(found.count) elements"
+            )
+        }
         let entries: [ElementEntry<AXNode>] = found.compactMap { node, info in
             guard let snap = snapshot(node) else { return nil }
             return ElementEntry(info: info, actionable: actionable.contains(info.role), snapshot: snap, ref: node)
@@ -155,8 +202,91 @@ public enum AXSearch {
         deadlineSeconds: Double
     ) -> (elements: [(AXNode, AXElementInfo)], hitBudget: Bool) {
         let root = AXNode.application(pid: pid, timeout: messagingTimeout)
-        let deadline = ProcessInfo.processInfo.systemUptime + deadlineSeconds
-        var out: [(AXNode, AXElementInfo)] = []
+        var effectiveMaxNodes = maxNodes
+        var deadline = ProcessInfo.processInfo.systemUptime + deadlineSeconds
+        var expandedForWebArea = false
+
+        // Two-bucket collection so a long chat transcript of AXStaticText never starves
+        // interactive controls (chat inputs, buttons, tabs, links) deeper in an Electron DOM!
+        var interactiveOut: [(AXNode, AXElementInfo)] = []
+        var informationalOut: [(AXNode, AXElementInfo)] = []
+        var emittedElements: [AXUIElement] = []
+
+        func alreadyEmitted(_ el: AXUIElement) -> Bool {
+            emittedElements.contains { CFEqual($0, el) }
+        }
+
+        func tryEmit(_ n: AXNode, role: String, subrole: String, ancestor: String, dialog: String, layer: String?) {
+            guard !alreadyEmitted(n.element) else { return }
+            let editableWeb = n.isEditableWebControl
+            let isTextInput = AXNode.textRoles.contains(role) || editableWeb
+            let isInteractive = isTextInput || interactiveRoles.contains(role)
+            guard isInteractive || roles.contains(role) else { return }
+            if !isInteractive && informationalOut.count >= limit { return }
+
+            guard let f = n.frame, f.width > 1, f.height > 1,
+                  let p0 = m.toShot(f.minX, f.minY),
+                  let p1 = m.toShot(
+                      min(f.maxX, m.display.x + m.display.widthPt - 0.5),
+                      min(f.maxY, m.display.y + m.display.heightPt - 0.5)
+                  ) else { return }
+
+            let title = n.title
+            var label = n.label
+            let id = !n.identifier.isEmpty ? n.identifier : n.domIdentifier
+            let placeholder = n.string("AXPlaceholderValue") ?? ""
+            let help = String((n.string(kAXHelpAttribute) ?? "").prefix(ElementContext.nameLimit))
+            let value = String((n.value ?? "").prefix(120))
+
+            // Electron/React buttons often put text inside child AXStaticText instead of AXTitle/AXDescription.
+            if title.isEmpty && label.isEmpty && AXNode.pressRoles.contains(role) {
+                let synth = n.synthesizedChildLabel()
+                if !synth.isEmpty { label = synth }
+            }
+            // Empty Electron textareas/contenteditable inputs must NEVER be dropped!
+            if isTextInput && title.isEmpty && label.isEmpty && placeholder.isEmpty && id.isEmpty && value.isEmpty {
+                let rd = n.roleDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                label = rd.isEmpty ? "Text Input" : rd
+            }
+
+            let named = !(title.isEmpty && label.isEmpty && id.isEmpty && placeholder.isEmpty && value.isEmpty)
+            guard named || isTextInput || ElementContext.listsUnnamed(pressable: AXNode.pressRoles.contains(role), help: help, ancestor: ancestor) else {
+                return
+            }
+            let unnamed = title.isEmpty && label.isEmpty && placeholder.isEmpty && help.isEmpty && id.isEmpty
+            let info = AXElementInfo(
+                role: reportedRole(role: role, subrole: subrole, isEditableWeb: editableWeb),
+                title: title.isEmpty ? nil : title,
+                label: label.isEmpty ? nil : label,
+                placeholder: placeholder.isEmpty ? nil : placeholder,
+                id: id.isEmpty ? nil : id,
+                value: value.isEmpty ? nil : value,
+                x: p0.x,
+                y: p0.y,
+                w: max(1, p1.x - p0.x),
+                h: max(1, p1.y - p0.y),
+                help: help.isEmpty ? nil : help,
+                ancestor: unnamed && !ancestor.isEmpty ? ancestor : nil,
+                dialog: dialog.isEmpty ? nil : dialog,
+                layer: layer
+            )
+            emittedElements.append(n.element)
+            if isInteractive {
+                interactiveOut.append((n, info))
+            } else {
+                informationalOut.append((n, info))
+            }
+        }
+
+        // Priority 0: Always capture the currently focused element first (often the active chat box/editor in Electron!)
+        if let focused = root.focused {
+            let fRole = focused.role
+            let fSub = focused.subrole
+            if !ElementContext.isSecure(role: fRole, subrole: fSub) {
+                tryEmit(focused, role: fRole, subrole: fSub, ancestor: "focused", dialog: "", layer: nil)
+            }
+        }
+
         let windows = root.allWindows
         let transient = transientRoots(root, windows: windows)
 
@@ -166,7 +296,7 @@ public enum AXSearch {
         var seen = 0
         var hitBudget = false
         while let (n, ancestor, dialog, inherited, isRoot) = stack.popLast() {
-            if seen >= maxNodes || out.count >= limit || ProcessInfo.processInfo.systemUptime >= deadline {
+            if seen >= effectiveMaxNodes || interactiveOut.count >= limit || ProcessInfo.processInfo.systemUptime >= deadline {
                 hitBudget = true
                 break
             }
@@ -175,46 +305,20 @@ public enum AXSearch {
             let role = n.role
             let subrole = n.subrole
             if ElementContext.isSecure(role: role, subrole: subrole) { continue }
-            let layer = ElementContext.layer(role: role, subrole: subrole) ?? inherited
-            let title = n.title
-            let label = n.label
 
-            if roles.contains(role), let f = n.frame, f.width > 1, f.height > 1,
-               let p0 = m.toShot(f.minX, f.minY),
-               let p1 = m.toShot(
-                   min(f.maxX, m.display.x + m.display.widthPt - 0.5),
-                   min(f.maxY, m.display.y + m.display.heightPt - 0.5)
-               ) {
-                let id = n.identifier
-                let placeholder = n.string("AXPlaceholderValue") ?? ""
-                let help = String((n.string(kAXHelpAttribute) ?? "").prefix(ElementContext.nameLimit))
-                let value = String((n.value ?? "").prefix(120))
-                let named = !(title.isEmpty && label.isEmpty && id.isEmpty && placeholder.isEmpty && value.isEmpty)
-                if named || ElementContext.listsUnnamed(pressable: AXNode.pressRoles.contains(role), help: help, ancestor: ancestor) {
-                    let unnamed = title.isEmpty && label.isEmpty && placeholder.isEmpty && help.isEmpty && id.isEmpty
-                    out.append((
-                        n,
-                        AXElementInfo(
-                            role: reportedRole(role: role, subrole: subrole),
-                            title: title.isEmpty ? nil : title,
-                            label: label.isEmpty ? nil : label,
-                            placeholder: placeholder.isEmpty ? nil : placeholder,
-                            id: id.isEmpty ? nil : id,
-                            value: value.isEmpty ? nil : value,
-                            x: p0.x,
-                            y: p0.y,
-                            w: max(1, p1.x - p0.x),
-                            h: max(1, p1.y - p0.y),
-                            help: help.isEmpty ? nil : help,
-                            ancestor: unnamed && !ancestor.isEmpty ? ancestor : nil,
-                            dialog: dialog.isEmpty ? nil : dialog,
-                            layer: layer
-                        )
-                    ))
-                }
+            // Automatically expand node & time budget when walking an Electron/Chromium AXWebArea!
+            if role == "AXWebArea" && !expandedForWebArea {
+                expandedForWebArea = true
+                effectiveMaxNodes = max(effectiveMaxNodes, 6500)
+                deadline = max(deadline, ProcessInfo.processInfo.systemUptime + 0.40)
             }
 
-            if !AXNode.textRoles.contains(role) {
+            let layer = ElementContext.layer(role: role, subrole: subrole) ?? inherited
+            tryEmit(n, role: role, subrole: subrole, ancestor: ancestor, dialog: dialog, layer: layer)
+
+            if !AXNode.textRoles.contains(role) && !n.isEditableWebControl {
+                let title = n.title
+                let label = n.label
                 let own = title.isEmpty ? label : title
                 let childAncestor = ElementContext.ancestor(role: role, ownName: own, inherited: ancestor)
                 let childDialog = ElementContext.isDialog(role: role, subrole: subrole, title: own)
@@ -223,7 +327,7 @@ public enum AXSearch {
                 stack.append(contentsOf: n.children.reversed().map { ($0, childAncestor, childDialog, layer, false) })
             }
         }
-        return (out, hitBudget)
+        return (interactiveOut + informationalOut, hitBudget)
     }
 
     static func transientRoots(_ root: AXNode, windows: [AXNode]) -> [(node: AXNode, layer: String)] {
