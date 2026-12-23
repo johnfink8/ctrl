@@ -69,12 +69,60 @@ public struct HistoryEntryRecord: Codable, Equatable, Sendable {
     public var summary: String
     public var apps: String
     public var tags: String
+    public var threadID: String?
     public var createdAt: Double
 
-    public init(summary: String, apps: String = "", tags: String = "", createdAt: Double = Date().timeIntervalSince1970) {
+    public init(
+        summary: String,
+        apps: String = "",
+        tags: String = "",
+        threadID: String? = nil,
+        createdAt: Double = Date().timeIntervalSince1970
+    ) {
         self.summary = summary
         self.apps = apps
         self.tags = tags
+        self.threadID = threadID
+        self.createdAt = createdAt
+    }
+}
+
+public struct SessionSummaryRecord: Codable, Equatable, Sendable {
+    public var threadID: String
+    public var startedAt: Double
+    public var lastActivityAt: Double
+    public var turnCount: Int
+    public var apps: [String]
+    public var summary: String
+    public var recentRequests: [String]
+
+    public init(
+        threadID: String,
+        startedAt: Double,
+        lastActivityAt: Double,
+        turnCount: Int,
+        apps: [String],
+        summary: String,
+        recentRequests: [String]
+    ) {
+        self.threadID = threadID
+        self.startedAt = startedAt
+        self.lastActivityAt = lastActivityAt
+        self.turnCount = turnCount
+        self.apps = apps
+        self.summary = summary
+        self.recentRequests = recentRequests
+    }
+}
+
+public struct SessionTurnSnippet: Codable, Equatable, Sendable {
+    public var role: String
+    public var text: String
+    public var createdAt: Double
+
+    public init(role: String, text: String, createdAt: Double) {
+        self.role = role
+        self.text = text
         self.createdAt = createdAt
     }
 }
@@ -177,7 +225,7 @@ public final class CtrlStore: @unchecked Sendable {
 
     // MARK: - Schema
 
-    public static let currentSchemaVersion: Int32 = 1
+    public static let currentSchemaVersion: Int32 = 2
 
     private func migrate() throws {
         // Set C-level busy_timeout immediately before any PRAGMA or DDL.
@@ -200,8 +248,8 @@ public final class CtrlStore: @unchecked Sendable {
 
             try exec("BEGIN IMMEDIATE;")
             do {
-                let versionInTx = try readUserVersion()
-                if versionInTx < Self.currentSchemaVersion {
+                var versionInTx = try readUserVersion()
+                if versionInTx < 1 {
                     try exec("""
                     CREATE TABLE IF NOT EXISTS profile (
                         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -248,6 +296,7 @@ public final class CtrlStore: @unchecked Sendable {
                         summary,
                         apps,
                         tags,
+                        thread_id UNINDEXED,
                         created_at UNINDEXED
                     );
 
@@ -268,8 +317,12 @@ public final class CtrlStore: @unchecked Sendable {
                         created_at REAL NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at DESC);
-                    PRAGMA user_version = \(Self.currentSchemaVersion);
                     """)
+                    versionInTx = 1
+                }
+                if versionInTx < 2 {
+                    try migrateV1ToV2()
+                    try exec("PRAGMA user_version = \(Self.currentSchemaVersion);")
                 }
                 try exec("COMMIT;")
             } catch {
@@ -277,6 +330,54 @@ public final class CtrlStore: @unchecked Sendable {
                 throw error
             }
         }
+    }
+
+    private func migrateV1ToV2() throws {
+        try exec("CREATE INDEX IF NOT EXISTS idx_traces_thread ON traces(thread_id, created_at);")
+        if !(try tableHasColumn(table: "threads", column: "summary_source")) {
+            try exec("ALTER TABLE threads ADD COLUMN summary_source TEXT;")
+        }
+        if !(try tableHasColumn(table: "threads", column: "indexed_trace_count")) {
+            try exec("ALTER TABLE threads ADD COLUMN indexed_trace_count INTEGER NOT NULL DEFAULT 0;")
+        }
+        // Preserve any existing v1 history_fts rows while adding unindexed thread_id column.
+        if !(try tableHasColumn(table: "history_fts", column: "thread_id")) {
+            try exec("""
+            CREATE TEMP TABLE _history_fts_v1_backup AS
+                SELECT summary, apps, tags, created_at FROM history_fts;
+            DROP TABLE history_fts;
+            CREATE VIRTUAL TABLE history_fts USING fts5(
+                summary,
+                apps,
+                tags,
+                thread_id UNINDEXED,
+                created_at UNINDEXED
+            );
+            INSERT INTO history_fts(summary, apps, tags, thread_id, created_at)
+                SELECT summary, apps, tags, '', created_at FROM _history_fts_v1_backup;
+            DROP TABLE _history_fts_v1_backup;
+            """)
+        }
+        // Backfill accurate thread updated_at timestamps from traces and turns.
+        try exec("""
+        UPDATE threads
+        SET updated_at = MAX(
+            updated_at,
+            COALESCE((SELECT MAX(created_at) FROM traces WHERE traces.thread_id = threads.id), updated_at),
+            COALESCE((SELECT MAX(created_at) FROM turns WHERE turns.thread_id = threads.id), updated_at)
+        );
+        """)
+    }
+
+    private func tableHasColumn(table: String, column: String) throws -> Bool {
+        let stmt = try prepare("PRAGMA table_info(\(table));")
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if requiredText(stmt, 1).caseInsensitiveCompare(column) == .orderedSame {
+                return true
+            }
+        }
+        return false
     }
 
     private func runWithBusyRetry(_ body: () throws -> Void) throws {
@@ -379,19 +480,23 @@ public final class CtrlStore: @unchecked Sendable {
 
     // MARK: - Threads & Turns
 
-    public func ensureThread(id: String, summary: String? = nil) throws {
+    public func ensureThread(id: String, summary: String? = nil, summarySource: String? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
         let now = Date().timeIntervalSince1970
         let stmt = try prepare("""
-        INSERT INTO threads(id, created_at, updated_at, summary) VALUES(?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at, summary = COALESCE(excluded.summary, threads.summary)
+        INSERT INTO threads(id, created_at, updated_at, summary, summary_source) VALUES(?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            updated_at = MAX(threads.updated_at, excluded.updated_at),
+            summary = COALESCE(excluded.summary, threads.summary),
+            summary_source = COALESCE(excluded.summary_source, threads.summary_source)
         """)
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, id)
         sqlite3_bind_double(stmt, 2, now)
         sqlite3_bind_double(stmt, 3, now)
         bindOptionalText(stmt, 4, summary)
+        bindOptionalText(stmt, 5, summarySource)
         try stepDone(stmt)
     }
 
@@ -411,6 +516,7 @@ public final class CtrlStore: @unchecked Sendable {
         bindOptionalText(stmt, 6, turn.toolName)
         sqlite3_bind_double(stmt, 7, turn.createdAt)
         try stepDone(stmt)
+        try touchThreadUnlocked(id: turn.threadID, timestamp: turn.createdAt)
     }
 
     public func loadTurns(threadID: String) throws -> [StoredTurnRecord] {
@@ -503,49 +609,557 @@ public final class CtrlStore: @unchecked Sendable {
         try stepDone(stmt)
     }
 
-    // MARK: - Episodic History (SQLite FTS5)
+    // MARK: - Episodic History (SQLite FTS5) & Past Session Recall
 
     public func insertHistory(_ entry: HistoryEntryRecord) throws {
         lock.lock()
         defer { lock.unlock() }
-        let stmt = try prepare("INSERT INTO history_fts(summary, apps, tags, created_at) VALUES(?, ?, ?, ?)")
+        try insertHistoryUnlocked(entry)
+    }
+
+    private func insertHistoryUnlocked(_ entry: HistoryEntryRecord) throws {
+        let stmt = try prepare("INSERT INTO history_fts(summary, apps, tags, thread_id, created_at) VALUES(?, ?, ?, ?, ?)")
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, entry.summary)
         bindText(stmt, 2, entry.apps)
         bindText(stmt, 3, entry.tags)
-        sqlite3_bind_double(stmt, 4, entry.createdAt)
+        bindText(stmt, 4, entry.threadID ?? "")
+        sqlite3_bind_double(stmt, 5, entry.createdAt)
         try stepDone(stmt)
     }
 
+    /// Atomically replaces all `history_fts` rows for `threadID` (used by both deterministic
+    /// thread indexing and Phase 4 LLM reflection so re-indexing never creates duplicates).
+    public func replaceHistoryForThread(
+        threadID: String,
+        entries: [HistoryEntryRecord],
+        threadSummary: String?,
+        summarySource: String,
+        indexedTraceCount: Int
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try exec("BEGIN IMMEDIATE;")
+        do {
+            let delStmt = try prepare("DELETE FROM history_fts WHERE thread_id = ?")
+            defer { sqlite3_finalize(delStmt) }
+            bindText(delStmt, 1, threadID)
+            try stepDone(delStmt)
+
+            for var entry in entries {
+                entry.threadID = threadID
+                try insertHistoryUnlocked(entry)
+            }
+
+            let updStmt = try prepare("""
+            UPDATE threads
+            SET summary = COALESCE(?, summary),
+                summary_source = ?,
+                indexed_trace_count = ?
+            WHERE id = ?
+            """)
+            defer { sqlite3_finalize(updStmt) }
+            bindOptionalText(updStmt, 1, threadSummary)
+            bindText(updStmt, 2, summarySource)
+            sqlite3_bind_int(updStmt, 3, Int32(indexedTraceCount))
+            bindText(updStmt, 4, threadID)
+            try stepDone(updStmt)
+
+            try exec("COMMIT;")
+        } catch {
+            _ = try? exec("ROLLBACK;")
+            throw error
+        }
+    }
+
     public func searchHistory(query: String, limit: Int = 10) throws -> [HistoryEntryRecord] {
+        let cappedLimit = max(1, limit)
         let tokens = query
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
-        guard !tokens.isEmpty else { return [] }
-        // Quote each token cleanly so punctuation/operators in natural queries never trigger FTS5 syntax errors.
-        let matchExpr = tokens.map { "\"\($0)\"*" }.joined(separator: " ")
 
         lock.lock()
         defer { lock.unlock() }
+
+        // Empty / browse query returns the most recent episodic entries chronologically.
+        if tokens.isEmpty {
+            let stmt = try prepare("""
+            SELECT summary, apps, tags, thread_id, created_at FROM history_fts
+            ORDER BY created_at DESC
+            LIMIT ?
+            """)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, Int32(cappedLimit))
+            return readHistoryRows(stmt)
+        }
+
+        // Precision first: prefix AND across all query tokens.
+        let andExpr = tokens.map { "\"\($0)\"*" }.joined(separator: " ")
+        let andHits = try runHistoryFTSUnlocked(matchExpr: andExpr, limit: cappedLimit)
+        if !andHits.isEmpty || tokens.count == 1 {
+            return andHits
+        }
+
+        // Multi-word natural queries fallback to prefix OR ranked by BM25 (more matching tokens rank first).
+        let orExpr = tokens.map { "\"\($0)\"*" }.joined(separator: " OR ")
+        return try runHistoryFTSUnlocked(matchExpr: orExpr, limit: cappedLimit)
+    }
+
+    private func runHistoryFTSUnlocked(matchExpr: String, limit: Int) throws -> [HistoryEntryRecord] {
         let stmt = try prepare("""
-        SELECT summary, apps, tags, created_at FROM history_fts
+        SELECT summary, apps, tags, thread_id, created_at FROM history_fts
         WHERE history_fts MATCH ?
-        ORDER BY rank
+        ORDER BY rank, created_at DESC
         LIMIT ?
         """)
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, matchExpr)
-        sqlite3_bind_int(stmt, 2, Int32(max(1, limit)))
+        sqlite3_bind_int(stmt, 2, Int32(limit))
+        return readHistoryRows(stmt)
+    }
+
+    private func readHistoryRows(_ stmt: OpaquePointer) -> [HistoryEntryRecord] {
         var out: [HistoryEntryRecord] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
+            let rawTID = requiredText(stmt, 3)
             out.append(HistoryEntryRecord(
                 summary: requiredText(stmt, 0),
                 apps: requiredText(stmt, 1),
                 tags: requiredText(stmt, 2),
-                createdAt: sqlite3_column_double(stmt, 3)
+                threadID: rawTID.isEmpty ? nil : rawTID,
+                createdAt: sqlite3_column_double(stmt, 4)
             ))
         }
         return out
+    }
+
+    /// Deterministically indexes every non-empty thread that has not been reflected or whose
+    /// trace count grew since its last auto-index. Never overwrites LLM-reflected summaries.
+    @discardableResult
+    public func indexUnindexedThreads(excludingThreadID: String? = nil) throws -> Int {
+        let candidateIDs: [String] = try {
+            lock.lock()
+            defer { lock.unlock() }
+            let sql = """
+            SELECT t.id
+            FROM threads t
+            JOIN (
+                SELECT thread_id, COUNT(*) AS trace_cnt
+                FROM traces
+                GROUP BY thread_id
+            ) tr ON tr.thread_id = t.id
+            WHERE tr.trace_cnt > 0
+              AND (t.summary_source IS NULL OR (t.summary_source = 'auto' AND t.indexed_trace_count < tr.trace_cnt))
+            ORDER BY t.updated_at DESC
+            """
+            let stmt = try prepare(sql)
+            defer { sqlite3_finalize(stmt) }
+            var ids: [String] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let tid = requiredText(stmt, 0)
+                if tid != excludingThreadID {
+                    ids.append(tid)
+                }
+            }
+            return ids
+        }()
+
+        var indexed = 0
+        for tid in candidateIDs {
+            if try indexThreadIfNeeded(threadID: tid) {
+                indexed += 1
+            }
+        }
+        return indexed
+    }
+
+    /// Deterministically summarizes and indexes one thread into `history_fts` if it has traces
+    /// and has not already been summarized by LLM reflection.
+    @discardableResult
+    public func indexThreadIfNeeded(threadID: String) throws -> Bool {
+        let snapshot: (
+            summarySource: String?,
+            indexedCount: Int,
+            traces: [(userText: String, frontApp: String?, createdAt: Double)],
+            assistantReplies: [String]
+        )? = try {
+            lock.lock()
+            defer { lock.unlock() }
+
+            let metaStmt = try prepare("SELECT summary_source, indexed_trace_count FROM threads WHERE id = ? LIMIT 1")
+            defer { sqlite3_finalize(metaStmt) }
+            bindText(metaStmt, 1, threadID)
+            guard sqlite3_step(metaStmt) == SQLITE_ROW else { return nil }
+            let source = optionalText(metaStmt, 0)
+            let prevCount = Int(sqlite3_column_int(metaStmt, 1))
+            if source == "reflected" { return nil }
+
+            let trStmt = try prepare("""
+            SELECT user_text, front_app, created_at FROM traces
+            WHERE thread_id = ?
+            ORDER BY created_at ASC
+            """)
+            defer { sqlite3_finalize(trStmt) }
+            bindText(trStmt, 1, threadID)
+            var trRows: [(String, String?, Double)] = []
+            while sqlite3_step(trStmt) == SQLITE_ROW {
+                trRows.append((requiredText(trStmt, 0), optionalText(trStmt, 1), sqlite3_column_double(trStmt, 2)))
+            }
+            guard !trRows.isEmpty, !(source == "auto" && prevCount >= trRows.count) else { return nil }
+
+            let replyStmt = try prepare("""
+            SELECT content FROM turns
+            WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND length(trim(content)) > 0
+            ORDER BY id ASC
+            """)
+            defer { sqlite3_finalize(replyStmt) }
+            bindText(replyStmt, 1, threadID)
+            var replies: [String] = []
+            while sqlite3_step(replyStmt) == SQLITE_ROW {
+                let text = requiredText(replyStmt, 0).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty && text != "OK" {
+                    replies.append(text)
+                }
+            }
+            return (source, prevCount, trRows, replies)
+        }()
+
+        guard let snapshot else { return false }
+
+        let apps = Self.orderedUniqueNonEmpty(snapshot.traces.compactMap(\.frontApp))
+        let requests = snapshot.traces
+            .map { Self.singleLineSnippet($0.userText, maxLength: 140) }
+            .filter { !$0.isEmpty }
+        let summary = Self.synthesizeSessionSummary(
+            apps: apps,
+            requests: requests,
+            assistantReplies: snapshot.assistantReplies
+        )
+        let lastTS = snapshot.traces.last?.createdAt ?? Date().timeIntervalSince1970
+        let entry = HistoryEntryRecord(
+            summary: summary,
+            apps: apps.joined(separator: ", "),
+            tags: "session",
+            threadID: threadID,
+            createdAt: lastTS
+        )
+        try replaceHistoryForThread(
+            threadID: threadID,
+            entries: [entry],
+            threadSummary: summary,
+            summarySource: "auto",
+            indexedTraceCount: snapshot.traces.count
+        )
+        return true
+    }
+
+    public func countPastSessions(excludingThreadID: String? = nil) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let sql: String
+        if excludingThreadID != nil {
+            sql = "SELECT COUNT(DISTINCT thread_id) FROM traces WHERE thread_id != ?"
+        } else {
+            sql = "SELECT COUNT(DISTINCT thread_id) FROM traces"
+        }
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        if let excludingThreadID {
+            bindText(stmt, 1, excludingThreadID)
+        }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int(stmt, 0))
+    }
+
+    /// Lists non-empty past sessions in reverse chronological order of last activity.
+    public func listRecentSessions(excludingThreadID: String? = nil, limit: Int = 10) throws -> [SessionSummaryRecord] {
+        let cappedLimit = max(1, limit)
+        lock.lock()
+        defer { lock.unlock() }
+
+        let sql: String
+        if excludingThreadID != nil {
+            sql = """
+            SELECT t.id, t.created_at, MAX(tr.created_at) AS last_at, COUNT(tr.id) AS turn_cnt, t.summary
+            FROM threads t
+            JOIN traces tr ON tr.thread_id = t.id
+            WHERE t.id != ?
+            GROUP BY t.id
+            ORDER BY last_at DESC
+            LIMIT ?
+            """
+        } else {
+            sql = """
+            SELECT t.id, t.created_at, MAX(tr.created_at) AS last_at, COUNT(tr.id) AS turn_cnt, t.summary
+            FROM threads t
+            JOIN traces tr ON tr.thread_id = t.id
+            GROUP BY t.id
+            ORDER BY last_at DESC
+            LIMIT ?
+            """
+        }
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        if let excludingThreadID {
+            bindText(stmt, 1, excludingThreadID)
+            sqlite3_bind_int(stmt, 2, Int32(cappedLimit))
+        } else {
+            sqlite3_bind_int(stmt, 1, Int32(cappedLimit))
+        }
+
+        var rows: [(id: String, startedAt: Double, lastAt: Double, count: Int, summary: String?)] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            rows.append((
+                requiredText(stmt, 0),
+                sqlite3_column_double(stmt, 1),
+                sqlite3_column_double(stmt, 2),
+                Int(sqlite3_column_int(stmt, 3)),
+                optionalText(stmt, 4)
+            ))
+        }
+
+        return try rows.map { row in
+            try buildSessionSummaryUnlocked(
+                threadID: row.id,
+                startedAt: row.startedAt,
+                lastActivityAt: row.lastAt,
+                turnCount: row.count,
+                storedSummary: row.summary
+            )
+        }
+    }
+
+    /// Searches past session user requests (`traces.user_text`, `traces.front_app`) and assistant
+    /// replies (`turns.content`) directly so details outside compact summaries remain recallable.
+    public func searchSessionTurns(query: String, excludingThreadID: String? = nil, limit: Int = 10) throws -> [SessionSummaryRecord] {
+        let tokens = query
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 2 }
+        guard !tokens.isEmpty else { return [] }
+
+        let cappedLimit = max(1, limit)
+        lock.lock()
+        defer { lock.unlock() }
+
+        let candidatesSQL: String
+        if excludingThreadID != nil {
+            candidatesSQL = """
+            SELECT t.id, t.created_at, MAX(tr.created_at) AS last_at, COUNT(tr.id) AS turn_cnt, t.summary
+            FROM threads t
+            JOIN traces tr ON tr.thread_id = t.id
+            WHERE t.id != ?
+            GROUP BY t.id
+            ORDER BY last_at DESC
+            LIMIT 200
+            """
+        } else {
+            candidatesSQL = """
+            SELECT t.id, t.created_at, MAX(tr.created_at) AS last_at, COUNT(tr.id) AS turn_cnt, t.summary
+            FROM threads t
+            JOIN traces tr ON tr.thread_id = t.id
+            GROUP BY t.id
+            ORDER BY last_at DESC
+            LIMIT 200
+            """
+        }
+        let stmt = try prepare(candidatesSQL)
+        defer { sqlite3_finalize(stmt) }
+        if let excludingThreadID {
+            bindText(stmt, 1, excludingThreadID)
+        }
+
+        var scored: [(score: Int, lastAt: Double, record: SessionSummaryRecord)] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let tid = requiredText(stmt, 0)
+            let startedAt = sqlite3_column_double(stmt, 1)
+            let lastAt = sqlite3_column_double(stmt, 2)
+            let turnCount = Int(sqlite3_column_int(stmt, 3))
+            let storedSummary = optionalText(stmt, 4)
+
+            let corpus = try loadSearchableSessionTextUnlocked(threadID: tid, storedSummary: storedSummary).lowercased()
+            let matchedCount = tokens.reduce(into: 0) { acc, tok in
+                if corpus.contains(tok) { acc += 1 }
+            }
+            guard matchedCount > 0 else { continue }
+            let rec = try buildSessionSummaryUnlocked(
+                threadID: tid,
+                startedAt: startedAt,
+                lastActivityAt: lastAt,
+                turnCount: turnCount,
+                storedSummary: storedSummary
+            )
+            scored.append((matchedCount, lastAt, rec))
+        }
+
+        // Prefer sessions matching ALL tokens; otherwise rank by match count then recency.
+        let allMatched = scored.filter { $0.score == tokens.count }
+        let ranked = (allMatched.isEmpty ? scored : allMatched).sorted {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.lastAt > $1.lastAt
+        }
+        return Array(ranked.prefix(cappedLimit).map(\.record))
+    }
+
+    /// Loads clean user/assistant dialogue from a past thread, stripping AX table preambles and
+    /// skipping raw tool-call JSON so the assistant can inspect a specific prior conversation.
+    public func loadSessionTranscript(threadID: String, maxMessages: Int = 20) throws -> [SessionTurnSnippet] {
+        let capped = max(1, maxMessages)
+        lock.lock()
+        defer { lock.unlock() }
+        let stmt = try prepare("""
+        SELECT role, content, created_at FROM turns
+        WHERE thread_id = ? AND role IN ('user', 'assistant') AND content IS NOT NULL
+        ORDER BY id ASC
+        """)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, threadID)
+        var snippets: [SessionTurnSnippet] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let role = requiredText(stmt, 0)
+            let raw = requiredText(stmt, 1)
+            let ts = sqlite3_column_double(stmt, 2)
+            let cleaned: String
+            if role == "user" {
+                cleaned = Self.extractCleanUserRequest(fromStoredTurn: raw)
+            } else {
+                cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !cleaned.isEmpty, cleaned != "OK" else { continue }
+            snippets.append(SessionTurnSnippet(role: role, text: String(cleaned.prefix(800)), createdAt: ts))
+        }
+        if snippets.count > capped {
+            return Array(snippets.suffix(capped))
+        }
+        return snippets
+    }
+
+    private func buildSessionSummaryUnlocked(
+        threadID: String,
+        startedAt: Double,
+        lastActivityAt: Double,
+        turnCount: Int,
+        storedSummary: String?
+    ) throws -> SessionSummaryRecord {
+        let trStmt = try prepare("""
+        SELECT user_text, front_app FROM traces
+        WHERE thread_id = ?
+        ORDER BY created_at ASC
+        """)
+        defer { sqlite3_finalize(trStmt) }
+        bindText(trStmt, 1, threadID)
+        var rawRequests: [String] = []
+        var rawApps: [String] = []
+        while sqlite3_step(trStmt) == SQLITE_ROW {
+            let req = Self.singleLineSnippet(requiredText(trStmt, 0), maxLength: 140)
+            if !req.isEmpty { rawRequests.append(req) }
+            if let app = optionalText(trStmt, 1) { rawApps.append(app) }
+        }
+        let apps = Self.orderedUniqueNonEmpty(rawApps)
+        let summaryText: String
+        if let s = storedSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            summaryText = s
+        } else {
+            summaryText = Self.synthesizeSessionSummary(apps: apps, requests: rawRequests, assistantReplies: [])
+        }
+        return SessionSummaryRecord(
+            threadID: threadID,
+            startedAt: startedAt,
+            lastActivityAt: lastActivityAt,
+            turnCount: turnCount,
+            apps: apps,
+            summary: summaryText,
+            recentRequests: Array(rawRequests.suffix(5))
+        )
+    }
+
+    private func loadSearchableSessionTextUnlocked(threadID: String, storedSummary: String?) throws -> String {
+        var parts: [String] = []
+        if let storedSummary, !storedSummary.isEmpty {
+            parts.append(storedSummary)
+        }
+        let trStmt = try prepare("SELECT user_text, front_app FROM traces WHERE thread_id = ?")
+        defer { sqlite3_finalize(trStmt) }
+        bindText(trStmt, 1, threadID)
+        while sqlite3_step(trStmt) == SQLITE_ROW {
+            parts.append(requiredText(trStmt, 0))
+            if let app = optionalText(trStmt, 1) { parts.append(app) }
+        }
+        let turnStmt = try prepare("""
+        SELECT content FROM turns
+        WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND length(trim(content)) > 0
+        """)
+        defer { sqlite3_finalize(turnStmt) }
+        bindText(turnStmt, 1, threadID)
+        while sqlite3_step(turnStmt) == SQLITE_ROW {
+            parts.append(requiredText(turnStmt, 0))
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private func touchThreadUnlocked(id: String, timestamp: Double) throws {
+        let stmt = try prepare("UPDATE threads SET updated_at = MAX(updated_at, ?) WHERE id = ?")
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_double(stmt, 1, timestamp)
+        bindText(stmt, 2, id)
+        try stepDone(stmt)
+    }
+
+    private static func orderedUniqueNonEmpty(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in values {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed.lowercased()).inserted {
+                out.append(trimmed)
+            }
+        }
+        return out
+    }
+
+    private static func singleLineSnippet(_ raw: String, maxLength: Int) -> String {
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if collapsed.count <= maxLength { return collapsed }
+        return String(collapsed.prefix(max(1, maxLength - 1))) + "…"
+    }
+
+    private static func extractCleanUserRequest(fromStoredTurn raw: String) -> String {
+        if let range = raw.range(of: "\n\nUser: ", options: .backwards) {
+            return String(raw[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if raw.hasPrefix("User: ") {
+            return String(raw.dropFirst("User: ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if raw.hasPrefix("[Screenshot ") || raw.hasPrefix("[Auto-screenshot ") {
+            return ""
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func synthesizeSessionSummary(
+        apps: [String],
+        requests: [String],
+        assistantReplies: [String]
+    ) -> String {
+        let appPrefix = apps.isEmpty ? "" : "[\(apps.prefix(4).joined(separator: ", "))] "
+        let sampleRequests: [String]
+        if requests.count <= 4 {
+            sampleRequests = requests
+        } else {
+            sampleRequests = Array(requests.prefix(2)) + ["…"] + Array(requests.suffix(2))
+        }
+        var body = sampleRequests.joined(separator: " | ")
+        if let lastReply = assistantReplies.last {
+            let replySnippet = singleLineSnippet(lastReply, maxLength: 160)
+            if !replySnippet.isEmpty {
+                body += " — Last reply: \(replySnippet)"
+            }
+        }
+        return singleLineSnippet(appPrefix + body, maxLength: 500)
     }
 
     // MARK: - Traces
@@ -579,6 +1193,7 @@ public final class CtrlStore: @unchecked Sendable {
         bindOptionalText(stmt, 13, trace.detailJSON)
         sqlite3_bind_double(stmt, 14, trace.createdAt)
         try stepDone(stmt)
+        try touchThreadUnlocked(id: trace.threadID, timestamp: trace.createdAt)
     }
 
     public func listTraces(limit: Int = 25) throws -> [TraceRecord] {

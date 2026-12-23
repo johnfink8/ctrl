@@ -15,6 +15,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     private var setupNeededItem: NSMenuItem!
     private var commandBarMenuItem: NSMenuItem!
     private var liveToggleItem: NSMenuItem!
+    private var reopenAnswerItem: NSMenuItem!
     private var settingsWindow: NSWindow?
     private var settingsPaneState = SettingsPaneSelection()
     private var tracesWindow: NSWindow?
@@ -118,6 +119,15 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         tracesItem.target = self
         menu.addItem(tracesItem)
 
+        reopenAnswerItem = NSMenuItem(title: "Reopen Last Answer", action: #selector(handleReopenLastAnswer), keyEquivalent: "r")
+        reopenAnswerItem.target = self
+        reopenAnswerItem.isHidden = true
+        menu.addItem(reopenAnswerItem)
+
+        let repliesLogItem = NSMenuItem(title: "Open Replies Log…", action: #selector(handleOpenRepliesLog), keyEquivalent: "")
+        repliesLogItem.target = self
+        menu.addItem(repliesLogItem)
+
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(handleSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -161,6 +171,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             liveToggleItem?.title = "Toggle Live Listening"
         }
+        reopenAnswerItem?.isHidden = !controller.answerDeck.hasHistory || controller.answerDeck.isVisible
     }
 
     @objc private func handleOpenPermissions() {
@@ -200,6 +211,14 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         controller.reloadTraces()
         NSApp.activate(ignoringOtherApps: true)
         tracesWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func handleReopenLastAnswer() {
+        controller.reopenLastAnswer()
+    }
+
+    @objc private func handleOpenRepliesLog() {
+        controller.openRepliesLog()
     }
 
     @objc private func handleSettings() {

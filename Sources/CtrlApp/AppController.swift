@@ -12,7 +12,6 @@ public enum HUDState: Equatable {
     case listening(transcript: String, level: Double, liveMode: Bool)
     case thinking(status: String)
     case acting(status: String)
-    case answer(text: String, isStreaming: Bool)
     case error(String)
 }
 
@@ -31,12 +30,17 @@ final class AppController {
 
     // Live UI & voice state
     var hudState: HUDState = .idle
+    /// Decoupled hands-free auto-scrolling Answer Feed (never wiped by listening/acting pills).
+    var answerDeck = AnswerDeck(capacity: 12)
+    /// Coalesces rapid follow-up voice utterances that arrive while a turn is already active.
+    var utteranceQueue = UtteranceQueue()
     var isLiveListening: Bool = false
     /// True when Live Mode is paused via `"pause control"` (ignores all speech except `"resume control"` / `"mute control"`).
     var isLivePaused: Bool = false
     /// H8: Ref-counted active turns so overlapping/queued turns never drop takeover protection early.
     private var activeTurnCount: Int = 0
     var isTurnRunning: Bool { activeTurnCount > 0 }
+    var isCapturingVoice: Bool { pttActive || liveSessionStarted }
     var hotkeysActive: Bool = false
     var hotkeysError: String?
 
@@ -69,6 +73,7 @@ final class AppController {
 
     // Backing services
     let configStore = CtrlConfigStore()
+    let replyLog = ReplyLogWriter()
     private(set) var store: CtrlStore?
     private var coordinator: TurnCoordinator?
     private let inputMonitor: GlobalInputMonitor
@@ -77,6 +82,11 @@ final class AppController {
     private var streamingStartTask: Task<Void, Never>?
     private var finalizeTask: Task<Void, Never>?
     private var pttSafetyTimer: Task<Void, Never>?
+    private var idleCompactionTask: Task<Void, Never>?
+    private var answerExpiryTask: Task<Void, Never>?
+    private var isHUDHovered: Bool = false
+    private var lastHistoryQuery: String = ""
+    private let idleCompactionDelaySeconds: Double = 180
     private var voiceGeneration: UInt64 = 0
     private var hudGeneration: UInt64 = 0
     private var sfnxPCMBuffer = Data()
@@ -87,7 +97,6 @@ final class AppController {
     private var pttActive = false
     private var liveSessionStarted = false
     private var liveHasTranscript = false
-    private var streamingAnswerBuffer = ""
 
     // Panel visibility hooks wired by CtrlAppDelegate
     var onHUDStateChanged: ((HUDState) -> Void)?
@@ -122,6 +131,7 @@ final class AppController {
 
         refreshPermissionsAndDevices()
         rebuildCoordinator()
+        reloadMemorySnapshots()
         wireInputMonitor()
     }
 
@@ -148,12 +158,22 @@ final class AppController {
 
     func shutdown() {
         // M1: App quit stops the mic WITHOUT flipping persisted `config.liveVADEnabled` off!
+        cancelIdleCompaction()
+        stopAnswerExpiryTimer()
+        utteranceQueue.clear()
         voiceGeneration &+= 1
         finalizeTask?.cancel()
         finalizeTask = nil
         stopLiveListening(disablePersisted: false)
         cancelVoiceCapture()
         inputMonitor.stop()
+        if let store {
+            do {
+                _ = try store.indexUnindexedThreads(excludingThreadID: nil)
+            } catch {
+                CtrlLogger.shared.error("db", "Failed to index active session on shutdown: \(error)")
+            }
+        }
         if let coord = coordinator {
             Task { await coord.cancelAllTurns(reason: "app quitting") }
         }
@@ -272,9 +292,12 @@ final class AppController {
     }
 
     func resetThreadAndWarmUp() async {
+        cancelIdleCompaction()
+        utteranceQueue.clear()
         guard let coord = coordinator else { return }
         do {
             try await coord.resetThread()
+            reloadMemorySnapshots()
             let warm = try await coord.warmUpThread()
             let ttft = warm.ttftMs.map { String(format: "%.0fms", $0) } ?? "ok"
             serverStatusText = "\(config.modelID) • New thread (\(ttft))"
@@ -290,20 +313,25 @@ final class AppController {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
-        // Instant local voice recourse: pause / resume / mute Live Listening without a model round-trip.
-        if isLiveListening, let cmd = LiveVoiceCommand.match(text) {
+        // Instant local voice recourse (works in both Live Mode and Push-to-Talk).
+        if let cmd = LiveVoiceCommand.match(text) {
             switch cmd {
-            case .pause:
+            case .dismissHUD:
+                dismissHUD()
+                return
+            case .pause where isLiveListening:
                 pauseLiveListening()
                 return
-            case .resume:
+            case .resume where isLiveListening:
                 resumeLiveListening()
                 return
-            case .stopLive:
+            case .stopLive where isLiveListening:
                 stopLiveListening(disablePersisted: true)
                 setHUD(.acting(status: "Live listening off"))
                 scheduleAutoDismiss(after: 1.2)
                 return
+            default:
+                break
             }
         }
 
@@ -312,6 +340,32 @@ final class AppController {
             return
         }
 
+        // Tier 0 `"stop"` / `"cancel"` always preempts immediately and flushes queued follow-ups.
+        if Tier0Matcher.match(text) == .cancel {
+            utteranceQueue.clear()
+            dispatchTurn(text, coordinator: coord)
+            return
+        }
+
+        // If a turn is already running, coalesce follow-up utterances into ONE combined turn
+        // instead of clobbering the active turn's streaming HUD or firing fragmented back-to-back turns.
+        if isTurnRunning {
+            utteranceQueue.enqueue(text)
+            notifyHUDUpdated()
+            return
+        }
+
+        dispatchTurn(text, coordinator: coord)
+    }
+
+    private func flushQueuedUtterancesIfReady() {
+        guard !isTurnRunning, !pttActive, !liveSessionStarted, let coord = coordinator else { return }
+        guard let merged = utteranceQueue.drainMerged() else { return }
+        notifyHUDUpdated()
+        dispatchTurn(merged, coordinator: coord)
+    }
+
+    private func dispatchTurn(_ text: String, coordinator coord: TurnCoordinator) {
         // Respect excluded apps (e.g. password managers) before touching AX or posting input!
         if let frontBundle = Apps.frontmost?.bundleIdentifier,
            SafetyGate.isExcluded(bundleID: frontBundle, appName: Apps.frontmost?.localizedName, excludedBundleIDs: config.excludedBundleIDs) {
@@ -320,9 +374,10 @@ final class AppController {
             return
         }
 
+        cancelIdleCompaction()
         pillDismissTask?.cancel()
         activeTurnCount += 1
-        streamingAnswerBuffer = ""
+        let turnID = UUID()
         onStatusGlyphAccentChanged?(true)
         setHUD(.acting(status: text))
 
@@ -330,6 +385,7 @@ final class AppController {
             defer {
                 self.activeTurnCount = max(0, self.activeTurnCount - 1)
                 self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening)
+                self.flushQueuedUtterancesIfReady()
             }
             let result = await coord.runTurn(
                 userText: text,
@@ -339,10 +395,18 @@ final class AppController {
                         guard let self else { return }
                         switch event {
                         case .textDelta(let delta):
-                            self.streamingAnswerBuffer.append(delta)
-                            if !self.streamingAnswerBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                self.setHUD(.answer(text: self.streamingAnswerBuffer, isStreaming: true))
+                            self.answerDeck.appendStreamDelta(turnID: turnID, prompt: text, delta: delta)
+                            // Clear "Reasoning…" / "Acting…" as soon as real reply text starts streaming
+                            // so the inline status strip doesn't steal height and jump when the turn finishes.
+                            if self.answerDeck.isVisible {
+                                switch self.hudState {
+                                case .thinking, .acting:
+                                    self.hudState = .idle
+                                default:
+                                    break
+                                }
                             }
+                            self.notifyHUDUpdated()
                         case .toolStarted(let name, _):
                             self.setHUD(.acting(status: Self.friendlyToolStatus(name)))
                         case .toolFinished(_, _, _):
@@ -357,22 +421,39 @@ final class AppController {
             )
 
             self.reloadTraces()
+            self.scheduleIdleCompaction()
 
             switch result.status {
             case .completed:
                 if !result.answerText.isEmpty {
-                    self.setHUD(.answer(text: result.answerText, isStreaming: false))
+                    self.answerDeck.finishTurn(turnID: turnID, prompt: text, finalText: result.answerText)
+                    self.ensureAnswerExpiryTimer()
+                    do {
+                        try self.replyLog.append(prompt: text, reply: result.answerText)
+                    } catch {
+                        CtrlLogger.shared.error("replies", "Failed to append reply log: \(error)")
+                    }
+                    self.setHUD(.idle)
                 } else {
+                    self.answerDeck.stopStreaming(turnID: turnID)
+                    self.ensureAnswerExpiryTimer()
                     self.setHUD(.acting(status: "Done"))
                     self.scheduleAutoDismiss(after: 1.0)
                 }
             case .tier0Executed:
+                self.answerDeck.stopStreaming(turnID: turnID)
+                self.ensureAnswerExpiryTimer()
                 self.setHUD(.acting(status: result.answerText))
                 self.scheduleAutoDismiss(after: 0.9)
             case .cancelled:
+                self.answerDeck.stopStreaming(turnID: turnID)
+                self.ensureAnswerExpiryTimer()
+                self.utteranceQueue.clear()
                 self.setHUD(.acting(status: "Stopped"))
                 self.scheduleAutoDismiss(after: 1.0)
             case .failed, .limitReached, .stuckAborted:
+                self.answerDeck.stopStreaming(turnID: turnID)
+                self.ensureAnswerExpiryTimer()
                 self.setHUD(.error(result.error ?? "Action failed"))
                 self.scheduleAutoDismiss(after: 3.0)
             }
@@ -381,7 +462,66 @@ final class AppController {
 
     func dismissHUD() {
         pillDismissTask?.cancel()
-        setHUD(.idle)
+        stopAnswerExpiryTimer()
+        isHUDHovered = false
+        answerDeck.dismiss()
+        if !isTurnRunning && !isCapturingVoice {
+            setHUD(.idle)
+        } else {
+            notifyHUDUpdated()
+        }
+    }
+
+    func reopenLastAnswer() {
+        answerDeck.reopenLatest()
+        ensureAnswerExpiryTimer()
+        notifyHUDUpdated()
+    }
+
+    func setHUDHovered(_ hovered: Bool) {
+        isHUDHovered = hovered
+    }
+
+    private func ensureAnswerExpiryTimer() {
+        guard answerDeck.hasExpiringEntries else {
+            stopAnswerExpiryTimer()
+            return
+        }
+        guard answerExpiryTask == nil else { return }
+        answerExpiryTask = Task { [weak self] in
+            let tickSeconds = 0.4
+            let tickNanos = UInt64(tickSeconds * 1_000_000_000)
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: tickNanos)
+                guard !Task.isCancelled, let self else { break }
+                if self.isHUDHovered {
+                    self.answerDeck.shiftExpirations(by: tickSeconds)
+                } else if self.answerDeck.pruneExpired(at: Date()) {
+                    self.notifyHUDUpdated()
+                }
+                if !self.answerDeck.isVisible {
+                    break
+                }
+            }
+            await MainActor.run { [weak self] in
+                self?.answerExpiryTask = nil
+            }
+        }
+    }
+
+    private func stopAnswerExpiryTimer() {
+        answerExpiryTask?.cancel()
+        answerExpiryTask = nil
+    }
+
+    func openRepliesLog() {
+        let url = replyLog.fileURL
+        if !FileManager.default.fileExists(atPath: url.path) {
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? Data("# ctrl Replies Log\n\n".utf8).write(to: url)
+        }
+        NSWorkspace.shared.open(url)
     }
 
     // MARK: - Voice Input: Push-to-Talk (`⌃ Control`) & Hands-Free Live Mode
@@ -540,6 +680,7 @@ final class AppController {
         let paused = isLivePaused
         switch ev {
         case .speechStarted:
+            cancelIdleCompaction()
             liveSessionStarted = true
             liveHasTranscript = false
             sfnxPCMBuffer.removeAll(keepingCapacity: true)
@@ -571,6 +712,7 @@ final class AppController {
             if !paused {
                 setHUD(.idle)
             }
+            flushQueuedUtterancesIfReady()
         case .none:
             if !paused, liveSessionStarted, case .listening(let partial, _, _) = hudState {
                 setHUD(.listening(transcript: partial, level: level, liveMode: true))
@@ -592,6 +734,7 @@ final class AppController {
     }
 
     private func handlePTTStartListening() {
+        cancelIdleCompaction()
         guard MicStreamer.permission == .authorized else {
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 Task { @MainActor [weak self] in self?.refreshPermissionsAndDevices() }
@@ -780,7 +923,7 @@ final class AppController {
                             self.stopLiveListening(disablePersisted: true)
                             self.setHUD(.acting(status: "Live listening off"))
                             self.scheduleAutoDismiss(after: 1.2)
-                        case .pause:
+                        case .pause, .dismissHUD:
                             break
                         }
                     }
@@ -790,12 +933,14 @@ final class AppController {
                 if text.isEmpty {
                     self.onStatusGlyphAccentChanged?(self.isTurnRunning || (self.isLiveListening && !self.isLivePaused))
                     if case .listening = self.hudState { self.setHUD(.idle) }
+                    self.flushQueuedUtterancesIfReady()
                     return
                 }
                 // H4: Suppress pure noise triggers in Live Mode if transcriber produced only punctuation.
                 if liveMode && !hadLivePartial && text.unicodeScalars.allSatisfy({ !CharacterSet.alphanumerics.contains($0) }) {
                     self.onStatusGlyphAccentChanged?(self.isTurnRunning || (self.isLiveListening && !self.isLivePaused))
                     if case .listening = self.hudState { self.setHUD(.idle) }
+                    self.flushQueuedUtterancesIfReady()
                     return
                 }
                 CtrlLogger.shared.info("stt", "provider=\(sttResult.provider) post_eos=\(sttResult.elapsedMs)ms chars=\(text.count) text=\"\(text)\"")
@@ -829,6 +974,7 @@ final class AppController {
         do { traces = try store.listTraces(limit: 50) } catch {
             CtrlLogger.shared.error("db", "Failed to load traces: \(error)")
         }
+        searchHistory(lastHistoryQuery)
     }
 
     func reloadTraces() {
@@ -836,6 +982,7 @@ final class AppController {
         do { traces = try store.listTraces(limit: 50) } catch {
             CtrlLogger.shared.error("db", "Failed to load traces: \(error)")
         }
+        searchHistory(lastHistoryQuery)
     }
 
     func saveProfile(_ newText: String) {
@@ -872,7 +1019,48 @@ final class AppController {
     }
 
     func searchHistory(_ query: String) {
-        historyResults = (try? store?.searchHistory(query: query, limit: 25)) ?? []
+        lastHistoryQuery = query
+        guard let store else {
+            historyResults = []
+            return
+        }
+        do {
+            historyResults = try store.searchHistory(query: query, limit: 25)
+        } catch {
+            CtrlLogger.shared.error("db", "Failed to search history: \(error)")
+            historyResults = []
+        }
+    }
+
+    private func cancelIdleCompaction() {
+        idleCompactionTask?.cancel()
+        idleCompactionTask = nil
+    }
+
+    private func scheduleIdleCompaction() {
+        cancelIdleCompaction()
+        guard let coord = coordinator else { return }
+        let delayNanos = UInt64(max(1.0, idleCompactionDelaySeconds) * 1_000_000_000)
+        idleCompactionTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanos)
+            guard !Task.isCancelled else { return }
+            guard let self else { return }
+            guard !self.isTurnRunning, !self.pttActive, !self.liveSessionStarted else { return }
+            guard await coord.needsIdleCompaction else { return }
+            do {
+                if let res = try await coord.compactAndReflect() {
+                    CtrlLogger.shared.info(
+                        "compaction",
+                        "Compacted \(res.oldThreadID) -> \(res.newThreadID): entries=\(res.episodicEntriesInserted) hotwords=\(res.hotwordsLearned) rules=\(res.candidateRulesSaved)"
+                    )
+                    self.reloadMemorySnapshots()
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                CtrlLogger.shared.error("compaction", "Idle compaction failed: \(error)")
+            }
+        }
     }
 
     // MARK: - Internals
@@ -920,7 +1108,7 @@ final class AppController {
         inputMonitor.onEscape = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if case .answer = self.hudState {
+                if self.answerDeck.isVisible {
                     self.dismissHUD()
                 }
             }
@@ -930,6 +1118,8 @@ final class AppController {
                 guard let self else { return }
                 let wasLive = self.isLiveListening
                 // B3: Bump generation, cancel finalizing speech, stop Live, and flush ALL queued turns!
+                self.cancelIdleCompaction()
+                self.utteranceQueue.clear()
                 self.voiceGeneration &+= 1
                 self.finalizeTask?.cancel()
                 self.finalizeTask = nil
@@ -945,11 +1135,16 @@ final class AppController {
         inputMonitor.onUserTakeover = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isTurnRunning else { return }
+                self.utteranceQueue.clear()
                 if let coord = self.coordinator {
                     await coord.cancelCurrentTurn(reason: "user takeover")
                 }
             }
         }
+    }
+
+    private func notifyHUDUpdated() {
+        onHUDStateChanged?(hudState)
     }
 
     private func setHUD(_ next: HUDState) {

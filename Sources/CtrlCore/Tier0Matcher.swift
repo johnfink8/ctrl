@@ -54,6 +54,7 @@ public enum LiveVoiceCommand: Equatable, Sendable {
     case pause
     case resume
     case stopLive
+    case dismissHUD
 
     public static func match(_ rawInput: String) -> LiveVoiceCommand? {
         let normalized = rawInput
@@ -75,6 +76,11 @@ public enum LiveVoiceCommand: Equatable, Sendable {
              "turn off live listening", "turn off live mode", "disable live mode",
              "go quiet":
             return .stopLive
+        case "dismiss control", "dismiss ctrl", "dismiss c t r l",
+             "hide control", "hide ctrl", "hide c t r l",
+             "clear control", "clear ctrl", "clear c t r l",
+             "close control", "close ctrl", "close c t r l":
+            return .dismissHUD
         default:
             return nil
         }

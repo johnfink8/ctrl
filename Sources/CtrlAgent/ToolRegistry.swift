@@ -25,7 +25,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "ax_set_value",
-            description: "Focus and set text inside a text field, search field, or text area listed in the AX table. Optionally submit with Return (safe in search fields; gated in terminals and messaging apps).",
+            description: "Focus and set text inside a text field, search field, or text area listed in the AX table. Defaults to `mode=\"replace\"` (clears existing text first and verifies the final value); pass `mode=\"append\"` to move the caret to the end and append without replacing existing text. Optionally submit with Return.",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -40,6 +40,11 @@ public enum ToolRegistry {
                     "text": [
                         "type": "string",
                         "description": "Text to enter into the field.",
+                    ],
+                    "mode": [
+                        "type": "string",
+                        "enum": ["replace", "append"],
+                        "description": "Whether to replace existing field contents (default \"replace\") or append at the end (\"append\").",
                     ],
                     "submit": [
                         "type": "boolean",
@@ -297,20 +302,24 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "search_history",
-            description: "Full-text search over ctrl's own past session summaries in SQLite FTS5. Use ONLY to recall prior ctrl tasks/conversations — NEVER to find content inside live apps like chat clients, browsers, Mail, or Finder (use open_app/query_app/get_ax_elements for those).",
+            description: "Search or browse ctrl's own past sessions and summaries in local SQLite history. Omit `query` (or pass `\"\"`) to list the most recent past sessions; pass `query` for keyword search across summaries and past turns; pass `thread_id` to read the user/assistant messages from a specific past session. Use ONLY to recall prior ctrl tasks/conversations — NEVER to find content inside live apps like chat clients, browsers, Mail, or Finder (use open_app/windows/query_app/get_ax_elements for those).",
             parameters: [
                 "type": "object",
                 "properties": [
                     "query": [
                         "type": "string",
-                        "description": "Keywords to search in past task history.",
+                        "description": "Optional keywords to search past ctrl sessions. Omit or pass empty string to list the most recent past sessions.",
+                    ],
+                    "thread_id": [
+                        "type": "string",
+                        "description": "Optional thread_id from a prior search_history result to read the user/assistant messages from that session.",
                     ],
                     "limit": [
                         "type": "integer",
-                        "description": "Maximum results to return (default 5, max 20).",
+                        "description": "Maximum sessions or transcript messages to return (default 5 for search/list, 20 for thread_id, max 40).",
                     ],
                 ],
-                "required": ["query"],
+                "required": [],
             ]
         ),
         ToolDefinition(

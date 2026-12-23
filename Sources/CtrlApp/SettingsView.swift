@@ -642,18 +642,30 @@ private struct MemorySettingsPane: View {
                 }
             }
 
-            Section("Episodic History Search (SQLite FTS5)") {
+            Section("Episodic History Search (SQLite FTS5 — \(controller.historyResults.count) shown)") {
                 HStack {
-                    TextField("Search past tasks…", text: $historyQuery)
+                    TextField("Filter past sessions (leave blank for most recent)…", text: $historyQuery)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: historyQuery) { _, q in controller.searchHistory(q) }
+                }
+                if controller.historyResults.isEmpty {
+                    Text(historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "No past session summaries recorded yet."
+                        : "No matching session summaries.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 ForEach(Array(controller.historyResults.enumerated()), id: \.offset) { _, entry in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(entry.summary)
-                        if !entry.apps.isEmpty {
-                            Text(entry.apps).font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text(Date(timeIntervalSince1970: entry.createdAt), format: .dateTime.month().day().hour().minute())
+                            if !entry.apps.isEmpty {
+                                Text("• \(entry.apps)")
+                            }
                         }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                 }
             }

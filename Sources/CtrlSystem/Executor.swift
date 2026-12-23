@@ -138,7 +138,9 @@ public final class DesktopExecutor: @unchecked Sendable {
     }
 
     /// Set text in an AX text field (verifying freshness first), optionally submitting with Return.
-    public func axSetValue(entry: ElementEntry<AXNode>, text: String, submit: Bool = false) -> ToolExecutionResult {
+    /// - `mode`: `"replace"` (default) replaces existing text (clearing first only when non-empty/unreadable
+    ///   and verifying exact value); `"append"` moves the caret to the end so text is never spliced mid-sentence.
+    public func axSetValue(entry: ElementEntry<AXNode>, text: String, submit: Bool = false, mode: String = "replace") -> ToolExecutionResult {
         if entry.ref.isSecure {
             return ToolExecutionResult(
                 ok: false,
@@ -155,10 +157,12 @@ public final class DesktopExecutor: @unchecked Sendable {
                 via: "none"
             )
         }
+        let isAppend = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "append"
         if dryRun {
+            let verb = isAppend ? "append to" : "set"
             return ToolExecutionResult(
                 ok: true,
-                detail: "Dry-run: would set #\(entry.info.n ?? 0) to \"\(text)\"\(submit ? " and submit" : "")",
+                detail: "Dry-run: would \(verb) #\(entry.info.n ?? 0) with \"\(text)\"\(submit ? " and submit" : "")",
                 via: "dry-run",
                 data: entry.ref.summary
             )
@@ -170,41 +174,107 @@ public final class DesktopExecutor: @unchecked Sendable {
 
         var wrote = false
         var via = "ax-set-value"
-        if entry.ref.isSettable(kAXValueAttribute), entry.ref.set(kAXValueAttribute, text as CFString) {
-            wrote = verifyValueSet(node: entry.ref, expected: text)
-        }
-        if !wrote, entry.ref.isSettable(kAXSelectedTextAttribute), entry.ref.set(kAXSelectedTextAttribute, text as CFString) {
-            // Verify mutation actually stuck: Electron contenteditable editors (ProseMirror/Lexical)
-            // often return .success on AXSelectedText while ignoring the write.
-            if verifyValueSet(node: entry.ref, expected: text) {
+        // Fast path for replace: native kAXValueAttribute replaces the entire field atomically; require exact match.
+        if !isAppend, entry.ref.isSettable(kAXValueAttribute), entry.ref.set(kAXValueAttribute, text as CFString) {
+            if case .matched = verifyValue(node: entry.ref, expected: text, matchSuffixOnly: false, attempts: 10) {
                 wrote = true
-                via = "ax-selected-text"
             }
         }
+
         if !wrote {
-            // Electron/web-editor fallback: click center to focus renderer caret, pause 35ms, then
-            // paste via clipboard-preserving Cmd+V for long/multi-line text (avoids CGEvent drops
-            // and preserves newlines in chat composers) or type short single-line Unicode directly.
-            if let center = entry.snapshot.center {
-                let clickEvents = EventPlanner.clickGlobal(x: center.x, y: center.y)
-                do {
-                    try postAll(clickEvents, to: .system)
-                    usleep(35_000)
+            // Electron / web contenteditable fallback: click to focus, then either:
+            // - replace: select-all + delete ONLY if the field currently has text (or AXValue is unreadable),
+            //            so we never splice mid-sentence AND never fire stray Cmd+A on an empty field;
+            // - append:  jump caret to the end (Cmd+Down) so text lands at the end, never mid-sentence.
+            guard let center = entry.snapshot.center else {
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "ax_set_value_failed",
+                    detail: "Could not set value on #\(entry.info.n ?? 0): element has no center for focus fallback",
+                    via: "none"
+                )
+            }
+            let clickEvents = EventPlanner.clickGlobal(x: center.x, y: center.y)
+            do {
+                try postAll(clickEvents, to: .system)
+                usleep(40_000)
+
+                let preText = Self.readFieldText(node: entry.ref)
+                let preEmpty = preText.map { Self.valueMatchesExpected(actual: $0, expected: "") } ?? false
+
+                if isAppend {
+                    if !preEmpty {
+                        // Move caret to the very end of the editor so clicking center never splices mid-sentence.
+                        try postAll(EventPlanner.pressKeys(["cmd", "down"], held: currentHeld), to: .system)
+                        usleep(25_000)
+                    }
+                } else if !preEmpty {
+                    // Field has existing text (or AXValue is unreadable): select-all + clear before writing.
+                    try selectAllAndClear()
+                    if let remaining = Self.readFieldText(node: entry.ref),
+                       !Self.valueMatchesExpected(actual: remaining, expected: "") {
+                        try selectAllAndClear()
+                        if let stillRemaining = Self.readFieldText(node: entry.ref),
+                           !Self.valueMatchesExpected(actual: stillRemaining, expected: "") {
+                            return ToolExecutionResult(
+                                ok: false,
+                                errorCode: "ax_clear_failed",
+                                detail: "Refused to write or submit #\(entry.info.n ?? 0): field could not be cleared (still contains \"\(stillRemaining.prefix(120))\")",
+                                via: "hid-clear-failed",
+                                data: entry.ref.summary
+                            )
+                        }
+                    }
+                }
+
+                if text.isEmpty {
+                    via = "hid-clear"
+                } else if Self.shouldUsePasteForText(text) {
+                    _ = try pastePreservingClipboard(text)
+                    via = isAppend ? "hid-paste-append" : "hid-paste-fallback"
+                } else {
+                    let typeEvents = EventPlanner.typeUnicode(text)
+                    try postAll(typeEvents, to: .system)
+                    via = isAppend ? "hid-type-append" : "hid-type-fallback"
+                }
+
+                var outcome = verifyValue(node: entry.ref, expected: text, matchSuffixOnly: isAppend, attempts: 15)
+                // Electron/ProseMirror composers occasionally eat the first paste right after a
+                // focus click + clear; if the field is still empty, settle 50ms and retry once.
+                if case .mismatched(let actual) = outcome,
+                   !text.isEmpty,
+                   Self.valueMatchesExpected(actual: actual, expected: "") {
+                    usleep(50_000)
                     if Self.shouldUsePasteForText(text) {
                         _ = try pastePreservingClipboard(text)
-                        wrote = true
-                        via = "hid-paste-fallback"
                     } else {
                         let typeEvents = EventPlanner.typeUnicode(text)
                         try postAll(typeEvents, to: .system)
-                        wrote = true
-                        via = "hid-type-fallback"
                     }
-                } catch {
-                    return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: "hid-events", planned: clickEvents)
+                    outcome = verifyValue(node: entry.ref, expected: text, matchSuffixOnly: isAppend, attempts: 15)
                 }
+
+                switch outcome {
+                case .matched:
+                    wrote = true
+                case .unreadable:
+                    // Some custom canvas/web editors never expose AXValue or child static text.
+                    wrote = true
+                    via += "-unverified"
+                case .mismatched(let actual):
+                    return ToolExecutionResult(
+                        ok: false,
+                        errorCode: "ax_set_value_mismatch",
+                        detail: "Field #\(entry.info.n ?? 0) value mismatch after write (did not submit): expected \"\(text.prefix(120))\" but field contains \"\(actual.prefix(120))\"",
+                        via: via,
+                        data: entry.ref.summary
+                    )
+                }
+            } catch {
+                return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: "hid-events", planned: clickEvents)
             }
         }
+
         guard wrote else {
             return ToolExecutionResult(ok: false, errorCode: "ax_set_value_failed", detail: "Could not set value on #\(entry.info.n ?? 0)", via: "none")
         }
@@ -217,21 +287,93 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
         return ToolExecutionResult(
             ok: true,
-            detail: "Set #\(entry.info.n ?? 0) to \"\(text)\"\(submit ? " and submitted" : "")",
+            detail: "\(isAppend ? "Appended to" : "Set") #\(entry.info.n ?? 0) \"\(text)\"\(submit ? " and submitted" : "")",
             via: via,
             data: entry.ref.summary
         )
     }
 
-    private func verifyValueSet(node: AXNode, expected: String) -> Bool {
-        let normExpected = expected.replacingOccurrences(of: "\r\n", with: "\n")
-        for attempt in 0..<15 {
-            if let cur = node.value,
-               cur.replacingOccurrences(of: "\r\n", with: "\n").contains(normExpected) {
-                return true
+    private func selectAllAndClear() throws {
+        let selectAll = EventPlanner.pressKeys(["cmd", "a"], held: currentHeld)
+        try postAll(selectAll, to: .system)
+        usleep(30_000)
+        let del = EventPlanner.pressKeys(["delete"], held: currentHeld)
+        try postAll(del, to: .system)
+        usleep(40_000)
+    }
+
+    private enum ValueVerifyOutcome {
+        case matched
+        case unreadable
+        case mismatched(String)
+    }
+
+    private func verifyValue(node: AXNode, expected: String, matchSuffixOnly: Bool, attempts: Int) -> ValueVerifyOutcome {
+        var lastReadable: String? = nil
+        for attempt in 0..<max(1, attempts) {
+            if let cur = Self.readFieldText(node: node) {
+                lastReadable = cur
+                let ok = matchSuffixOnly
+                    ? Self.valueEndsWithExpected(actual: cur, expected: expected)
+                    : Self.valueMatchesExpected(actual: cur, expected: expected)
+                if ok { return .matched }
+            } else if expected.isEmpty && attempt >= 2 {
+                return .matched
             }
-            if attempt < 14 { usleep(10_000) }
+            if attempt + 1 < attempts { usleep(12_000) }
         }
+        if let lastReadable {
+            return .mismatched(lastReadable)
+        }
+        return .unreadable
+    }
+
+    /// Reads the current text content of an AX field: prefers `AXValue`, falling back to child
+    /// `AXStaticText` values for Electron/Chromium `contenteditable` editors whose root `AXValue` is nil.
+    private static func readFieldText(node: AXNode) -> String? {
+        if let v = node.value {
+            return v
+        }
+        var parts: [String] = []
+        var stack: [(AXNode, Int)] = node.children.prefix(16).reversed().map { ($0, 1) }
+        var visited = 0
+        while let (cur, depth) = stack.popLast(), visited < 64 {
+            visited += 1
+            if cur.role == "AXStaticText", let v = cur.value {
+                parts.append(v)
+            } else if depth < 4 {
+                stack.append(contentsOf: cur.children.prefix(16).reversed().map { ($0, depth + 1) })
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    private static func normalizeFieldText(_ s: String) -> String {
+        s.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+    }
+
+    /// Strict field-value comparison (never `.contains`, which falsely passes on mid-sentence splicing).
+    /// Normalizes CRLF/CR to LF, NBSP (`\u{00A0}`) to space, and tolerates a single trailing editor newline.
+    public static func valueMatchesExpected(actual: String, expected: String) -> Bool {
+        let normActual = normalizeFieldText(actual)
+        let normExpected = normalizeFieldText(expected)
+        if normExpected.isEmpty {
+            return normActual.trimmingCharacters(in: .newlines).isEmpty
+        }
+        if normActual == normExpected { return true }
+        if !normExpected.hasSuffix("\n") && normActual == normExpected + "\n" { return true }
+        return false
+    }
+
+    /// Suffix check for `mode="append"` (verifies appended text landed at the end, never mid-sentence).
+    public static func valueEndsWithExpected(actual: String, expected: String) -> Bool {
+        let normActual = normalizeFieldText(actual)
+        let normExpected = normalizeFieldText(expected)
+        if normExpected.isEmpty { return true }
+        if normActual.hasSuffix(normExpected) { return true }
+        if !normExpected.hasSuffix("\n") && normActual.hasSuffix(normExpected + "\n") { return true }
         return false
     }
 

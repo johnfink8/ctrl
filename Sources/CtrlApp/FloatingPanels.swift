@@ -1,5 +1,6 @@
 import AppKit
 import CtrlCore
+import QuartzCore
 import SwiftUI
 
 // MARK: - Non-Activating Ambient Panel Base
@@ -94,76 +95,142 @@ final class AmbientHUDManager {
         let size: CGSize
         let dismissOnClickAway: Bool
 
-        switch state {
-        case .idle:
-            if controller.isLiveListening {
-                nextLayout = .liveArmed
-                size = CGSize(width: 224, height: 30)
-                dismissOnClickAway = false
-            } else {
-                hide()
-                return
-            }
-        case .listening, .thinking, .acting, .error:
-            nextLayout = .edgePill
-            size = CGSize(width: 340, height: 34)
-            dismissOnClickAway = false
-        case .answer(let text, _):
+        // When the Answer Feed is open, NEVER collapse or wipe it for transient listening/acting states.
+        // Render transient status inline above the auto-scrolling feed instead.
+        let feedEntries = controller.answerDeck.visibleEntries
+        if !feedEntries.isEmpty {
             nextLayout = .answer
-            size = Self.measureAnswerSize(for: text)
-            dismissOnClickAway = true
+            let hasStatusBanner = (state != .idle) || !controller.utteranceQueue.isEmpty
+            let screenHeight = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 900
+            size = Self.measureFeedSize(for: feedEntries, hasStatusBanner: hasStatusBanner, screenHeight: screenHeight)
+            dismissOnClickAway = !controller.isTurnRunning && !controller.isCapturingVoice
+        } else {
+            switch state {
+            case .idle:
+                if controller.isLiveListening {
+                    nextLayout = .liveArmed
+                    size = CGSize(width: 224, height: 30)
+                    dismissOnClickAway = false
+                } else {
+                    hide()
+                    return
+                }
+            case .listening, .thinking, .acting, .error:
+                nextLayout = .edgePill
+                size = CGSize(width: 340, height: 34)
+                dismissOnClickAway = false
+            }
         }
 
         // Fast path: same layout & size already visible — @Observable SwiftUI updates in place with zero AppKit churn!
         if currentLayout == nextLayout, let p = panel, p.isVisible {
+            if dismissOnClickAway {
+                if clickOutsideMonitor == nil { installClickMonitor(for: p) }
+            } else {
+                removeClickMonitor()
+            }
             let dw = abs(size.width - lastAppliedSize.width)
             let dh = abs(size.height - lastAppliedSize.height)
             if dw < 6 && dh < 6 {
                 return
             }
-            resizeKeepingTopEdge(panel: p, to: size)
+            // Grow synchronously during streaming so text NEVER outruns the panel or triggers ScrollView bounce;
+            // animate smoothly upward ONLY when shrinking (as older read blocks expire).
+            let isShrinking = size.height < lastAppliedSize.height - 4
+            resizeKeepingTopEdge(panel: p, to: size, animated: nextLayout == .answer && isShrinking)
             lastAppliedSize = size
             return
         }
+
+        let wasAnswer = (currentLayout == .answer)
         currentLayout = nextLayout
         lastAppliedSize = size
+        if wasAnswer, let p = panel, p.isVisible {
+            // Smoothly shrink the panel up into the compact Live/edge pill instead of snapping!
+            resizeKeepingTopEdge(panel: p, to: size, animated: true)
+            if dismissOnClickAway {
+                installClickMonitor(for: p)
+            } else {
+                removeClickMonitor()
+            }
+            return
+        }
         show(width: size.width, height: size.height, dismissOnClickAway: dismissOnClickAway)
     }
 
-    /// Content-hugging height for the compact Winamp-shade answer pill (zero dead space below short replies).
-    private static func measureAnswerSize(for text: String) -> CGSize {
+    /// Compact, content-hugging height for the reading-paced auto-shrinking Answer Feed.
+    /// Capped at 320pt (~36% of screen height) with generous buffer so short/medium replies never
+    /// clip or flash a scrollbar while streaming.
+    private static func measureFeedSize(for entries: [AnswerEntry], hasStatusBanner: Bool, screenHeight: CGFloat) -> CGSize {
         let width: CGFloat = 430
-        let contentWidth = width - 24 // 12pt horizontal padding on each side
+        let contentWidth = width - 28 // horizontal padding + minor font-metric headroom
         let para = NSMutableParagraphStyle()
         para.lineSpacing = 2.5
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12.5),
             .paragraphStyle: para,
         ]
-        let rect = (text as NSString).boundingRect(
-            with: CGSize(width: contentWidth, height: 1200),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: attrs
-        )
-        // Header strip (~26pt) + top/bottom padding & divider (~24pt) + measured text height
-        let desired = ceil(rect.height) + 54
-        let clamped = min(max(desired, 72), 320)
+        var totalTextHeight: CGFloat = 0
+        for (idx, entry) in entries.enumerated() {
+            let rect = (entry.text as NSString).boundingRect(
+                with: CGSize(width: contentWidth, height: 1800),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs
+            )
+            totalTextHeight += ceil(rect.height) + 4
+            if idx + 1 < entries.count {
+                totalTextHeight += 12
+            }
+        }
+        let chrome: CGFloat = hasStatusBanner ? 76 : 50
+        let maxH = min(320, max(200, floor(screenHeight * 0.36)))
+        let desired = totalTextHeight + chrome
+        let clamped = min(max(desired, hasStatusBanner ? 92 : 68), maxH)
         return CGSize(width: width, height: clamped)
     }
 
-    private func resizeKeepingTopEdge(panel: NonActivatingPanel, to size: CGSize) {
+    private func resizeKeepingTopEdge(panel: NonActivatingPanel, to size: CGSize, animated: Bool = false) {
         let cur = panel.frame
         let newOrigin = NSPoint(x: cur.midX - size.width / 2, y: cur.maxY - size.height)
         let nextFrame = NSRect(origin: newOrigin, size: size)
-        hostingView?.frame = NSRect(origin: .zero, size: size)
-        panel.setFrame(nextFrame, display: true)
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.28
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                ctx.allowsImplicitAnimation = true
+                panel.animator().setFrame(nextFrame, display: true)
+            }
+        } else {
+            hostingView?.frame = NSRect(origin: .zero, size: size)
+            panel.setFrame(nextFrame, display: true)
+        }
     }
 
     func hide() {
+        let wasAnswer = (currentLayout == .answer)
         currentLayout = .hidden
         lastAppliedSize = .zero
         removeClickMonitor()
-        panel?.orderOut(nil)
+        guard let p = panel, p.isVisible else { return }
+        if wasAnswer {
+            let cur = p.frame
+            let shrunk = NSRect(x: cur.midX - 110, y: cur.maxY - 22, width: 220, height: 22)
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.24
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                ctx.allowsImplicitAnimation = true
+                p.animator().setFrame(shrunk, display: true)
+                p.animator().alphaValue = 0.0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentLayout == .hidden else { return }
+                    self.panel?.orderOut(nil)
+                    self.panel?.alphaValue = 1.0
+                }
+            })
+        } else {
+            p.orderOut(nil)
+        }
     }
 
     private func show(width: CGFloat, height: CGFloat, dismissOnClickAway: Bool) {
@@ -185,6 +252,7 @@ final class AmbientHUDManager {
             self.panel = p
         }
 
+        p.alphaValue = 1.0
         hostingView?.frame = NSRect(origin: .zero, size: frame.size)
         p.setFrame(frame, display: true)
         p.orderFrontRegardless()
@@ -224,17 +292,19 @@ private struct AmbientHUDRootView: View {
 
     var body: some View {
         Group {
-            switch controller.hudState {
-            case .idle:
-                if controller.isLiveListening {
-                    LiveArmedPillView(controller: controller)
-                } else {
-                    EmptyView()
-                }
-            case .listening, .thinking, .acting, .error:
-                EdgePillView(controller: controller)
-            case .answer:
+            if !controller.answerDeck.visibleEntries.isEmpty {
                 AnswerCardView(controller: controller)
+            } else {
+                switch controller.hudState {
+                case .idle:
+                    if controller.isLiveListening {
+                        LiveArmedPillView(controller: controller)
+                    } else {
+                        EmptyView()
+                    }
+                case .listening, .thinking, .acting, .error:
+                    EdgePillView(controller: controller)
+                }
             }
         }
     }
@@ -367,7 +437,6 @@ struct EdgePillView: View {
 
 struct AnswerCardView: View {
     let controller: AppController
-    @State private var justCopied = false
 
     private var dotColor: Color {
         if controller.isLiveListening {
@@ -376,56 +445,86 @@ struct AnswerCardView: View {
         return .accentColor
     }
 
+    private var hasInlineStatus: Bool {
+        controller.hudState != .idle || !controller.utteranceQueue.isEmpty
+    }
+
+    private var isAnyStreaming: Bool {
+        controller.answerDeck.visibleEntries.contains(where: \.isStreaming)
+    }
+
     var body: some View {
-        if case .answer(let text, let isStreaming) = controller.hudState {
+        let entries = controller.answerDeck.visibleEntries
+        if !entries.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                // Compact Winamp-shade header matching LiveArmedPillView's exact scale & controls
-                HStack(spacing: 7) {
+                // Zero-click ambient header — passive status only (dismiss hands-free via "hide control" or Esc).
+                HStack(spacing: 6) {
                     Circle()
                         .fill(dotColor)
                         .frame(width: 7, height: 7)
                     Text("ctrl")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
-                    if isStreaming {
+                    if isAnyStreaming {
                         ProgressView().controlSize(.mini)
                     }
                     Spacer(minLength: 4)
-                    Button(justCopied ? "Copied" : "Copy") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                        justCopied = true
-                        Task {
-                            try? await Task.sleep(nanoseconds: 1_200_000_000)
-                            justCopied = false
-                        }
+                    if controller.isLiveListening {
+                        Text(controller.isLivePaused ? "Paused" : "Live")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .help("Copy answer")
-                    Button("×") {
-                        controller.dismissHUD()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .help("Dismiss (Esc)")
+                }
+
+                // Inline live status strip so follow-up speech / thinking / acting never hides the feed.
+                if hasInlineStatus {
+                    inlineStatusStrip
                 }
 
                 Divider()
                     .opacity(0.35)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-                            if line.trimmingCharacters(in: .whitespaces).isEmpty {
-                                Spacer().frame(height: 3)
-                            } else {
-                                Text(Self.markdownAttributed(line))
-                                    .font(.system(size: 12.5))
-                                    .lineSpacing(2.5)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                                let isLatestTurn = (entry.turnID == entries.last?.turnID)
+                                let isNextDifferentTurn = (idx + 1 < entries.count) && (entries[idx + 1].turnID != entry.turnID)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    ForEach(Array(entry.text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                                        if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                                            Spacer().frame(height: 3)
+                                        } else {
+                                            Text(Self.markdownAttributed(line))
+                                                .font(.system(size: 12.5))
+                                                .lineSpacing(2.5)
+                                                .foregroundStyle(isLatestTurn ? .primary : .secondary)
+                                                .textSelection(.enabled)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }
+                                }
+                                // Render new/streamed text immediately with zero drift or fade;
+                                // only glide upward when an already-read top block expires.
+                                .transition(.asymmetric(
+                                    insertion: .identity,
+                                    removal: .opacity.combined(with: .move(edge: .top))
+                                ))
+                                if isNextDifferentTurn {
+                                    Divider().opacity(0.25)
+                                }
                             }
+                            Color.clear
+                                .frame(height: 1)
+                                .id("feed-bottom")
+                        }
+                        .animation(.easeInOut(duration: 0.28), value: entries.map(\.id))
+                    }
+                    // Stay strictly top-anchored while streaming a reply (even across paragraphs);
+                    // only nudge to the newest reply when a brand-new turn appends below an older one.
+                    .onChange(of: entries.last?.turnID) { oldTurn, newTurn in
+                        if oldTurn != nil && newTurn != nil && oldTurn != newTurn {
+                            proxy.scrollTo("feed-bottom", anchor: .bottom)
                         }
                     }
                 }
@@ -438,7 +537,68 @@ struct AnswerCardView: View {
                 RoundedRectangle(cornerRadius: 15, style: .continuous)
                     .strokeBorder(dotColor.opacity(0.30), lineWidth: 0.75)
             )
+            .onHover { hovering in
+                controller.setHUDHovered(hovering)
+            }
         }
+    }
+
+    @ViewBuilder
+    private var inlineStatusStrip: some View {
+        HStack(spacing: 6) {
+            switch controller.hudState {
+            case .listening(let transcript, let level, let liveMode):
+                Circle()
+                    .fill(liveMode ? Color.green : Color.accentColor)
+                    .frame(width: 7, height: 7)
+                    .scaleEffect(1.0 + CGFloat(level) * 0.4)
+                Text(transcript.isEmpty ? "Listening…" : transcript)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                    .foregroundStyle(.secondary)
+            case .thinking(let status):
+                Image(systemName: "brain")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.purple)
+                ProgressView().controlSize(.mini)
+                Text(status)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(.secondary)
+            case .acting(let status):
+                ProgressView().controlSize(.mini)
+                Text(status)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(.secondary)
+            case .error(let msg):
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.orange)
+                Text(msg)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(.orange)
+            case .idle:
+                EmptyView()
+            }
+            if !controller.utteranceQueue.isEmpty {
+                Spacer(minLength: 4)
+                Text("Queued: \(controller.utteranceQueue.previewText)")
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 
     private static func markdownAttributed(_ text: String) -> AttributedString {

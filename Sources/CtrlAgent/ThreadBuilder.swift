@@ -113,6 +113,15 @@ public struct ThreadSession: Sendable {
         messages.append(.assistant(content: replyText, toolCalls: []))
     }
 
+    public mutating func appendCompactionSeed(summary: String, replyText: String) {
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let seedPrompt = trimmed.isEmpty
+            ? Self.warmupPrompt
+            : "Context compacted. Continuity summary from earlier in this session:\n\(trimmed)\n\nReply with OK."
+        messages.append(.userText(seedPrompt))
+        messages.append(.assistant(content: replyText, toolCalls: []))
+    }
+
     public static let warmupPrompt = "Session started. Reply with OK."
 
     public var screenshotCount: Int {

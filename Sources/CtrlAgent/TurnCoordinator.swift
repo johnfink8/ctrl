@@ -136,7 +136,7 @@ public protocol DesktopEnvironment: Sendable {
     ) async -> ToolExecutionResult
     func lookupElement(tableID: String, elementID: Int) async -> AXElementInfo?
     func axPress(tableID: String, elementID: Int) async -> ToolExecutionResult
-    func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool) async -> ToolExecutionResult
+    func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) async -> ToolExecutionResult
     func keyChord(_ combo: String) async -> ToolExecutionResult
     func typeText(_ text: String) async -> ToolExecutionResult
     func openApp(_ name: String) async -> ToolExecutionResult
@@ -159,6 +159,12 @@ public protocol DesktopEnvironment: Sendable {
 public extension DesktopEnvironment {
     var hasScreenCapturePermission: Bool { false }
     func resolveBundleID(for appName: String) async -> String? { nil }
+    func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) async -> ToolExecutionResult {
+        await axSetValue(tableID: tableID, elementID: elementID, text: text, submit: submit)
+    }
+    func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "ax_unavailable", detail: "ax_set_value unavailable", via: "none")
+    }
     func captureAppAX(appName: String?, limit: Int, filter: String?) async -> CapturedAXContext? {
         await captureAppAX(appName: appName, limit: limit)
     }
@@ -658,7 +664,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         return executor.axPress(entry: entry)
     }
 
-    public func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool) -> ToolExecutionResult {
+    public func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String = "replace") -> ToolExecutionResult {
         guard let entry = tables.lookup(table: tableID, n: elementID) else {
             return ToolExecutionResult(
                 ok: false,
@@ -667,7 +673,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 via: "none"
             )
         }
-        return executor.axSetValue(entry: entry, text: text, submit: submit)
+        return executor.axSetValue(entry: entry, text: text, submit: submit, mode: mode)
     }
 
     public func keyChord(_ combo: String) -> ToolExecutionResult { executor.keyChord(combo) }
@@ -870,6 +876,25 @@ public struct TurnResult: Sendable {
     public var hadPreToolNarration: Bool
 }
 
+public enum CompactionError: Error, CustomStringConvertible, Sendable {
+    case invalidJSON(String)
+
+    public var description: String {
+        switch self {
+        case .invalidJSON(let detail): return "Compaction reflection returned invalid JSON: \(detail)"
+        }
+    }
+}
+
+public struct CompactionResult: Equatable, Sendable {
+    public var oldThreadID: String
+    public var newThreadID: String
+    public var threadSummary: String
+    public var episodicEntriesInserted: Int
+    public var hotwordsLearned: Int
+    public var candidateRulesSaved: Int
+}
+
 public struct AgentLimits: Sendable {
     public var maxSteps: Int
     public var maxToolCalls: Int
@@ -914,6 +939,12 @@ public actor TurnCoordinator {
     /// Maps active (uncompacted) Zone 2 screenshot luma frame hashes -> `shotID` so unchanged
     /// frames reuse the already-cached image in Zone 2 (~240 ms TTFT) instead of re-uploading JPEG bytes.
     private var activeShotsByHash: [String: String] = [:]
+    private var userTurnsInThread: Int = 0
+    private var lastPromptTokens: Int = 0
+
+    public var needsIdleCompaction: Bool {
+        userTurnsInThread >= 6 || lastPromptTokens >= 16_000 || thread.screenshotCount >= 3
+    }
 
     public init(
         inference: InferenceBackend,
@@ -946,6 +977,8 @@ public actor TurnCoordinator {
         self.thread = session
         self.activeShotsByHash.removeAll()
         try store.ensureThread(id: session.id)
+        // Backfill any prior unindexed threads into history_fts so previous sessions are immediately searchable.
+        _ = try store.indexUnindexedThreads(excludingThreadID: session.id)
     }
 
     public func updateConfig(_ newConfig: CtrlConfig) {
@@ -973,10 +1006,19 @@ public actor TurnCoordinator {
         await environment.releaseHeldInput()
     }
 
-    /// Starts a fresh append-only thread (reloading profile and global rules into Zone 1).
+    /// Deterministically indexes the active thread into `history_fts` if it has recorded traces.
+    /// Fast, offline-safe hook for app shutdown and thread resets.
+    @discardableResult
+    public func indexActiveThreadForHistory() throws -> Bool {
+        try store.indexThreadIfNeeded(threadID: thread.id)
+    }
+
+    /// Starts a fresh append-only thread (indexing the outgoing thread and reloading profile/rules into Zone 1).
     public func resetThread() async throws {
         guard await acquireTurnSlot() else { return }
         defer { releaseTurnSlot() }
+        let previousThreadID = thread.id
+        _ = try store.indexThreadIfNeeded(threadID: previousThreadID)
         let profile = try store.loadProfile()
         let globalRules = try store.listAppRules(globalOnly: true).map(\.ruleText)
         let session = ThreadSession(
@@ -987,7 +1029,186 @@ public actor TurnCoordinator {
         )
         self.thread = session
         self.activeShotsByHash.removeAll()
+        self.userTurnsInThread = 0
+        self.lastPromptTokens = 0
         try store.ensureThread(id: session.id)
+    }
+
+    private struct CompactionPayload: Decodable {
+        struct EpisodicEntry: Decodable {
+            let summary: String
+            let apps: [String]?
+            let tags: [String]?
+        }
+        struct LearnedHotword: Decodable {
+            let term: String
+            let heard_as: String?
+        }
+        struct CandidateRule: Decodable {
+            let bundle_id: String?
+            let rule_text: String
+        }
+        let thread_summary: String
+        let episodic_entries: [EpisodicEntry]?
+        let learned_hotwords: [LearnedHotword]?
+        let candidate_rules: [CandidateRule]?
+    }
+
+    /// Phase 4 in-thread tail compaction and reflection:
+    /// Appends `compact_and_reflect.md` to the currently cached thread without mutating `thread`
+    /// until the response completes cleanly, so cancellation mid-flight leaves live KV cache intact.
+    @discardableResult
+    public func compactAndReflect(
+        reflectionPrompt: String? = nil,
+        warmNewThread: Bool = true
+    ) async throws -> CompactionResult? {
+        guard await acquireTurnSlot() else { throw CancellationError() }
+        defer { releaseTurnSlot() }
+        guard userTurnsInThread > 0 else { return nil }
+
+        let promptText: String
+        if let explicit = reflectionPrompt {
+            promptText = explicit
+        } else {
+            promptText = try PromptLoader.load("compact_and_reflect.md")
+        }
+
+        let reflectionMessages = thread.fullMessages + [.userText(promptText)]
+        let opts = ChatRequestOptions(
+            model: config.modelID,
+            enableThinking: false,
+            maxTokens: 1024,
+            temperature: 0.0,
+            timeoutSeconds: config.visionTimeoutSeconds
+        )
+        let resp = try await collectStream(messages: reflectionMessages, tools: [], options: opts, onEvent: nil)
+        try Task.checkCancellation()
+
+        let payload = try Self.decodeCompactionPayload(resp.content)
+        let oldThreadID = thread.id
+        let now = Date().timeIntervalSince1970
+
+        var entries: [HistoryEntryRecord] = (payload.episodic_entries ?? []).compactMap { item in
+            let summary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !summary.isEmpty else { return nil }
+            let apps = (item.apps ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: ", ")
+            let tags = (item.tags ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: ", ")
+            return HistoryEntryRecord(summary: summary, apps: apps, tags: tags, threadID: oldThreadID, createdAt: now)
+        }
+        let cleanSummary = payload.thread_summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if entries.isEmpty && !cleanSummary.isEmpty {
+            entries.append(HistoryEntryRecord(summary: cleanSummary, apps: "", tags: "session", threadID: oldThreadID, createdAt: now))
+        }
+
+        let isDryRun = await environment.isDryRun
+        let profile = try store.loadProfile()
+        let existingRules = try store.listAppRules()
+        var seenRules = Set(existingRules.map { "\($0.bundleID ?? "")::\($0.ruleText.lowercased())" })
+        var newRulesToSave: [(bundleID: String?, ruleText: String)] = []
+        for cand in payload.candidate_rules ?? [] {
+            let cleanRule = ThreadSession.sanitizeRule(cand.rule_text)
+            guard !cleanRule.isEmpty else { continue }
+            let bid = cand.bundle_id?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedBID = (bid?.isEmpty == true) ? nil : bid
+            let key = "\(normalizedBID ?? "")::\(cleanRule.lowercased())"
+            guard seenRules.insert(key).inserted else { continue }
+            newRulesToSave.append((normalizedBID, cleanRule))
+        }
+
+        let combinedGlobalRules = existingRules.filter { $0.bundleID == nil }.map(\.ruleText)
+            + newRulesToSave.filter { $0.bundleID == nil }.map(\.ruleText)
+        var newSession = ThreadSession(
+            systemPrompt: systemPrompt,
+            profileText: profile,
+            inventory: inventory,
+            globalRules: combinedGlobalRules
+        )
+
+        // Run optional warm-up BEFORE committing to SQLite or swapping `thread`, so cancellation
+        // mid-flight leaves both SQLite and the live thread's KV cache 100% untouched.
+        if warmNewThread {
+            let seedMessages = newSession.fullMessages + [
+                .userText(
+                    cleanSummary.isEmpty
+                        ? ThreadSession.warmupPrompt
+                        : "Context compacted. Continuity summary from earlier in this session:\n\(cleanSummary)\n\nReply with OK."
+                ),
+            ]
+            let warmThink = (config.thinkingMode == .on)
+            let warmOpts = ChatRequestOptions(
+                model: config.modelID,
+                enableThinking: warmThink,
+                maxTokens: warmThink ? 64 : 4,
+                temperature: 0.0,
+                timeoutSeconds: config.actionTimeoutSeconds
+            )
+            let warmResp = try await collectStream(messages: seedMessages, options: warmOpts, onEvent: nil)
+            try Task.checkCancellation()
+            newSession.appendCompactionSeed(
+                summary: cleanSummary,
+                replyText: warmResp.content.isEmpty ? "OK" : warmResp.content
+            )
+        } else if !cleanSummary.isEmpty {
+            newSession.appendCompactionSeed(summary: cleanSummary, replyText: "OK")
+        }
+
+        var learnedHotwords = 0
+        var savedRules = 0
+        if !isDryRun {
+            try store.replaceHistoryForThread(
+                threadID: oldThreadID,
+                entries: entries,
+                threadSummary: cleanSummary.isEmpty ? nil : cleanSummary,
+                summarySource: "reflected",
+                indexedTraceCount: userTurnsInThread
+            )
+            for hw in payload.learned_hotwords ?? [] {
+                let term = hw.term.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !term.isEmpty else { continue }
+                try store.upsertHotword(term: term, source: "learned_stt", pinned: false)
+                learnedHotwords += 1
+            }
+            for rule in newRulesToSave {
+                try store.addAppRule(bundleID: rule.bundleID, ruleText: rule.ruleText)
+                savedRules += 1
+            }
+            try store.ensureThread(id: newSession.id)
+        }
+
+        self.thread = newSession
+        self.activeShotsByHash.removeAll()
+        self.userTurnsInThread = 0
+        self.lastPromptTokens = 0
+        return CompactionResult(
+            oldThreadID: oldThreadID,
+            newThreadID: newSession.id,
+            threadSummary: cleanSummary,
+            episodicEntriesInserted: entries.count,
+            hotwordsLearned: learnedHotwords,
+            candidateRulesSaved: savedRules
+        )
+    }
+
+    private static func decodeCompactionPayload(_ rawContent: String) throws -> CompactionPayload {
+        var trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("```") {
+            let lines = trimmed.components(separatedBy: .newlines)
+            if lines.count >= 2 {
+                let inner = lines.dropFirst().drop(while: { _ in false })
+                let withoutClosing = inner.last?.trimmingCharacters(in: .whitespacesAndNewlines) == "```"
+                    ? Array(inner.dropLast())
+                    : Array(inner)
+                trimmed = withoutClosing.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        guard let data = trimmed.data(using: .utf8), !data.isEmpty else {
+            throw CompactionError.invalidJSON("empty reflection response")
+        }
+        do {
+            return try JSONDecoder().decode(CompactionPayload.self, from: data)
+        } catch {
+            throw CompactionError.invalidJSON("\(error)")
+        }
     }
 
     /// Real-root prefix pre-warm: sends a tiny seed exchange and keeps it at the root of `thread`
@@ -1232,6 +1453,7 @@ public actor TurnCoordinator {
         }
 
         let userMsg = thread.appendUserTurn(userText: userText, observation: observation, screenshot: initialScreenshot)
+        userTurnsInThread += 1
         persistTurnSafe(role: "user", content: extractUserText(userMsg))
 
         var invocations: [RecordedToolInvocation] = []
@@ -1309,6 +1531,7 @@ public actor TurnCoordinator {
             }
 
             if firstTTFT == nil { firstTTFT = response.ttftMs }
+            if response.usage.promptTokens > 0 { lastPromptTokens = response.usage.promptTokens }
             totalPromptTokens += response.usage.promptTokens
             totalCachedTokens += response.usage.cachedTokens
             totalCompletionTokens += response.usage.completionTokens
@@ -1959,7 +2182,8 @@ public actor TurnCoordinator {
                 let elementID = try call.arguments.requireInt("element_id")
                 let text = try call.arguments.requireString("text")
                 let submit = (try call.arguments.optionalBool("submit")) ?? false
-                let res = await environment.axSetValue(tableID: tableID, elementID: elementID, text: text, submit: submit)
+                let mode = (try call.arguments.optionalString("mode")) ?? "replace"
+                let res = await environment.axSetValue(tableID: tableID, elementID: elementID, text: text, submit: submit, mode: mode)
                 if !res.ok && res.errorCode == "stale_target" {
                     return await handleStaleTarget(res)
                 }
@@ -2033,17 +2257,90 @@ public actor TurnCoordinator {
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
 
             case "search_history":
-                let query = try call.arguments.requireString("query")
+                let threadIDArg = (try call.arguments.optionalString("thread_id"))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let tid = threadIDArg, !tid.isEmpty {
+                    let limit = min(max(1, (try call.arguments.optionalInt("limit")) ?? 20), 40)
+                    let snippets = try store.loadSessionTranscript(threadID: tid, maxMessages: limit)
+                    let msgArr: [JSONValue] = snippets.map { s in
+                        .object([
+                            "role": .string(s.role),
+                            "text": .string(s.text),
+                            "time": .string(Self.formatHistoryTimestamp(s.createdAt)),
+                        ])
+                    }
+                    var out: [String: JSONValue] = [
+                        "ok": .bool(true),
+                        "thread_id": .string(tid),
+                        "messages": .array(msgArr),
+                    ]
+                    if snippets.isEmpty {
+                        out["note"] = .string("No stored user/assistant messages found for thread_id '\(tid)'.")
+                    }
+                    return DispatchOutcome(ok: true, detail: "Loaded \(snippets.count) messages for \(tid)", json: encodeToolJSON(out))
+                }
+
+                // Ensure prior unindexed sessions are indexed before querying.
+                _ = try store.indexUnindexedThreads(excludingThreadID: thread.id)
+
+                let query = ((try call.arguments.optionalString("query")) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let limit = min(max(1, (try call.arguments.optionalInt("limit")) ?? 5), 20)
-                let hits = try store.searchHistory(query: query, limit: limit)
-                let arr: [JSONValue] = hits.map {
-                    .object(["summary": .string($0.summary), "apps": .string($0.apps), "tags": .string($0.tags)])
+
+                if query.isEmpty {
+                    let sessions = try store.listRecentSessions(excludingThreadID: thread.id, limit: limit)
+                    let arr: [JSONValue] = sessions.map(Self.encodeSessionSummary)
+                    var out: [String: JSONValue] = [
+                        "ok": .bool(true),
+                        "mode": .string("recent_sessions"),
+                        "results": .array(arr),
+                    ]
+                    if sessions.isEmpty {
+                        out["note"] = .string("No previous ctrl sessions recorded yet.")
+                    }
+                    return DispatchOutcome(ok: true, detail: "Listed \(sessions.count) recent sessions", json: encodeToolJSON(out))
                 }
-                var out: [String: JSONValue] = ["ok": .bool(true), "results": .array(arr)]
-                if hits.isEmpty {
-                    out["note"] = .string("No matching ctrl session notes. If the user is referring to content inside an open or installed application, inspect that app directly using open_app, windows, query_app, or get_ax_elements.")
+
+                let ftsHits = try store.searchHistory(query: query, limit: limit)
+                let turnHits = try store.searchSessionTurns(query: query, excludingThreadID: thread.id, limit: limit)
+
+                var seenThreads = Set<String>()
+                var merged: [JSONValue] = []
+                for hit in ftsHits {
+                    if let tid = hit.threadID, tid == thread.id { continue }
+                    if let tid = hit.threadID { seenThreads.insert(tid) }
+                    var item: [String: JSONValue] = [
+                        "summary": .string(hit.summary),
+                        "apps": .string(hit.apps),
+                        "tags": .string(hit.tags),
+                        "time": .string(Self.formatHistoryTimestamp(hit.createdAt)),
+                    ]
+                    if let tid = hit.threadID { item["thread_id"] = .string(tid) }
+                    merged.append(.object(item))
+                    if merged.count >= limit { break }
                 }
-                return DispatchOutcome(ok: true, detail: "Found \(hits.count) history entries", json: encodeToolJSON(out))
+                if merged.count < limit {
+                    for sess in turnHits {
+                        guard seenThreads.insert(sess.threadID).inserted else { continue }
+                        merged.append(Self.encodeSessionSummary(sess))
+                        if merged.count >= limit { break }
+                    }
+                }
+
+                var out: [String: JSONValue] = [
+                    "ok": .bool(true),
+                    "mode": .string("search"),
+                    "query": .string(query),
+                    "results": .array(merged),
+                ]
+                if merged.isEmpty {
+                    let pastCount = try store.countPastSessions(excludingThreadID: thread.id)
+                    out["past_sessions_count"] = .int(pastCount)
+                    if pastCount > 0 {
+                        out["note"] = .string("No past ctrl sessions matched '\(query)', though \(pastCount) past sessions exist. Call search_history with no query to browse recent sessions, or inspect a live app with open_app/windows/query_app/get_ax_elements if the user meant content in another app.")
+                    } else {
+                        out["note"] = .string("No past ctrl sessions recorded yet. If the user is referring to content inside an open or installed application, inspect that app directly using open_app, windows, query_app, or get_ax_elements.")
+                    }
+                }
+                return DispatchOutcome(ok: true, detail: "Found \(merged.count) history entries", json: encodeToolJSON(out))
 
             case "remember":
                 let rawRule = try call.arguments.requireString("rule")
@@ -2108,11 +2405,12 @@ public actor TurnCoordinator {
 
     private func collectStream(
         messages: [ChatMessage],
+        tools overrideTools: [ToolDefinition]? = nil,
         options: ChatRequestOptions,
         onEvent: (@Sendable (TurnEvent) -> Void)?
     ) async throws -> ChatResponse {
         var final: ChatResponse?
-        for try await event in inference.streamChat(messages: messages, tools: tools, options: options) {
+        for try await event in inference.streamChat(messages: messages, tools: overrideTools ?? tools, options: options) {
             try Task.checkCancellation()
             switch event {
             case .textDelta(let delta):
@@ -2127,6 +2425,24 @@ public actor TurnCoordinator {
             throw InferenceError.truncatedStream("stream completed without final response")
         }
         return final
+    }
+
+    private static func encodeSessionSummary(_ s: SessionSummaryRecord) -> JSONValue {
+        .object([
+            "thread_id": .string(s.threadID),
+            "time": .string(formatHistoryTimestamp(s.lastActivityAt)),
+            "turn_count": .int(s.turnCount),
+            "apps": .string(s.apps.joined(separator: ", ")),
+            "summary": .string(s.summary),
+            "recent_requests": .array(s.recentRequests.map(JSONValue.string)),
+        ])
+    }
+
+    private static func formatHistoryTimestamp(_ unixTime: Double) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: unixTime))
     }
 
     // MARK: - History Balancing & Helpers

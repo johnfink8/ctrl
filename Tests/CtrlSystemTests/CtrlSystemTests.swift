@@ -136,4 +136,33 @@ struct CtrlSystemTests {
         #expect(AXSearch.filterMatchScore(info: mergeBtn, filter: "merge") == 2)
         #expect(AXSearch.filterMatchScore(info: filesTab, filter: "files diff") == 1)
     }
+
+    @Test("DesktopExecutor field value verification rejects mid-sentence spliced text and accepts normalized matches")
+    func executorFieldValueVerification() {
+        // Exact matches & editor normalizations (CRLF, NBSP, trailing newline) pass
+        #expect(DesktopExecutor.valueMatchesExpected(actual: "Hello world", expected: "Hello world"))
+        #expect(DesktopExecutor.valueMatchesExpected(actual: "Hello\u{00A0}world\n", expected: "Hello world"))
+        #expect(DesktopExecutor.valueMatchesExpected(actual: "line1\r\nline2", expected: "line1\nline2"))
+        #expect(DesktopExecutor.valueMatchesExpected(actual: "\n", expected: ""))
+
+        // Mid-sentence splicing MUST FAIL strict replace verification!
+        #expect(!DesktopExecutor.valueMatchesExpected(
+            actual: "First message spliced Second message here",
+            expected: "Second message"
+        ))
+        #expect(!DesktopExecutor.valueMatchesExpected(
+            actual: "Old draft\nNew message",
+            expected: "New message"
+        ))
+
+        // Append verification accepts suffix match and rejects mid-sentence splice
+        #expect(DesktopExecutor.valueEndsWithExpected(
+            actual: "First part. Second part.\n",
+            expected: "Second part."
+        ))
+        #expect(!DesktopExecutor.valueEndsWithExpected(
+            actual: "First Second part. leftover",
+            expected: "Second part."
+        ))
+    }
 }

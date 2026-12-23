@@ -413,6 +413,9 @@ struct CtrlCoreTests {
         #expect(LiveVoiceCommand.match("Mute control") == .stopLive)
         #expect(LiveVoiceCommand.match("mute ctrl") == .stopLive)
         #expect(LiveVoiceCommand.match("stop listening") == .stopLive)
+        #expect(LiveVoiceCommand.match("Hide control") == .dismissHUD)
+        #expect(LiveVoiceCommand.match("dismiss ctrl") == .dismissHUD)
+        #expect(LiveVoiceCommand.match("clear control") == .dismissHUD)
         // Must not fire inside normal sentences or bare "mute" (which is Tier 0 system audio mute)
         #expect(LiveVoiceCommand.match("mute") == nil)
         #expect(LiveVoiceCommand.match("can you pause control of the window") == nil)
@@ -582,5 +585,165 @@ struct CtrlCoreTests {
         #expect(throws: OpenTarget.LinkError.scheme) {
             _ = try OpenTarget.linkURL("javascript:alert(1)")
         }
+    }
+
+    // MARK: - HUD AnswerDeck, UtteranceQueue & ReplyLogWriter
+
+    @Test("UtteranceQueue coalesces queued follow-up fragments into one merged utterance and clears cleanly")
+    func utteranceQueueCoalescing() {
+        var q = UtteranceQueue()
+        #expect(q.isEmpty)
+        q.enqueue("   ")
+        #expect(q.isEmpty)
+
+        q.enqueue("check my last session")
+        q.enqueue("about the Codex import")
+        #expect(q.count == 2)
+        #expect(q.previewText == "check my last session about the Codex import")
+        #expect(q.drainMerged() == "check my last session about the Codex import")
+        #expect(q.isEmpty)
+        #expect(q.drainMerged() == nil)
+
+        q.enqueue("cancelled follow-up")
+        q.clear()
+        #expect(q.isEmpty)
+    }
+
+    @Test("AnswerDeck isolates per-turn streams, appends additional replies chronologically, and updates scrollToken")
+    func answerDeckIsolationAndAppendFeed() {
+        var deck = AnswerDeck(capacity: 3)
+        let t1 = UUID()
+        let t2 = UUID()
+        let t3 = UUID()
+
+        // Turn 1 streams cleanly
+        deck.appendStreamDelta(turnID: t1, prompt: "First", delta: "Hello ")
+        let tok1 = deck.scrollToken
+        deck.appendStreamDelta(turnID: t1, prompt: "First", delta: "world.")
+        #expect(deck.visibleEntries.count == 1)
+        #expect(deck.latest?.id == t1)
+        #expect(deck.latest?.text == "Hello world.")
+        #expect(deck.latest?.isStreaming == true)
+        #expect(deck.scrollToken != tok1)
+
+        // Turn 2 finishes with a silent UI action (empty finalText) while Turn 1 is still streaming:
+        // MUST NOT clear or partially truncate Turn 1!
+        deck.finishTurn(turnID: t2, prompt: "scroll down", finalText: "")
+        #expect(deck.visibleEntries.count == 1)
+        #expect(deck.latest?.id == t1)
+        #expect(deck.latest?.text == "Hello world.")
+
+        // Turn 1 finishes streaming
+        deck.appendStreamDelta(turnID: t1, prompt: "First", delta: " Done.")
+        deck.finishTurn(turnID: t1, prompt: "First", finalText: "Hello world. Done.")
+        #expect(deck.latest?.text == "Hello world. Done.")
+        #expect(deck.latest?.isStreaming == false)
+
+        // Turn 3 emits a new answer -> appends below Turn 1 so BOTH remain visible in the auto-scrolling feed
+        deck.appendStreamDelta(turnID: t3, prompt: "Second", delta: "Second reply")
+        deck.finishTurn(turnID: t3, prompt: "Second", finalText: "Second reply")
+        #expect(deck.visibleEntries.map(\.id) == [t1, t3])
+        #expect(deck.visibleEntries[0].text == "Hello world. Done.")
+        #expect(deck.visibleEntries[1].text == "Second reply")
+
+        // Capacity trims oldest automatically
+        let t4 = UUID()
+        let t5 = UUID()
+        deck.finishTurn(turnID: t4, prompt: "Third", finalText: "Third reply")
+        deck.finishTurn(turnID: t5, prompt: "Fourth", finalText: "Fourth reply")
+        #expect(deck.visibleEntries.map(\.id) == [t3, t4, t5])
+
+        // Dismiss clears visible feed cleanly while keeping reopen available
+        deck.dismiss()
+        #expect(!deck.isVisible)
+        #expect(deck.hasHistory)
+        deck.reopenLatest()
+        #expect(deck.visibleEntries.map(\.turnID) == [t3, t4, t5])
+    }
+
+    @Test("AnswerDeck splits multi-paragraph replies into staggered reading-paced blocks that expire top-to-bottom")
+    func answerDeckReadingPacedBlockExpiry() {
+        var deck = AnswerDeck(capacity: 10)
+        let t0 = Date(timeIntervalSince1970: 10_000)
+        let turn1 = UUID()
+        let multiPara = """
+        First paragraph with several words to read cleanly.
+
+        Second paragraph explaining the next point clearly.
+
+        Third closing paragraph.
+        """
+        deck.appendStreamDelta(turnID: turn1, prompt: "Explain", delta: "First paragraph")
+        // Streaming entry must never expire mid-stream
+        let prunedMidStream = deck.pruneExpired(at: t0.addingTimeInterval(100))
+        #expect(!prunedMidStream)
+
+        deck.finishTurn(turnID: turn1, prompt: "Explain", finalText: multiPara, now: t0)
+        #expect(deck.visibleEntries.count == 3)
+        let exp0 = deck.visibleEntries[0].expiresAt!
+        let exp1 = deck.visibleEntries[1].expiresAt!
+        let exp2 = deck.visibleEntries[2].expiresAt!
+        #expect(exp0 > t0)
+        #expect(exp1 > exp0)
+        #expect(exp2 > exp1)
+
+        // Hover pauses expiry cleanly by shifting all timestamps forward
+        deck.shiftExpirations(by: 2.0)
+        let prunedWhileHovered = deck.pruneExpired(at: exp0.addingTimeInterval(1.0))
+        #expect(!prunedWhileHovered)
+
+        // After shifted exp0 elapses, ONLY top block glides away while blocks 2 & 3 stay visible
+        let prunedFirst = deck.pruneExpired(at: exp0.addingTimeInterval(2.1))
+        #expect(prunedFirst)
+        #expect(deck.visibleEntries.count == 2)
+        #expect(deck.visibleEntries[0].text.contains("Second paragraph"))
+
+        // After all blocks expire, feed clears cleanly while retaining reopen history
+        let prunedAll = deck.pruneExpired(at: exp2.addingTimeInterval(3.0))
+        #expect(prunedAll)
+        #expect(!deck.isVisible)
+        #expect(deck.hasHistory)
+    }
+
+    @Test("AnswerDeck preserves stable block IDs across split-token paragraph streaming and finishTurn")
+    func answerDeckStableStreamingIDs() {
+        var deck = AnswerDeck(capacity: 10)
+        let turn = UUID()
+        let t0 = Date(timeIntervalSince1970: 20_000)
+
+        deck.appendStreamDelta(turnID: turn, prompt: "Test", delta: "First para", now: t0)
+        deck.appendStreamDelta(turnID: turn, prompt: "Test", delta: "\n", now: t0)
+        deck.appendStreamDelta(turnID: turn, prompt: "Test", delta: "\n", now: t0)
+        deck.appendStreamDelta(turnID: turn, prompt: "Test", delta: "Second para", now: t0)
+        #expect(deck.visibleEntries.count == 2)
+        let streamedIDs = deck.visibleEntries.map(\.id)
+        #expect(streamedIDs[0] != streamedIDs[1])
+        #expect(deck.visibleEntries[0].text == "First para")
+        #expect(deck.visibleEntries[1].text == "Second para")
+
+        // finishTurn MUST preserve the exact same block IDs so SwiftUI triggers zero re-insertion transition!
+        deck.finishTurn(turnID: turn, prompt: "Test", finalText: "First para\n\nSecond para", now: t0)
+        #expect(deck.visibleEntries.map(\.id) == streamedIDs)
+        #expect(deck.visibleEntries.allSatisfy { !$0.isStreaming && $0.expiresAt != nil })
+    }
+
+    @Test("ReplyLogWriter durably appends formatted markdown entries to disk")
+    func replyLogWriterAppendsMarkdown() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-replies-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("replies.md")
+        let writer = ReplyLogWriter(fileURL: fileURL, enabled: true)
+
+        try writer.append(prompt: "What was our last session?", reply: "You worked on sfnx.")
+        try writer.append(prompt: "Second question", reply: "Here is reply two.")
+        // Empty reply is ignored
+        try writer.append(prompt: "scroll down", reply: "   ")
+
+        let contents = try String(contentsOf: fileURL, encoding: .utf8)
+        #expect(contents.contains("What was our last session?"))
+        #expect(contents.contains("You worked on sfnx."))
+        #expect(contents.contains("Second question"))
+        #expect(contents.contains("Here is reply two."))
+        #expect(!contents.contains("scroll down"))
     }
 }
