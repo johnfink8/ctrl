@@ -116,7 +116,7 @@ struct CtrlCLI {
             profileText: sessionProfile,
             ttsEnabled: config.ttsEnabled
         ).systemMessage
-        let opts = ChatRequestOptions(model: modelID, enableThinking: thinking, maxTokens: 64, temperature: 0.0, timeoutSeconds: 20)
+        let opts = ChatRequestOptions(model: modelID, enableThinking: thinking, maxTokens: 64, timeoutSeconds: 20)
 
         print("\n=== Live Prefix KV-Cache Probe (model=\(modelID), enable_thinking=\(thinking)) ===")
         let turn1Messages: [ChatMessage] = [sysMsg, .userText(ThreadSession.warmupPrompt(ttsEnabled: config.ttsEnabled))]

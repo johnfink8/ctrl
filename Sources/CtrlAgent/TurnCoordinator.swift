@@ -1381,7 +1381,6 @@ public actor TurnCoordinator {
             model: config.modelID,
             enableThinking: false,
             maxTokens: 2048,
-            temperature: 0.0,
             timeoutSeconds: config.visionTimeoutSeconds
         )
         var resp = try await collectStream(messages: reflectionMessages, options: opts, onEvent: nil)
@@ -1568,7 +1567,6 @@ public actor TurnCoordinator {
                 model: config.modelID,
                 enableThinking: warmThink,
                 maxTokens: warmThink ? 96 : 32,
-                temperature: 0.0,
                 timeoutSeconds: config.actionTimeoutSeconds
             )
             let warmResp = try await collectStream(messages: seedMessages, options: warmOpts, onEvent: nil)
@@ -1776,7 +1774,6 @@ public actor TurnCoordinator {
             model: config.modelID,
             enableThinking: warmThink,
             maxTokens: warmThink ? 96 : 32,
-            temperature: 0.0,
             timeoutSeconds: config.actionTimeoutSeconds
         )
         let resp = try await collectStream(messages: seedMessages, options: opts, onEvent: nil)
@@ -2201,7 +2198,6 @@ public actor TurnCoordinator {
                 model: config.modelID,
                 enableThinking: shouldThink,
                 maxTokens: shouldThink ? 4096 : 2048,
-                temperature: 0.0,
                 timeoutSeconds: (shouldThink || isVisionTurn) ? config.visionTimeoutSeconds : config.actionTimeoutSeconds
             )
             lastStepHadFailure = false

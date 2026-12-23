@@ -61,7 +61,7 @@ struct CtrlInferenceTests {
         let root = try #require(decoded.objectValue)
         #expect(root["chat_template_kwargs"] == .object(["enable_thinking": .bool(false)]))
         #expect(root["stream_options"] == .object(["include_usage": .bool(true)]))
-        #expect(root["temperature"]?.coercedDouble == 0.0)
+        #expect(root["temperature"] == nil)
     }
 
     @Test("SfnxClient streams tool calls, coerces stringified booleans, and parses cached_tokens")
