@@ -80,9 +80,13 @@ final class AmbientHUDManager {
     func update(for state: HUDState) {
         switch state {
         case .idle:
-            hide()
+            if controller.isLiveListening {
+                show(view: AnyView(LiveArmedPillView(controller: controller)), width: 158, height: 30, dismissOnClickAway: false)
+            } else {
+                hide()
+            }
         case .listening, .acting, .error:
-            show(view: AnyView(EdgePillView(controller: controller)), width: 380, height: 42, dismissOnClickAway: false)
+            show(view: AnyView(EdgePillView(controller: controller)), width: 410, height: 42, dismissOnClickAway: false)
         case .answer:
             show(view: AnyView(AnswerCardView(controller: controller)), width: 480, height: 240, dismissOnClickAway: true)
         case .confirming:
@@ -146,6 +150,42 @@ final class AmbientHUDManager {
 
 // MARK: - Ambient SwiftUI Views (Zero Vibeslop)
 
+struct LiveArmedPillView: View {
+    let controller: AppController
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(Color.green)
+                .frame(width: 7, height: 7)
+            Text("Live")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary)
+            Spacer(minLength: 2)
+            Button("Stop") {
+                controller.stopLiveListening()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .help("Stop Live Listening (or press Esc twice)")
+            Button {
+                controller.onOpenSettings?()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Open ctrl Settings")
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(.green.opacity(0.35), lineWidth: 0.75))
+    }
+}
+
 struct EdgePillView: View {
     let controller: AppController
 
@@ -162,6 +202,14 @@ struct EdgePillView: View {
                     .lineLimit(1)
                     .truncationMode(.head)
                     .foregroundStyle(.primary)
+                if liveMode {
+                    Spacer(minLength: 4)
+                    Button("Stop") {
+                        controller.stopLiveListening()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
             case .acting(let status):
                 ProgressView()
                     .controlSize(.small)
@@ -320,12 +368,21 @@ final class CommandBarManager {
         }
 
         let root = CommandBarView(
+            isLiveListening: controller.isLiveListening,
             onSubmit: { [weak self] text in
                 self?.hide()
                 self?.controller.submitUserRequest(text)
             },
             onCancel: { [weak self] in
                 self?.hide()
+            },
+            onStopLive: { [weak self] in
+                self?.controller.stopLiveListening()
+                self?.hide()
+            },
+            onOpenSettings: { [weak self] in
+                self?.hide()
+                self?.controller.onOpenSettings?()
             }
         )
         p.contentView = NSHostingView(rootView: root)
@@ -342,8 +399,11 @@ final class CommandBarManager {
 struct CommandBarView: View {
     @State private var query = ""
     @FocusState private var focused: Bool
+    let isLiveListening: Bool
     let onSubmit: (String) -> Void
     let onCancel: () -> Void
+    let onStopLive: () -> Void
+    let onOpenSettings: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
@@ -369,6 +429,23 @@ struct CommandBarView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+            } else {
+                if isLiveListening {
+                    Button("Stop Live") {
+                        onStopLive()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Button {
+                    onOpenSettings()
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Open ctrl Settings")
             }
         }
         .padding(.horizontal, 16)

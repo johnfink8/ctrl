@@ -34,6 +34,9 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         controller.onStatusGlyphAccentChanged = { [weak self] active in
             self?.updateStatusGlyph(active: active)
         }
+        controller.onOpenSettings = { [weak self] in
+            self?.handleSettings()
+        }
 
         controller.start()
         refreshMenuState()

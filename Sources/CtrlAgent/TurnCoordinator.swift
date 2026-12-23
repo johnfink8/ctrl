@@ -228,9 +228,9 @@ public struct AgentLimits: Sendable {
     public var maxRepeatedIdenticalCalls: Int
 
     public init(
-        maxSteps: Int = 8,
-        maxToolCalls: Int = 20,
-        wallClockTimeoutSeconds: TimeInterval = 60,
+        maxSteps: Int = 40,
+        maxToolCalls: Int = 80,
+        wallClockTimeoutSeconds: TimeInterval = 180,
         maxRepeatedIdenticalCalls: Int = 3
     ) {
         self.maxSteps = maxSteps

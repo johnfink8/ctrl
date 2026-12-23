@@ -85,6 +85,7 @@ final class AppController {
     var onHUDStateChanged: ((HUDState) -> Void)?
     var onCommandBarToggle: (() -> Void)?
     var onStatusGlyphAccentChanged: ((Bool) -> Void)?
+    var onOpenSettings: (() -> Void)?
 
     init() {
         let initialConfig = configStore.load()
@@ -244,6 +245,17 @@ final class AppController {
     func submitUserRequest(_ rawText: String) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+
+        // Instant local voice recourse: stop Live Listening without a model round-trip.
+        let normalized = text.lowercased()
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        if isLiveListening && Self.isStopListeningPhrase(normalized) {
+            stopLiveListening()
+            setHUD(.acting(status: "Live listening off"))
+            scheduleAutoDismiss(after: 1.2)
+            return
+        }
+
         guard let coord = coordinator else {
             setHUD(.error("Agent not initialized (check prompts/system.md and DB)."))
             return
@@ -393,6 +405,7 @@ final class AppController {
         }
         do {
             try mic.start()
+            onHUDStateChanged?(hudState)
         } catch {
             isLiveListening = false
             onStatusGlyphAccentChanged?(false)
@@ -402,9 +415,14 @@ final class AppController {
     }
 
     func stopLiveListening() {
-        guard isLiveListening else { return }
+        let wasLive = isLiveListening
         isLiveListening = false
         liveSessionStarted = false
+        if config.liveVADEnabled {
+            config.liveVADEnabled = false
+            try? configStore.save(config)
+        }
+        guard wasLive else { return }
         streamingSTT?.cancel()
         streamingSTT = nil
         if !pttActive {
@@ -413,6 +431,8 @@ final class AppController {
         }
         if case .listening = hudState {
             setHUD(.idle)
+        } else {
+            onHUDStateChanged?(hudState)
         }
     }
 
@@ -734,12 +754,14 @@ final class AppController {
         inputMonitor.onKillSwitch = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let wasLive = self.isLiveListening
+                self.stopLiveListening()
                 self.cancelVoiceCapture()
                 if let coord = self.coordinator {
                     await coord.cancelCurrentTurn(reason: "Esc Esc kill switch")
                 }
-                self.setHUD(.acting(status: "Stopped (Esc Esc)"))
-                self.scheduleAutoDismiss(after: 1.0)
+                self.setHUD(.acting(status: wasLive ? "Live listening off (Esc Esc)" : "Stopped (Esc Esc)"))
+                self.scheduleAutoDismiss(after: 1.2)
             }
         }
         inputMonitor.onUserTakeover = { [weak self] in
@@ -764,6 +786,22 @@ final class AppController {
             guard !Task.isCancelled else { return }
             self?.setHUD(.idle)
         }
+    }
+
+    private static func isStopListeningPhrase(_ normalized: String) -> Bool {
+        let phrases: Set<String> = [
+            "stop listening",
+            "pause listening",
+            "stop live listening",
+            "stop live mode",
+            "turn off live listening",
+            "turn off live mode",
+            "disable live mode",
+            "mute ctrl",
+            "mute control",
+            "go quiet",
+        ]
+        return phrases.contains(normalized)
     }
 
     private static func friendlyToolStatus(_ name: String) -> String {
