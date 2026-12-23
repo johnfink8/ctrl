@@ -249,6 +249,28 @@ public enum ToolRegistry {
             ]
         ),
         ToolDefinition(
+            name: "run_command",
+            description: "Execute a local macOS shell command directly via `/bin/zsh -c` (e.g. `git status`, `git log`, `ls`, `rg`, `swift test`, scripts, or CLI tools) and return its exit code, stdout, and stderr. Prefer `run_command` over typing into Terminal/Ghostty whenever you need CLI execution or output. NEVER use `run_command` to launch/focus macOS apps (`open -a ...`) or open web links (`open https://...`) — ALWAYS use `open_app` and `open_url` for those.",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "command": [
+                        "type": "string",
+                        "description": "Shell command line to run with `/bin/zsh -c`.",
+                    ],
+                    "cwd": [
+                        "type": "string",
+                        "description": "Optional working directory (supports `~`, e.g. \"~/projects/ctrl\"). Defaults to home directory.",
+                    ],
+                    "timeout_seconds": [
+                        "type": "integer",
+                        "description": "Optional wall-clock timeout in seconds (1..120, default 30).",
+                    ],
+                ],
+                "required": ["command"],
+            ]
+        ),
+        ToolDefinition(
             name: "clipboard",
             description: "Read (`action=\"read\"`) or write (`action=\"write\"` with `text`) plain text on the macOS clipboard.",
             parameters: [

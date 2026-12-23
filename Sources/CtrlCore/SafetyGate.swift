@@ -212,9 +212,86 @@ public enum SafetyGate {
                 recentObservedURLs: ctx.recentObservedURLs
             )
 
+        // 4. Hard-refuse catastrophic shell commands, Keychain/vault dumps, and clipboard exfiltration via CLI.
+        case "run_command":
+            guard let rawCmd = try? ctx.arguments.optionalString("command") else { return .allow }
+            return evaluateRunCommand(
+                rawCmd,
+                recentClipboardText: ctx.recentClipboardText,
+                excludedBundleIDs: ctx.excludedBundleIDs
+            )
+
         default:
             return .allow
         }
+    }
+
+    private static func evaluateRunCommand(
+        _ rawCommand: String,
+        recentClipboardText: String?,
+        excludedBundleIDs: [String]
+    ) -> SafetyDecision {
+        let lower = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return .allow }
+
+        // Block macOS session/power destruction commands.
+        let sessionPatterns: [(pattern: String, label: String)] = [
+            ("(^|[;&|\\s])(sudo\\s+)?(shutdown|reboot|halt|poweroff)(\\s|$)", "system shutdown/reboot"),
+            ("(^|[;&|\\s])pmset\\s+sleepnow(\\s|$)", "system sleep/lock"),
+            ("(^|[;&|\\s])diskutil\\s+erase(disk|volume)(\\s|$)", "disk erase"),
+            ("(^|[;&|\\s])dd\\s+[^;&|]*\\bof=/dev/(r?disk|nvme)", "raw disk overwrite"),
+            ("(^|[;&|\\s])rm\\s+[^;&|]*-[a-z]*r[a-z]*f[^;&|]*\\s+(/|~|\\$home|/users)(/\\*?)?(\\s|$|[;&|])", "destructive recursive delete of root/home"),
+            ("(^|[;&|\\s])rm\\s+[^;&|]*-[a-z]*f[a-z]*r[^;&|]*\\s+(/|~|\\$home|/users)(/\\*?)?(\\s|$|[;&|])", "destructive recursive delete of root/home"),
+        ]
+        for rule in sessionPatterns {
+            if let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]),
+               regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil {
+                return .hardDeny(risk: .systemSession, reason: "Refused dangerous shell command (\(rule.label)).")
+            }
+        }
+
+        // Block Keychain password extraction & Excluded App vaults.
+        let vaultPatterns = [
+            "security\\s+(find-generic-password|find-internet-password|dump-keychain|export)",
+        ]
+        for pat in vaultPatterns {
+            if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+               regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil {
+                return .hardDeny(risk: .excludedApp, reason: "Refused shell command attempting to read macOS Keychain credentials.")
+            }
+        }
+        let genericBundleSegments: Set<String> = [
+            "com", "org", "net", "io", "app", "apple", "desktop", "mac", "macos", "client", "helper", "pro", "inc", "co",
+        ]
+        for bid in excludedBundleIDs {
+            let bLower = bid.lowercased()
+            if lower.contains(bLower) {
+                return .hardDeny(risk: .excludedApp, reason: "Refused shell command referencing Excluded App '\(bid)'.")
+            }
+            let segments = bLower.split(separator: ".").map(String.init)
+            for seg in segments where seg.count >= 4 && !genericBundleSegments.contains(seg) {
+                let compact = seg.replacingOccurrences(of: "-", with: "")
+                if lower.contains(seg) || (compact.count >= 4 && lower.contains(compact)) {
+                    return .hardDeny(risk: .excludedApp, reason: "Refused shell command referencing Excluded App '\(bid)' ('\(seg)').")
+                }
+            }
+        }
+
+        // Block clipboard secret exfiltration via network CLIs (curl/wget/nc/scp/http).
+        if let clip = recentClipboardText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           clip.count >= 8 {
+            let hasNetCLI = ["curl ", "wget ", "nc ", "ncat ", "scp ", "rsync ", "ssh ", "http://", "https://"]
+                .contains { lower.contains($0) }
+            if hasNetCLI {
+                let clipLower = clip.lowercased()
+                let isClipURL = (try? OpenTarget.linkURL(clip)) != nil
+                if !isClipURL && lower.contains(clipLower) {
+                    return .hardDeny(risk: .urlExfiltration, reason: "Refused network shell command embedding recently read clipboard text.")
+                }
+            }
+        }
+
+        return .allow
     }
 
     private static func evaluateOpenURL(

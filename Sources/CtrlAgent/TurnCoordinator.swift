@@ -142,6 +142,7 @@ public protocol DesktopEnvironment: Sendable {
     func openApp(_ name: String) async -> ToolExecutionResult
     func openURL(_ url: String) async -> ToolExecutionResult
     func queryApp(_ app: String) async -> AppQueryResult
+    func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int) async -> CommandRunResult
     func readClipboard() async -> ToolExecutionResult
     func setClipboard(_ text: String) async -> ToolExecutionResult
     func scrollAtPointer(dyPx: Int) async -> ToolExecutionResult
@@ -211,6 +212,9 @@ public extension DesktopEnvironment {
     func listWindows(appName: String?, excludedBundleIDs: [String]) async -> [WindowInfo] { [] }
     func focusWindow(appName: String, titleContains: String) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "window_unavailable", detail: "Window focus unavailable in this environment.", via: "none")
+    }
+    func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int) async -> CommandRunResult {
+        CommandRunResult(ok: false, exitCode: -1, error: "Command execution unavailable in this environment.")
     }
 }
 
@@ -681,6 +685,9 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
     public func openApp(_ name: String) -> ToolExecutionResult { executor.openApp(name) }
     public func openURL(_ url: String) -> ToolExecutionResult { executor.openURL(url) }
     public func queryApp(_ app: String) -> AppQueryResult { AppQuery.query(app: app) }
+    public func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int) async -> CommandRunResult {
+        await CommandRunner.run(command: command, cwd: cwd, timeoutSeconds: timeoutSeconds, dryRun: executor.dryRun)
+    }
     public func readClipboard() -> ToolExecutionResult { executor.readClipboard() }
     public func setClipboard(_ text: String) -> ToolExecutionResult { executor.setClipboard(text) }
 
@@ -2699,6 +2706,40 @@ public actor TurnCoordinator {
                     json: payload,
                     readSensitive: sensitive,
                     readUntrustedScreen: res.ok,
+                    observedURLs: urls
+                )
+
+            case "run_command":
+                let command = try call.arguments.requireString("command")
+                let cwd = try call.arguments.optionalString("cwd")
+                let timeout = min(max((try call.arguments.optionalInt("timeout_seconds")) ?? CommandRunner.defaultTimeoutSeconds, CommandRunner.minTimeoutSeconds), CommandRunner.maxTimeoutSeconds)
+                let res = await environment.runCommand(command, cwd: cwd, timeoutSeconds: timeout)
+                var obj: [String: JSONValue] = [
+                    "ok": .bool(res.ok),
+                    "exit_code": .int(res.exitCode),
+                    "cwd": .string(res.cwd),
+                    "stdout": .string(res.stdout),
+                    "stderr": .string(res.stderr),
+                    "duration_ms": .double(res.durationMs),
+                ]
+                if res.stdoutTruncated { obj["stdout_truncated"] = .bool(true) }
+                if res.stderrTruncated { obj["stderr_truncated"] = .bool(true) }
+                if res.timedOut { obj["timed_out"] = .bool(true) }
+                if res.cancelled { obj["cancelled"] = .bool(true) }
+                if let err = res.error { obj["error"] = .string(err) }
+                let combinedOutput = res.stdout + "\n" + res.stderr
+                let urls = combinedOutput.contains("://") ? SafetyGate.extractURLs(from: combinedOutput) : []
+                let summary: String
+                if let err = res.error {
+                    summary = err
+                } else {
+                    summary = "Exit 0 in \(Int(res.durationMs))ms (\(res.stdout.count)B stdout)"
+                }
+                return DispatchOutcome(
+                    ok: res.ok,
+                    detail: summary,
+                    json: encodeToolJSON(obj),
+                    readUntrustedScreen: !res.stdout.isEmpty || !res.stderr.isEmpty,
                     observedURLs: urls
                 )
 

@@ -161,6 +161,11 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
         return AppQueryResult(ok: true, app: app, output: "Active tab: Docs — https://example.com/docs")
     }
 
+    public func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int) async -> CommandRunResult {
+        executedActions.append("run_command:\(command)")
+        return CommandRunResult(ok: true, exitCode: 0, stdout: "ok", cwd: cwd ?? NSHomeDirectory())
+    }
+
     public func readClipboard() -> ToolExecutionResult {
         ToolExecutionResult(ok: true, detail: "Read clipboard", via: "fixture", data: ["text": clipboardText])
     }
