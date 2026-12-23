@@ -956,4 +956,23 @@ struct CtrlCoreTests {
         #expect(Tier0Matcher.match("stop speaking") == .cancel)
         #expect(Tier0Matcher.match("quiet") == .cancel)
     }
+
+    @Test("LocalEOSDetector scales speech threshold when macOS VPIO is active to reject distant room audio")
+    func localEOSVPIOGainScaling() {
+        var eos = LocalEOSDetector(sensitivity: 0.5, silenceTimeoutMs: 600)
+        eos.vpioActive = true
+
+        // Distant TV / side-phone boosted by VPIO (~0.015 RMS) must NOT trigger onset
+        for step in 0..<20 {
+            let ev = eos.feed(rms: 0.015, at: Double(step) * 0.04)
+            #expect(ev == .none)
+        }
+        #expect(eos.phase == .idle)
+
+        // Close user speech under VPIO (~0.07 RMS) triggers cleanly on 2nd frame
+        let f1 = eos.feed(rms: 0.068, at: 1.00)
+        let f2 = eos.feed(rms: 0.074, at: 1.04)
+        #expect(f1 == .none)
+        #expect(f2 == .speechStarted)
+    }
 }

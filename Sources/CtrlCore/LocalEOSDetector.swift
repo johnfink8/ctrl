@@ -29,6 +29,11 @@ public struct LocalEOSDetector: Sendable {
     public var minSpeechDurationSeconds: Double
     public var maxUtteranceSeconds: Double
     public var onsetFramesRequired: Int
+    /// Set `true` when macOS Voice Processing IO (AEC) is active on the mic input.
+    /// VPIO applies an internal ~6.5× voice-stage gain (~0.06–0.12 RMS for close speech vs
+    /// ~0.01–0.02 on raw mic), so thresholds scale proportionally to keep distant TV / phone
+    /// audio rejected while preserving normal close-speech sensitivity.
+    public var vpioActive: Bool = false
 
     public private(set) var phase: Phase = .idle
     public private(set) var noiseFloorRMS: Double = 0.0012
@@ -54,11 +59,13 @@ public struct LocalEOSDetector: Sendable {
     }
 
     /// Speech threshold derived from adaptive noise floor + sensitivity.
-    /// Calibrated against real macOS microphone RMS levels (ambient floor ~0.0005–0.0015, speech ~0.008–0.03).
+    /// Calibrated against real macOS microphone RMS levels (raw ambient ~0.0005, raw speech ~0.008–0.03;
+    /// with VPIO AEC enabled, voice output is ~6.5× hotter at ~0.05–0.12 RMS).
     /// Higher sensitivity (1.0) lowers the required margin above noise floor; lower (0.1) raises it.
     public var speechThresholdRMS: Double {
+        let gainScale = vpioActive ? 6.5 : 1.0
         let marginMultiplier = 4.2 - (sensitivity * 2.0) // 0.5 -> 3.2x noise floor; 1.0 -> 2.2x; 0.1 -> 4.0x
-        let absoluteMin = 0.0055 - (sensitivity * 0.0040) // 0.5 -> 0.0035; 1.0 -> 0.0015; 0.1 -> 0.0051
+        let absoluteMin = (0.0055 - (sensitivity * 0.0040)) * gainScale // raw: 0.0035 at 0.5; VPIO: 0.02275 at 0.5
         return max(noiseFloorRMS * marginMultiplier, absoluteMin)
     }
 

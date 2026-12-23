@@ -141,9 +141,6 @@ final class AppController {
         wireInputMonitor()
         speaker.onSpeakingStateChanged = { [weak self] speaking in
             guard let self else { return }
-            // Keep VPIO hardware AEC un-bypassed ONLY while ctrl is actively speaking so idle mic
-            // capture retains natural unboosted gain and rejects distant TV/phone audio.
-            self.mic.setVoiceProcessingBypassed(!speaking)
             self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening || speaking)
         }
         speaker.onStatusChanged = { [weak self] status in
@@ -811,6 +808,7 @@ final class AppController {
         }
 
         bargeInDetector.reset()
+        eosDetector.vpioActive = mic.voiceProcessingActive
         if preRoll.maxChunks != 20 {
             preRoll = AudioPreRollBuffer(maxChunks: 20)
         }
