@@ -4,6 +4,7 @@ import CtrlAgent
 import CtrlCore
 import CtrlInference
 import CtrlSystem
+import Darwin
 import Foundation
 
 @main
@@ -27,7 +28,7 @@ struct CtrlCLI {
             case "ask":
                 try await runAsk(rest)
             case "trace":
-                try runTrace(rest)
+                try await runTrace(rest)
             case "eval":
                 try await runEval(rest)
             case "-h", "--help", "help":
@@ -51,22 +52,23 @@ struct CtrlCLI {
           ctrl probe [--url <base>] [--model <id>] [--thinking]
           ctrl ax    [--app <name>] [--limit <n>] [--json]
           ctrl snap  [--scope window|display] [--app <name>] [--max-edge <px>] [--out <file.jpg>]
-          ctrl ask   [--dry-run | --live] [--url <base>] [--model <id>] [--no-ax] "<prompt>"
-          ctrl trace list [--limit <n>] | show <trace_id>
-          ctrl eval  [--url <base>] [--model <id>]
+          ctrl ask   [--dry-run | --live] [--url <base>] [--model <id>] [--no-ax] [--] "<prompt>"
+          ctrl trace list [--limit <n>] | show <trace_id> | replay <trace_id> [--url <base>] [--model <id>]
+          ctrl eval  [--url <base>] [--model <id>] [<suite.json>]
         """)
     }
 
     // MARK: - ctrl probe
 
     static func runProbe(_ args: [String]) async throws {
+        let parsed = try ParsedCLIArgs.parse(args, booleanFlags: ["--thinking"], valueFlags: ["--url", "--model"])
         let config = CtrlConfigStore().load()
-        let urlString = optionValue("--url", in: args) ?? config.serverBaseURL.absoluteString
+        let urlString = parsed.option("--url") ?? config.serverBaseURL.absoluteString
         guard let baseURL = URL(string: urlString) else {
             throw InferenceError.invalidURL(urlString)
         }
-        let requestedModel = optionValue("--model", in: args)
-        let thinking = args.contains("--thinking")
+        let requestedModel = parsed.option("--model")
+        let thinking = parsed.hasFlag("--thinking")
 
         print("=== macOS Permissions ===")
         print("  Accessibility:    \(AXPermission.trusted ? "GRANTED" : "MISSING")")
@@ -100,7 +102,6 @@ struct CtrlCLI {
 
         let systemPrompt = try PromptLoader.load("system.md")
         let probeTools = ToolRegistry.tier1Tools
-
         let sessionProfile = """
         User profile:
         - Preferred terminal: Ghostty
@@ -111,10 +112,7 @@ struct CtrlCLI {
         let opts = ChatRequestOptions(model: modelID, enableThinking: thinking, maxTokens: 64, temperature: 0.0, timeoutSeconds: 20)
 
         print("\n=== Live Prefix KV-Cache Probe (model=\(modelID), enable_thinking=\(thinking)) ===")
-        let turn1Messages: [ChatMessage] = [
-            sysMsg,
-            .userText(ThreadSession.warmupPrompt),
-        ]
+        let turn1Messages: [ChatMessage] = [sysMsg, .userText(ThreadSession.warmupPrompt)]
         let r1 = try await client.chat(messages: turn1Messages, tools: probeTools, options: opts)
         printTurn("Turn 1 (cold root)", r1)
 
@@ -124,11 +122,6 @@ struct CtrlCLI {
         ]
         let r2 = try await client.chat(messages: turn2Messages, tools: probeTools, options: opts)
         printTurn("Turn 2 (warm ext) ", r2)
-
-        CtrlLogger.shared.info(
-            "probe",
-            "model=\(modelID) t1_ttft=\(r1.ttftMs ?? -1)ms t2_ttft=\(r2.ttftMs ?? -1)ms t2_cached=\(r2.usage.cachedTokens)/\(r2.usage.promptTokens)"
-        )
     }
 
     private static func printTurn(_ label: String, _ r: ChatResponse) {
@@ -143,13 +136,14 @@ struct CtrlCLI {
     // MARK: - ctrl ax
 
     static func runAX(_ args: [String]) throws {
+        let parsed = try ParsedCLIArgs.parse(args, booleanFlags: ["--json"], valueFlags: ["--app", "--limit"])
         guard AXPermission.trusted else {
             fputs("ERROR: Accessibility permission not granted. Enable your terminal or Ctrl.app in System Settings > Privacy & Security > Accessibility.\n", stderr)
             exit(1)
         }
-        let appName = optionValue("--app", in: args)
-        let limit = optionValue("--limit", in: args).flatMap(Int.init) ?? ElementOrdering.defaultLimit
-        let asJSON = args.contains("--json")
+        let appName = parsed.option("--app")
+        let limit = ParsedCLIArgs.clampedLimit(parsed.option("--limit"), default: ElementOrdering.defaultLimit, min: 1, max: 150)
+        let asJSON = parsed.hasFlag("--json")
 
         let targetApp: NSRunningApplication?
         if let appName {
@@ -178,13 +172,8 @@ struct CtrlCLI {
                 let elements: [AXElementInfo]
             }
             let payload = AXJSONOut(
-                appName: snap.appName,
-                bundleID: snap.bundleID,
-                pid: snap.pid,
-                hash: snap.hash,
-                truncated: snap.truncated,
-                captureMs: snap.captureMs,
-                elements: snap.elements
+                appName: snap.appName, bundleID: snap.bundleID, pid: snap.pid,
+                hash: snap.hash, truncated: snap.truncated, captureMs: snap.captureMs, elements: snap.elements
             )
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -192,11 +181,8 @@ struct CtrlCLI {
             print(String(decoding: data, as: UTF8.self))
         } else {
             print(ElementOrdering.formatPromptTable(
-                tableID: "e1",
-                appName: snap.appName,
-                bundleID: snap.bundleID,
-                elements: snap.elements,
-                truncated: snap.truncated
+                tableID: "e1", appName: snap.appName, bundleID: snap.bundleID,
+                elements: snap.elements, truncated: snap.truncated
             ))
             print("\n[hash=\(snap.hash) pid=\(snap.pid) capture=\(snap.captureMs)ms]")
         }
@@ -205,10 +191,11 @@ struct CtrlCLI {
     // MARK: - ctrl snap
 
     static func runSnap(_ args: [String]) async throws {
-        let scopeName = optionValue("--scope", in: args) ?? "window"
-        let appName = optionValue("--app", in: args)
-        let maxEdge = optionValue("--max-edge", in: args).flatMap(Int.init) ?? 1280
-        let outPath = optionValue("--out", in: args)
+        let parsed = try ParsedCLIArgs.parse(args, booleanFlags: [], valueFlags: ["--scope", "--app", "--max-edge", "--out"])
+        let scopeName = parsed.option("--scope") ?? "window"
+        let appName = parsed.option("--app")
+        let maxEdge = ParsedCLIArgs.clampedLimit(parsed.option("--max-edge"), default: 1280, min: 128, max: 4096)
+        let outPath = parsed.option("--out")
 
         let scope: CaptureScope
         if let appName {
@@ -241,20 +228,24 @@ struct CtrlCLI {
     // MARK: - ctrl ask
 
     static func runAsk(_ args: [String]) async throws {
+        let parsed = try ParsedCLIArgs.parse(
+            args,
+            booleanFlags: ["--dry-run", "--live", "--no-ax"],
+            valueFlags: ["--url", "--model"]
+        )
         var config = CtrlConfigStore().load()
-        if let rawURL = optionValue("--url", in: args) {
+        if let rawURL = parsed.option("--url") {
             guard let u = URL(string: rawURL) else { throw InferenceError.invalidURL(rawURL) }
             config.serverBaseURL = u
         }
-        if let model = optionValue("--model", in: args) {
+        if let model = parsed.option("--model") {
             config.modelID = model
         }
-        let live = args.contains("--live")
+        let live = parsed.hasFlag("--live") && !parsed.hasFlag("--dry-run")
         let dryRun = !live
-        let captureAX = !args.contains("--no-ax")
+        let captureAX = !parsed.hasFlag("--no-ax")
 
-        let promptWords = positionalArgs(in: args, valueFlags: ["--url", "--model"])
-        let userText = promptWords.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let userText = parsed.positionals.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !userText.isEmpty else {
             fputs("ERROR: ctrl ask requires a prompt string.\n", stderr)
             exit(2)
@@ -273,16 +264,36 @@ struct CtrlCLI {
             inventory: SystemInventory.capture()
         )
 
+        // Wire Esc Esc killswitch in live mode (listen-only tap when Accessibility/Input Monitoring granted).
+        let inputTap = UserInputTap()
+        if live {
+            inputTap.agentBusy = { true }
+            inputTap.onDecision = { decision, _ in
+                if decision == .killAll {
+                    Task { await coordinator.cancelCurrentTurn(reason: "Esc Esc kill switch") }
+                }
+            }
+            _ = inputTap.start()
+        }
+        defer { inputTap.stop() }
+
         let result = await coordinator.runTurn(
             userText: userText,
             captureAX: captureAX,
             confirmationHandler: { summary, risk, source in
-                if dryRun {
-                    return .deferred
+                if dryRun { return .deferred }
+                guard isatty(STDIN_FILENO) == 1 else {
+                    fputs("\n[DENIED] Non-interactive stdin cannot confirm risky action: \(summary)\n", stderr)
+                    return .denied(reason: "non-interactive stdin")
                 }
-                fputs("\n[CONFIRMATION REQUIRED (\(source) / \(risk.rawValue))]: \(summary)\nAllow? [y/N]: ", stderr)
+                if InjectedInput.shared.posting {
+                    return .denied(reason: "synthetic input in flight")
+                }
+                // Flush any buffered keystrokes so previously typed text can never auto-approve!
+                tcflush(STDIN_FILENO, TCIFLUSH)
+                fputs("\n[CONFIRMATION REQUIRED (\(source) / \(risk.rawValue))]: \(summary)\nType 'allow' to approve (anything else cancels): ", stderr)
                 if let line = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                   line == "y" || line == "yes" {
+                   line == "allow" {
                     return .approved
                 }
                 return .denied(reason: "User declined in CLI")
@@ -315,12 +326,15 @@ struct CtrlCLI {
 
     // MARK: - ctrl trace
 
-    static func runTrace(_ args: [String]) throws {
+    static func runTrace(_ args: [String]) async throws {
         let store = try CtrlStore()
         let sub = args.first ?? "list"
+        let subRest = Array(args.dropFirst())
+
         switch sub {
         case "list":
-            let limit = optionValue("--limit", in: args).flatMap(Int.init) ?? 20
+            let parsed = try ParsedCLIArgs.parse(subRest, booleanFlags: [], valueFlags: ["--limit"])
+            let limit = ParsedCLIArgs.clampedLimit(parsed.option("--limit"), default: 20, min: 1, max: 500)
             let traces = try store.listTraces(limit: limit)
             if traces.isEmpty {
                 print("No traces recorded yet.")
@@ -330,21 +344,57 @@ struct CtrlCLI {
                 let ttft = t.ttftMs.map { String(format: "%.0fms", $0) } ?? "-"
                 print("\(t.id)  [\(t.status)]  ttft=\(ttft)  total=\(String(format: "%.0fms", t.totalMs))  tools=\(t.toolCallsCount)  cached=\(t.cachedTokens)/\(t.promptTokens)  \"\(t.userText.prefix(60))\"")
             }
+
         case "show":
-            guard args.count >= 2 else {
+            guard let id = subRest.first else {
                 fputs("USAGE: ctrl trace show <trace_id>\n", stderr)
                 exit(2)
             }
-            guard let t = try store.loadTrace(id: args[1]) else {
-                fputs("Trace '\(args[1])' not found.\n", stderr)
+            guard let t = try store.loadTrace(id: id) else {
+                fputs("Trace '\(id)' not found.\n", stderr)
                 exit(1)
             }
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             let data = try enc.encode(t)
             print(String(decoding: data, as: UTF8.self))
+
+        case "replay":
+            let parsed = try ParsedCLIArgs.parse(subRest, booleanFlags: [], valueFlags: ["--url", "--model"])
+            guard let id = parsed.positionals.first else {
+                fputs("USAGE: ctrl trace replay <trace_id> [--url <base>] [--model <id>]\n", stderr)
+                exit(2)
+            }
+            guard let orig = try store.loadTrace(id: id) else {
+                fputs("Trace '\(id)' not found.\n", stderr)
+                exit(1)
+            }
+            var config = CtrlConfigStore().load()
+            if let rawURL = parsed.option("--url") {
+                guard let u = URL(string: rawURL) else { throw InferenceError.invalidURL(rawURL) }
+                config.serverBaseURL = u
+            }
+            if let model = parsed.option("--model") { config.modelID = model }
+
+            let systemPrompt = try PromptLoader.load("system.md")
+            let client = SfnxClient(baseURL: config.serverBaseURL)
+            let env = LiveDesktopEnvironment(dryRun: true)
+            let replayStore = try CtrlStore(path: ":memory:")
+            let coord = try TurnCoordinator(
+                inference: client, environment: env, store: replayStore,
+                config: config, systemPrompt: systemPrompt, inventory: SystemInventory.capture()
+            )
+            print("=== Replaying Trace \(orig.id) (dry-run) ===")
+            print("  Prompt:   \"\(orig.userText)\"")
+            print("  Original: status=\(orig.status) tools=\(orig.toolCallsCount) ttft=\(orig.ttftMs.map { String(format: "%.1fms", $0) } ?? "n/a") total=\(String(format: "%.1fms", orig.totalMs))")
+            let res = await coord.runTurn(userText: orig.userText, captureAX: false)
+            print("  Replay:   status=\(res.status.rawValue) tools=\(res.toolInvocations.count) ttft=\(res.firstTTFTMs.map { String(format: "%.1fms", $0) } ?? "n/a") total=\(String(format: "%.1fms", res.totalMs))")
+            for inv in res.toolInvocations {
+                print("    → \(inv.name)(\(inv.rawArguments)) [\(inv.ok ? "OK" : "ERR")] \(inv.detail)")
+            }
+
         default:
-            fputs("USAGE: ctrl trace list [--limit <n>] | show <trace_id>\n", stderr)
+            fputs("USAGE: ctrl trace list [--limit <n>] | show <trace_id> | replay <trace_id>\n", stderr)
             exit(2)
         }
     }
@@ -352,19 +402,28 @@ struct CtrlCLI {
     // MARK: - ctrl eval
 
     static func runEval(_ args: [String]) async throws {
+        let parsed = try ParsedCLIArgs.parse(args, booleanFlags: [], valueFlags: ["--url", "--model"])
         var config = CtrlConfigStore().load()
-        if let rawURL = optionValue("--url", in: args) {
+        if let rawURL = parsed.option("--url") {
             guard let u = URL(string: rawURL) else { throw InferenceError.invalidURL(rawURL) }
             config.serverBaseURL = u
         }
-        if let model = optionValue("--model", in: args) {
+        if let model = parsed.option("--model") {
             config.modelID = model
         }
         let systemPrompt = try PromptLoader.load("system.md")
         let client = SfnxClient(baseURL: config.serverBaseURL)
 
-        print("=== Phase 1 Smoke Eval Suite (\(config.modelID) @ \(config.serverBaseURL.absoluteString)) ===")
-        let results = try await Phase1EvalSuite.run(inference: client, config: config, systemPrompt: systemPrompt)
+        let results: [EvalCaseResult]
+        if let suitePath = parsed.positionals.first {
+            let url = URL(fileURLWithPath: (suitePath as NSString).expandingTildeInPath)
+            print("=== External Eval Suite (\(url.lastPathComponent) | \(config.modelID) @ \(config.serverBaseURL.absoluteString)) ===")
+            results = try await Phase1EvalSuite.runJSONSuite(at: url, inference: client, config: config, systemPrompt: systemPrompt)
+        } else {
+            print("=== Phase 1 Smoke Eval Suite (\(config.modelID) @ \(config.serverBaseURL.absoluteString)) ===")
+            results = try await Phase1EvalSuite.run(inference: client, config: config, systemPrompt: systemPrompt)
+        }
+
         var passed = 0
         for r in results {
             if r.passed { passed += 1 }
@@ -377,31 +436,5 @@ struct CtrlCLI {
         if passed < results.count {
             exit(1)
         }
-    }
-
-    // MARK: - CLI Arg Helpers
-
-    private static func optionValue(_ flag: String, in args: [String]) -> String? {
-        guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
-        return args[idx + 1]
-    }
-
-    private static func positionalArgs(in args: [String], valueFlags: Set<String>) -> [String] {
-        var out: [String] = []
-        var i = 0
-        while i < args.count {
-            let a = args[i]
-            if valueFlags.contains(a) {
-                i += 2
-                continue
-            }
-            if a.hasPrefix("--") {
-                i += 1
-                continue
-            }
-            out.append(a)
-            i += 1
-        }
-        return out
     }
 }

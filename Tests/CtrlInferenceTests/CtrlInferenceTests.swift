@@ -141,6 +141,58 @@ struct CtrlInferenceTests {
         }
     }
 
+    @Test("SfnxClient surfaces mid-stream engine errors and premature stream truncation loudly")
+    func streamEngineErrorAndTruncation() async {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockURLProtocol.self]
+
+        // 1. Mid-stream error object
+        MockURLProtocol.handler = { req in
+            let http = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!
+            let sse = "data: {\"error\":{\"message\":\"KV cache OOM\"}}\n\n"
+            return (http, Data(sse.utf8))
+        }
+        let client = SfnxClient(baseURL: URL(string: "http://127.0.0.1:8080/v1")!, sessionConfiguration: cfg)
+        await #expect(throws: InferenceError.serverError("KV cache OOM")) {
+            _ = try await client.chat(messages: [.userText("hi")])
+        }
+
+        // 2. Truncated stream (EOF without [DONE] or finish_reason)
+        MockURLProtocol.handler = { req in
+            let http = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"The total is $4\"}}]}\n\n"
+            return (http, Data(sse.utf8))
+        }
+        do {
+            _ = try await client.chat(messages: [.userText("what is the total?")])
+            Issue.record("Expected truncatedStream error")
+        } catch InferenceError.truncatedStream {
+            // expected
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
+
+    @Test("SfnxClient captures malformed tool JSON in ToolCall.parseError instead of crashing stream")
+    func malformedToolJSONCaptured() async throws {
+        let sse = """
+        data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_bad","function":{"name":"open_app","arguments":"{\\"app\\":\\"Ghostty"}}]},"finish_reason":"tool_calls"}]}
+
+        data: [DONE]
+
+        """
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockURLProtocol.self]
+        MockURLProtocol.handler = { req in
+            let http = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!
+            return (http, Data(sse.utf8))
+        }
+        let client = SfnxClient(baseURL: URL(string: "http://127.0.0.1:8080/v1")!, sessionConfiguration: cfg)
+        let resp = try await client.chat(messages: [.userText("open ghostty")])
+        #expect(resp.toolCalls.count == 1)
+        #expect(resp.toolCalls[0].parseError != nil)
+    }
+
     @Test("AppleDictationSTT deduplicates and caps contextualStrings at 95 terms")
     func hotwordBudgetCap() {
         let input = (1...120).map { "Term\($0)" } + ["term1", "  ", "Term2"]

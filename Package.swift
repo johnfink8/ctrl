@@ -41,6 +41,7 @@ let package = Package(
         .library(name: "CtrlAgent", targets: ["CtrlAgent"]),
         .executable(name: "ctrl", targets: ["ctrl"]),
         .executable(name: "CtrlApp", targets: ["CtrlApp"]),
+        .executable(name: "CtrlFixtureApp", targets: ["CtrlFixtureApp"]),
     ],
     targets: [
         .target(
@@ -84,6 +85,10 @@ let package = Package(
             name: "CtrlApp",
             dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent"],
             linkerSettings: [.linkedFramework("AppKit")]
+        ),
+        .executableTarget(
+            name: "CtrlFixtureApp",
+            dependencies: []
         ),
         .testTarget(
             name: "CtrlCoreTests",

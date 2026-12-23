@@ -6,21 +6,24 @@ import CtrlInference
 import CtrlSystem
 import Foundation
 
-/// Minimal Phase 1 signed `Ctrl.app` menu-bar shell (`LSUIElement`, monochrome `⌃` glyph).
-/// Verifies ATS `NSAllowsLocalNetworking`, Local Network permission, bundled `prompts/`,
-/// and stable TCC identity across rebuilds before Phase 2 adds voice + full HUD + Settings panes.
+/// Phase 1 signed `Ctrl.app` menu-bar shell (`LSUIElement`, monochrome `⌃` glyph).
+/// Connects to `infer`, runs real-root KV-cache pre-warming at launch, wires `Esc Esc` killswitch,
+/// and surfaces live macOS TCC readiness.
 @MainActor
 final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var statusLineItem: NSMenuItem!
     private var permissionsItem: NSMenuItem!
     private let configStore = CtrlConfigStore()
+    private let inputTap = UserInputTap()
+    private var coordinator: TurnCoordinator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         setupMenuBar()
         refreshPermissions()
-        Task { await probeServer() }
+        setupCoordinatorAndKillSwitch()
+        Task { await probeAndWarmUp() }
     }
 
     private func setupMenuBar() {
@@ -42,7 +45,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        let probeItem = NSMenuItem(title: "Probe Server Now", action: #selector(handleProbe), keyEquivalent: "r")
+        let probeItem = NSMenuItem(title: "Probe & Pre-Warm Server", action: #selector(handleProbe), keyEquivalent: "r")
         probeItem.target = self
         menu.addItem(probeItem)
 
@@ -59,6 +62,35 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
+    private func setupCoordinatorAndKillSwitch() {
+        do {
+            let config = configStore.load()
+            let systemPrompt = try PromptLoader.load("system.md")
+            let store = try CtrlStore()
+            let client = SfnxClient(baseURL: config.serverBaseURL)
+            let env = LiveDesktopEnvironment(dryRun: false)
+            let coord = try TurnCoordinator(
+                inference: client,
+                environment: env,
+                store: store,
+                config: config,
+                systemPrompt: systemPrompt,
+                inventory: SystemInventory.capture()
+            )
+            self.coordinator = coord
+
+            inputTap.onDecision = { decision, _ in
+                if decision == .killAll || decision == .interrupt {
+                    Task { await coord.cancelCurrentTurn(reason: decision == .killAll ? "Esc Esc kill switch" : "user takeover") }
+                }
+            }
+            _ = inputTap.start()
+        } catch {
+            statusLineItem.title = "Init error: \(error)"
+            CtrlLogger.shared.error("app", "Failed to initialize TurnCoordinator: \(error)")
+        }
+    }
+
     private func refreshPermissions() {
         let ax = AXPermission.trusted ? "AX✓" : "AX✗"
         let sr = ScreenCapturer.hasPermission ? "Screen✓" : "Screen✗"
@@ -66,25 +98,31 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         permissionsItem.title = "Permissions: \(ax)  \(sr)  \(mic)"
     }
 
-    private func probeServer() async {
+    private func probeAndWarmUp() async {
         let config = configStore.load()
-        statusLineItem.title = "Server: probing \(config.serverBaseURL.host() ?? "infer")…"
+        statusLineItem.title = "Server: warming \(config.serverBaseURL.host() ?? "infer")…"
         let client = SfnxClient(baseURL: config.serverBaseURL)
         do {
             let models = try await client.listModels(timeoutSeconds: 5)
             let loaded = models.first(where: { $0.id == config.modelID }) ?? models.first
-            let name = loaded?.id ?? "no model"
-            statusLineItem.title = "Server: \(name) (\(loaded?.status ?? "ok"))"
-            CtrlLogger.shared.info("app", "Connected to \(config.serverBaseURL.absoluteString): \(name)")
+            let name = loaded?.id ?? config.modelID
+            if let coord = coordinator {
+                let warm = try await coord.warmUpThread()
+                let ttft = warm.ttftMs.map { String(format: "%.0fms", $0) } ?? "ok"
+                statusLineItem.title = "Server: \(name) (warmed \(ttft))"
+                CtrlLogger.shared.info("app", "Warmed \(name) real-root prefix in \(ttft)")
+            } else {
+                statusLineItem.title = "Server: \(name) (\(loaded?.status ?? "ok"))"
+            }
         } catch {
             statusLineItem.title = "Server: unreachable (\(error.localizedDescription.prefix(40)))"
-            CtrlLogger.shared.warn("app", "Server probe failed: \(error)")
+            CtrlLogger.shared.warn("app", "Server probe/warm-up failed: \(error)")
         }
     }
 
     @objc private func handleProbe() {
         refreshPermissions()
-        Task { await probeServer() }
+        Task { await probeAndWarmUp() }
     }
 
     @objc private func handleRequestAX() {
@@ -93,6 +131,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleQuit() {
+        inputTap.stop()
         NSApp.terminate(nil)
     }
 }

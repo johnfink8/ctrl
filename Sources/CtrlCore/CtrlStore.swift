@@ -177,12 +177,20 @@ public final class CtrlStore: @unchecked Sendable {
 
     // MARK: - Schema
 
-    private func migrate() throws {
-        try exec("""
-        PRAGMA journal_mode = WAL;
-        PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 3000;
+    public static let currentSchemaVersion: Int32 = 1
 
+    private func migrate() throws {
+        // Set busy_timeout BEFORE journal_mode=WAL so simultaneous opens wait cleanly instead of throwing SQLITE_BUSY.
+        try exec("PRAGMA busy_timeout = 5000;")
+        try exec("PRAGMA journal_mode = WAL;")
+        try exec("PRAGMA foreign_keys = ON;")
+
+        let existingVersion = try readUserVersion()
+        if existingVersion > Self.currentSchemaVersion {
+            throw StoreError.openFailed("Database schema version \(existingVersion) is newer than supported version \(Self.currentSchemaVersion)")
+        }
+
+        try exec("""
         CREATE TABLE IF NOT EXISTS profile (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             text TEXT NOT NULL,
@@ -248,7 +256,15 @@ public final class CtrlStore: @unchecked Sendable {
             created_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at DESC);
+        PRAGMA user_version = \(Self.currentSchemaVersion);
         """)
+    }
+
+    public func readUserVersion() throws -> Int32 {
+        let stmt = try prepare("PRAGMA user_version;")
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return sqlite3_column_int(stmt, 0)
     }
 
     // MARK: - Profile (Settings-Managed)

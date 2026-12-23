@@ -45,6 +45,9 @@ public enum PushToTalkTrigger: Codable, Equatable, Sendable {
 }
 
 public struct CtrlConfig: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 1
+
+    public var schemaVersion: Int
     public var serverBaseURL: URL
     public var modelID: String
     public var thinkingMode: ThinkingMode
@@ -60,6 +63,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     public var jpegQuality: Double
 
     public init(
+        schemaVersion: Int = CtrlConfig.currentSchemaVersion,
         serverBaseURL: URL = Ctrl.defaultServerURL,
         modelID: String = Ctrl.defaultModelID,
         thinkingMode: ThinkingMode = .off,
@@ -73,6 +77,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         maxScreenshotEdge: Int = 1280,
         jpegQuality: Double = 0.78
     ) {
+        self.schemaVersion = schemaVersion
         self.serverBaseURL = serverBaseURL
         self.modelID = modelID
         self.thinkingMode = thinkingMode
@@ -85,6 +90,33 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.sttTimeoutSeconds = sttTimeoutSeconds
         self.maxScreenshotEdge = maxScreenshotEdge
         self.jpegQuality = jpegQuality
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, serverBaseURL, modelID, thinkingMode, coordinateSpace
+        case pushToTalkTrigger, modifierHoldThresholdMs, liveVADEnabled
+        case actionTimeoutSeconds, visionTimeoutSeconds, sttTimeoutSeconds
+        case maxScreenshotEdge, jpegQuality
+    }
+
+    /// Forward/backward-compatible decoding: adding new fields in future versions preserves
+    /// all previously saved user settings instead of resetting them to defaults.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = CtrlConfig()
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? d.schemaVersion
+        self.serverBaseURL = try c.decodeIfPresent(URL.self, forKey: .serverBaseURL) ?? d.serverBaseURL
+        self.modelID = try c.decodeIfPresent(String.self, forKey: .modelID) ?? d.modelID
+        self.thinkingMode = try c.decodeIfPresent(ThinkingMode.self, forKey: .thinkingMode) ?? d.thinkingMode
+        self.coordinateSpace = try c.decodeIfPresent(CoordinateSpace.self, forKey: .coordinateSpace) ?? d.coordinateSpace
+        self.pushToTalkTrigger = try c.decodeIfPresent(PushToTalkTrigger.self, forKey: .pushToTalkTrigger) ?? d.pushToTalkTrigger
+        self.modifierHoldThresholdMs = try c.decodeIfPresent(Int.self, forKey: .modifierHoldThresholdMs) ?? d.modifierHoldThresholdMs
+        self.liveVADEnabled = try c.decodeIfPresent(Bool.self, forKey: .liveVADEnabled) ?? d.liveVADEnabled
+        self.actionTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .actionTimeoutSeconds) ?? d.actionTimeoutSeconds
+        self.visionTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .visionTimeoutSeconds) ?? d.visionTimeoutSeconds
+        self.sttTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .sttTimeoutSeconds) ?? d.sttTimeoutSeconds
+        self.maxScreenshotEdge = try c.decodeIfPresent(Int.self, forKey: .maxScreenshotEdge) ?? d.maxScreenshotEdge
+        self.jpegQuality = try c.decodeIfPresent(Double.self, forKey: .jpegQuality) ?? d.jpegQuality
     }
 }
 

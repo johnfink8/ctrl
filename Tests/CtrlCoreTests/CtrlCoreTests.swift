@@ -136,7 +136,7 @@ struct CtrlCoreTests {
         #expect(formatted.contains("#1 Button [sheet] \"Allow\""))
         #expect(formatted.contains("#2 Button \"Background\""))
 
-        // Unchanged table produces 1-line delta
+        // Unchanged table points at the NEW table ID so moved windows never hit stale frames!
         let unchanged = ElementOrdering.formatPromptDelta(
             previousTableID: "e1",
             previousElements: ordered.map(\.info),
@@ -146,7 +146,7 @@ struct CtrlCoreTests {
             newElements: ordered.map(\.info),
             truncated: false
         )
-        #expect(unchanged == "AX unchanged (use e1)")
+        #expect(unchanged == "AX unchanged (use e2)")
 
         // Small edit produces a compact diff instead of resending every row
         let fourItems: [AXElementInfo] = [
@@ -179,8 +179,44 @@ struct CtrlCoreTests {
         #expect(Keys.parseCombo("⌘+Return") == ["cmd", "return"])
         #expect(Keys.parseCombo("ctrl+cmd+q") == ["control", "cmd", "q"])
         #expect(Keys.isRefusedSessionChord(["control", "cmd", "q"]))
+        #expect(Keys.isRefusedSessionChord(["control", "cmd", "a", "q"])) // subset matching catches extra keys!
         #expect(Keys.isRefusedSessionChord(["rightcmd", "option", "escape"]))
         #expect(!Keys.isRefusedSessionChord(["cmd", "l"]))
+    }
+
+    @Test("ParsedCLIArgs stops flag parsing at first positional and clamps huge limits")
+    func cliArgParserSafety() throws {
+        let parsed = try ParsedCLIArgs.parse(
+            ["--url", "http://192.168.1.31:8080/v1", "check", "--live", "status"],
+            booleanFlags: ["--live", "--dry-run", "--no-ax"],
+            valueFlags: ["--url", "--model"]
+        )
+        #expect(!parsed.hasFlag("--live"))
+        #expect(parsed.positionals == ["check", "--live", "status"])
+
+        let explicit = try ParsedCLIArgs.parse(
+            ["--live", "--", "--no-ax", "hello"],
+            booleanFlags: ["--live", "--no-ax"],
+            valueFlags: []
+        )
+        #expect(explicit.hasFlag("--live"))
+        #expect(!explicit.hasFlag("--no-ax"))
+        #expect(explicit.positionals == ["--no-ax", "hello"])
+
+        #expect(ParsedCLIArgs.clampedLimit("999999999999999999", default: 50) == 150)
+        #expect(ParsedCLIArgs.clampedLimit("-5", default: 50) == 1)
+    }
+
+    @Test("CtrlConfig decodes partial legacy JSON without resetting saved fields")
+    func configForwardCompatibility() throws {
+        let partial = """
+        {"modelID":"custom-model-v2","pushToTalkTrigger":{"rightControl":{}}}
+        """
+        let decoded = try JSONDecoder().decode(CtrlConfig.self, from: Data(partial.utf8))
+        #expect(decoded.modelID == "custom-model-v2")
+        #expect(decoded.pushToTalkTrigger == .rightControl)
+        #expect(decoded.coordinateSpace == .norm1000)
+        #expect(decoded.schemaVersion == CtrlConfig.currentSchemaVersion)
     }
 
     @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events")

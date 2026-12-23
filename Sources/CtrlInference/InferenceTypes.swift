@@ -99,16 +99,19 @@ public struct ToolCall: Equatable, Sendable {
     public var name: String
     public var rawArguments: String
     public var arguments: ToolArguments
+    /// Non-nil when the model emitted malformed JSON arguments; lets `TurnCoordinator` return
+    /// a structured tool error so the model self-corrects on the next step instead of crashing the turn.
+    public var parseError: String?
 
-    public init(id: String, name: String, rawArguments: String, arguments: ToolArguments) {
+    public init(id: String, name: String, rawArguments: String, arguments: ToolArguments, parseError: String? = nil) {
         self.id = id
         self.name = name
         self.rawArguments = rawArguments
         self.arguments = arguments
+        self.parseError = parseError
     }
 
-    /// Parses raw JSON arguments emitted by the LLM into a validated `ToolArguments` wrapper.
-    /// Fails loudly on malformed JSON or non-object top-level arguments.
+    /// Strict parser that throws `InferenceError.invalidToolArguments` on malformed JSON.
     public static func parse(id: String, name: String, rawArguments: String) throws -> ToolCall {
         let trimmed = rawArguments.trimmingCharacters(in: .whitespacesAndNewlines)
         let data = Data((trimmed.isEmpty ? "{}" : trimmed).utf8)
@@ -122,6 +125,22 @@ public struct ToolCall: Equatable, Sendable {
             throw InferenceError.invalidToolArguments(tool: name, raw: rawArguments, detail: "tool arguments must be a JSON object")
         }
         return ToolCall(id: id, name: name, rawArguments: rawArguments, arguments: ToolArguments(dict))
+    }
+
+    /// Lenient parser used by streaming inference: captures malformed JSON in `parseError`
+    /// so the agent loop can return a structured tool error and let the model retry cleanly.
+    public static func parseCapturingError(id: String, name: String, rawArguments: String) -> ToolCall {
+        do {
+            return try parse(id: id, name: name, rawArguments: rawArguments)
+        } catch {
+            return ToolCall(
+                id: id,
+                name: name,
+                rawArguments: rawArguments,
+                arguments: ToolArguments([:]),
+                parseError: "\(error)"
+            )
+        }
     }
 }
 
@@ -242,6 +261,8 @@ public enum ChatStreamEvent: Equatable, Sendable {
 public enum InferenceError: Error, Equatable, CustomStringConvertible, Sendable {
     case invalidURL(String)
     case httpStatus(Int, String)
+    case serverError(String)
+    case truncatedStream(String)
     case invalidResponse(String)
     case invalidToolArguments(tool: String, raw: String, detail: String)
     case transport(String)
@@ -250,6 +271,8 @@ public enum InferenceError: Error, Equatable, CustomStringConvertible, Sendable 
         switch self {
         case .invalidURL(let s): return "invalid inference URL: \(s)"
         case .httpStatus(let code, let body): return "HTTP \(code): \(body.prefix(300))"
+        case .serverError(let detail): return "inference engine error: \(detail)"
+        case .truncatedStream(let detail): return "truncated inference stream: \(detail)"
         case .invalidResponse(let detail): return "invalid server response: \(detail)"
         case .invalidToolArguments(let tool, let raw, let detail):
             return "invalid JSON arguments for tool '\(tool)' (\(detail)): \(raw.prefix(200))"

@@ -14,10 +14,15 @@ public enum PromptError: Error, CustomStringConvertible, Sendable {
     }
 }
 
-/// Loads editable `.md` prompt files from disk (`Bundle.main.resourceURL/prompts`, explicit directory,
-/// or repo `prompts/`). Fails loudly if missing — prompts are never embedded as multi-line Swift strings.
+/// Loads editable `.md` prompt files strictly from trusted locations:
+/// 1. Explicit caller-provided `promptsDirectory` (tests / evals only)
+/// 2. Signed app bundle (`Bundle.main.resourceURL/prompts/`)
+/// 3. Ancestor `prompts/` directory of the resolved executable binary path.
+///
+/// SECURITY: NEVER searches `FileManager.default.currentDirectoryPath`, so running `ctrl` inside
+/// an untrusted working directory containing `prompts/system.md` cannot hijack the system prompt.
 public enum PromptLoader {
-    public static func load(_ filename: String, promptsDirectory: URL? = nil) throws -> String {
+    public static func load(_ filename: String, promptsDirectory: URL? = nil, executableURL: URL? = nil) throws -> String {
         var candidates: [URL] = []
         if let dir = promptsDirectory {
             candidates.append(dir.appendingPathComponent(filename))
@@ -25,11 +30,11 @@ public enum PromptLoader {
         if let resURL = Bundle.main.resourceURL {
             candidates.append(resURL.appendingPathComponent("prompts").appendingPathComponent(filename))
         }
-        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        candidates.append(cwd.appendingPathComponent("prompts").appendingPathComponent(filename))
 
-        // Walk up from executable path (handles `.build/arm64-apple-macosx/debug/ctrl` or `Ctrl.app/Contents/MacOS/CtrlApp`).
-        var probe = URL(fileURLWithPath: CommandLine.arguments.first ?? "").deletingLastPathComponent()
+        // Resolve the real binary location (never cwd!)
+        let execURL = (executableURL ?? Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments.first ?? ""))
+            .resolvingSymlinksInPath()
+        var probe = execURL.deletingLastPathComponent()
         for _ in 0..<6 {
             candidates.append(probe.appendingPathComponent("prompts").appendingPathComponent(filename))
             candidates.append(probe.appendingPathComponent("Resources/prompts").appendingPathComponent(filename))

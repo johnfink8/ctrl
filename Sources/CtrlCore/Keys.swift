@@ -80,12 +80,11 @@ public enum Keys {
     }
 
     /// Chords that lock, log out, or force-quit the macOS session: never posted by `ctrl`.
+    /// Matched by SUBSET so extra keys (e.g. `ctrl+cmd+a+q`) can never bypass the refusal.
     public static let refusedSessionChords: [Set<String>] = [
         ["control", "cmd", "q"],
         ["cmd", "shift", "q"],
-        ["cmd", "option", "shift", "q"],
         ["cmd", "option", "escape"],
-        ["cmd", "option", "shift", "escape"],
     ]
 
     public static func canonicalChordSet(_ keys: [String]) -> Set<String> {
@@ -97,6 +96,7 @@ public enum Keys {
     }
 
     public static func isRefusedSessionChord(_ keys: [String]) -> Bool {
-        refusedSessionChords.contains(canonicalChordSet(keys))
+        let set = canonicalChordSet(keys)
+        return refusedSessionChords.contains { $0.isSubset(of: set) }
     }
 }

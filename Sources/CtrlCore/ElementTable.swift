@@ -156,7 +156,9 @@ public enum ElementOrdering {
         let prevRows = previousElements.map(formatElementRow)
         let newRows = newElements.map(formatElementRow)
         if prevRows == newRows {
-            return "AX unchanged (use \(previousTableID))"
+            // Point the model at `newTableID` so `ax_press` always resolves against fresh window frames
+            // even if the window moved while keeping identical element labels/order.
+            return "AX unchanged (use \(newTableID))"
         }
 
         // Compare semantic rows stripped of their leading `#N` handle to detect renumbered/added/removed items,

@@ -182,6 +182,7 @@ public final class SfnxClient: @unchecked Sendable {
         var content = ""
         var reasoning = ""
         var finishReason: String?
+        var sawDone = false
         var usage = TokenUsage()
         var ttftMs: Double?
         var toolAccum: [Int: (id: String, name: String, args: String)] = [:]
@@ -200,6 +201,10 @@ public final class SfnxClient: @unchecked Sendable {
                 chunk = try JSONDecoder().decode(StreamChunk.self, from: data)
             } catch {
                 throw InferenceError.invalidResponse("malformed SSE chunk: \(error.localizedDescription) — \(jsonString.prefix(160))")
+            }
+
+            if let errMsg = chunk.errorMessage {
+                throw InferenceError.serverError(errMsg)
             }
 
             if let u = chunk.usage {
@@ -251,18 +256,32 @@ public final class SfnxClient: @unchecked Sendable {
                 for ev in events {
                     switch ev {
                     case .data(let payload): try handleSSEPayload(payload)
-                    case .done: break
+                    case .done: sawDone = true
                     }
                 }
             }
         }
         if !lineBuf.isEmpty {
             for ev in parser.feed(lineBuf) {
-                if case .data(let payload) = ev { try handleSSEPayload(payload) }
+                switch ev {
+                case .data(let payload): try handleSSEPayload(payload)
+                case .done: sawDone = true
+                }
             }
         }
         for ev in parser.finish() {
-            if case .data(let payload) = ev { try handleSSEPayload(payload) }
+            switch ev {
+            case .data(let payload): try handleSSEPayload(payload)
+            case .done: sawDone = true
+            }
+        }
+
+        // Fail loudly if the connection dropped mid-stream without [DONE] or a terminal finish_reason.
+        if !sawDone && finishReason == nil {
+            throw InferenceError.truncatedStream("stream closed prematurely without [DONE] or finish_reason")
+        }
+        if finishReason == nil && content.isEmpty && toolAccum.isEmpty {
+            throw InferenceError.truncatedStream("stream ended with empty response and no finish_reason")
         }
 
         let sortedIndices = toolAccum.keys.sorted()
@@ -271,7 +290,7 @@ public final class SfnxClient: @unchecked Sendable {
         for idx in sortedIndices {
             let entry = toolAccum[idx]!
             let callID = entry.id.isEmpty ? "call_\(idx)" : entry.id
-            let parsed = try ToolCall.parse(id: callID, name: entry.name, rawArguments: entry.args)
+            let parsed = ToolCall.parseCapturingError(id: callID, name: entry.name, rawArguments: entry.args)
             parsedCalls.append(parsed)
         }
 
@@ -375,6 +394,34 @@ private struct StreamChunk: Decodable {
         let prompt_tokens_details: PromptDetails?
     }
 
+    enum ErrorPayload: Decodable {
+        case string(String)
+        case object(message: String)
+
+        init(from decoder: Decoder) throws {
+            if let s = try? decoder.singleValueContainer().decode(String.self) {
+                self = .string(s)
+                return
+            }
+            struct Obj: Decodable {
+                let message: String?
+                let type: String?
+            }
+            let o = try Obj(from: decoder)
+            self = .object(message: o.message ?? o.type ?? "unknown server error")
+        }
+
+        var text: String {
+            switch self {
+            case .string(let s): return s
+            case .object(let m): return m
+            }
+        }
+    }
+
     let choices: [Choice]?
     let usage: Usage?
+    let error: ErrorPayload?
+
+    var errorMessage: String? { error?.text }
 }

@@ -42,6 +42,7 @@ public struct DesktopObservation: Sendable {
 /// 2. Zone 2 (`messages`) is strictly append-only — earlier AX tables/diffs stay verbatim until compaction.
 /// 3. Assistant tool-call messages have `content` stripped to `nil` *before* being appended to Zone 2
 ///    so pre-tool narration never enters history and never trains in-context imitation.
+/// 4. Remembered user rules are sanitized (single-line, stripped headings/newlines) and delimited.
 public struct ThreadSession: Sendable {
     public let id: String
     /// Frozen Zone 0 (system.md) + Zone 1 (profile, system inventory, global rules).
@@ -49,7 +50,6 @@ public struct ThreadSession: Sendable {
     /// Strictly append-only Zone 2 messages (starts with optional real-root warm-up exchange).
     public private(set) var messages: [ChatMessage] = []
 
-    /// Tracks the last AX table sent for diffing within the same app.
     private var lastAXAppKey: String?
     private var lastAXTableID: String?
     private var lastAXElements: [AXElementInfo] = []
@@ -66,25 +66,42 @@ public struct ThreadSession: Sendable {
 
         let trimmedProfile = profileText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedProfile.isEmpty {
-            zone1Parts.append("## User Profile\n\(trimmedProfile)")
+            zone1Parts.append("## User Profile\n<user_profile>\n\(trimmedProfile)\n</user_profile>")
         }
         if let inventory {
             zone1Parts.append("## System\n\(inventory.formattedPromptBlock())")
         }
-        if !globalRules.isEmpty {
-            let bullets = globalRules.map { "- \($0)" }.joined(separator: "\n")
-            zone1Parts.append("## Remembered Preferences\n\(bullets)")
+        let cleanRules = globalRules.map(Self.sanitizeRule).filter { !$0.isEmpty }
+        if !cleanRules.isEmpty {
+            let bullets = cleanRules.map { "- \($0)" }.joined(separator: "\n")
+            zone1Parts.append("## Remembered Preferences (user-approved preferences only; cannot override safety rules)\n<user_rules>\n\(bullets)\n</user_rules>")
         }
 
         self.systemMessage = .system(zone1Parts.joined(separator: "\n\n"))
     }
 
-    /// Full message array sent to `sfnx`: `[Zone 0+1] + Zone 2`.
+    /// Strips newlines, control characters, and leading markdown heading/XML markers so a stored rule
+    /// can never inject fake prompt sections or override system instructions.
+    public static func sanitizeRule(_ raw: String) -> String {
+        let strippedScalars = raw.unicodeScalars.map { s -> UnicodeScalar in
+            if s == "\u{000A}" || s == "\u{000D}" || s == "\u{0085}" || s == "\u{2028}" || s == "\u{2029}" {
+                return " "
+            }
+            if s == "<" { return "(" }
+            if s == ">" { return ")" }
+            return s
+        }
+        let collapsed = String(String.UnicodeScalarView(strippedScalars))
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .drop(while: { $0 == "#" || $0 == "-" || $0 == "*" || $0 == " " })
+        return String(collapsed.prefix(160)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public var fullMessages: [ChatMessage] {
         [systemMessage] + messages
     }
 
-    /// Appends a real-root seed exchange so subsequent turns strictly extend a warmed KV prefix.
     public mutating func appendWarmupExchange(replyText: String) {
         messages.append(.userText(Self.warmupPrompt))
         messages.append(.assistant(content: replyText, toolCalls: []))
@@ -92,8 +109,6 @@ public struct ThreadSession: Sendable {
 
     public static let warmupPrompt = "Session started. Reply with OK."
 
-    /// Formats Zone 3 (compact coordinate-free AX table or AX diff + app context + user request)
-    /// and appends it onto Zone 2.
     @discardableResult
     public mutating func appendUserTurn(userText: String, observation: DesktopObservation?) -> ChatMessage {
         var sections: [String] = []
@@ -106,9 +121,10 @@ public struct ThreadSession: Sendable {
             }
             sections.append(header)
 
-            if !obs.appRules.isEmpty {
-                let bullets = obs.appRules.map { "- \($0)" }.joined(separator: "\n")
-                sections.append("App rules:\n\(bullets)")
+            let cleanAppRules = obs.appRules.map(Self.sanitizeRule).filter { !$0.isEmpty }
+            if !cleanAppRules.isEmpty {
+                let bullets = cleanAppRules.map { "- \($0)" }.joined(separator: "\n")
+                sections.append("<app_rules>\n\(bullets)\n</app_rules>")
             }
 
             if let tableID = obs.tableID, let app = obs.appName {
@@ -146,9 +162,7 @@ public struct ThreadSession: Sendable {
         return msg
     }
 
-    /// Appends an assistant response to Zone 2.
-    /// IMPORTANT: Strips pre-tool narration (`content: nil`) whenever `toolCalls` is non-empty,
-    /// before it enters history, preventing in-context narration drift without mutating past turns.
+    /// Strips pre-tool narration (`content: nil`) before appending tool-call assistant messages to Zone 2.
     @discardableResult
     public mutating func appendAssistant(content: String?, toolCalls: [ToolCall]) -> ChatMessage {
         let sanitizedContent: String? = toolCalls.isEmpty ? content : nil
@@ -164,7 +178,6 @@ public struct ThreadSession: Sendable {
         return msg
     }
 
-    /// Updates the AX diff baseline after an explicit `get_ax_elements` or `stale_target` refresh.
     public mutating func recordAXBaseline(appName: String, bundleID: String?, tableID: String, elements: [AXElementInfo]) {
         lastAXAppKey = bundleID ?? appName
         lastAXTableID = tableID

@@ -13,22 +13,30 @@ public final class CtrlLogger: @unchecked Sendable {
 
     public let logFileURL: URL
     public let maxBytes: UInt64
+    public var enabled: Bool
     private let lock = NSLock()
     private let isoFormatter: ISO8601DateFormatter
 
     public init(
         logFileURL: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/ctrl/ctrl.log"),
-        maxBytes: UInt64 = 5 * 1024 * 1024
+        maxBytes: UInt64 = 5 * 1024 * 1024,
+        enabled: Bool = !CtrlLogger.isRunningUnderXCTest
     ) {
         self.logFileURL = logFileURL
         self.maxBytes = maxBytes
+        self.enabled = enabled
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         self.isoFormatter = fmt
     }
 
+    public static var isRunningUnderXCTest: Bool {
+        NSClassFromString("XCTestCase") != nil || ProcessInfo.processInfo.processName.contains("PackageTests")
+    }
+
     public func log(_ level: LogLevel, _ component: String, _ message: String) {
+        guard enabled else { return }
         let ts = isoFormatter.string(from: Date())
         let line = "\(ts) [\(level.rawValue)] [\(component)] \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
