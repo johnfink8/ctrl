@@ -320,15 +320,18 @@ public final class SpeechSpeaker: NSObject {
     }
 
     /// Cleanly terminates `uvx` and any child `python pocket-tts` processes so no orphaned server holds a port.
+    /// Note: on macOS Darwin, `proc_listchildpids` returns the NUMBER of PIDs (NOT bytes!).
     private static func terminateProcessTree(rootPID: pid_t) {
         guard rootPID > 0 else { return }
+        var visited = Set<pid_t>()
         func collectDescendants(of pid: pid_t) -> [pid_t] {
-            var buf = [pid_t](repeating: 0, count: 64)
-            let bytes = proc_listchildpids(pid, &buf, Int32(buf.count * MemoryLayout<pid_t>.size))
-            guard bytes > 0 else { return [] }
-            let count = Int(bytes) / MemoryLayout<pid_t>.size
+            guard visited.insert(pid).inserted else { return [] }
+            var buf = [pid_t](repeating: 0, count: 128)
+            let returned = proc_listchildpids(pid, &buf, Int32(buf.count * MemoryLayout<pid_t>.size))
+            guard returned > 0 else { return [] }
+            let count = min(Int(returned), buf.count)
             var all: [pid_t] = []
-            for child in buf.prefix(count) where child > 0 {
+            for child in buf.prefix(count) where child > 0 && child != pid {
                 all.append(contentsOf: collectDescendants(of: child))
                 all.append(child)
             }

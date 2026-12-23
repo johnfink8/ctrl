@@ -1461,6 +1461,18 @@ final class AppController {
         try? store?.saveProfile(newText)
     }
 
+    /// Cancels the active task and clears queued follow-ups without turning off Live Listening.
+    func stopCurrentTask() {
+        utteranceQueue.clear()
+        queuedTurnSource = .liveVoice
+        speaker.stop()
+        if let coord = coordinator {
+            Task { await coord.cancelAllTurns(reason: "stopped by user") }
+        }
+        setHUD(.acting(status: "Stopped"))
+        scheduleAutoDismiss(after: 1.0)
+    }
+
     func addHotword(term: String, pinned: Bool = true) {
         try? store?.upsertHotword(term: term, source: "user", pinned: pinned)
         reloadMemorySnapshots()

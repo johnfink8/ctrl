@@ -12,6 +12,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem!
     private var statusLineItem: NSMenuItem!
+    private var stopTaskItem: NSMenuItem!
     private var setupNeededItem: NSMenuItem!
     private var commandBarMenuItem: NSMenuItem!
     private var liveToggleItem: NSMenuItem!
@@ -95,6 +96,11 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         statusLineItem.isEnabled = false
         menu.addItem(statusLineItem)
 
+        stopTaskItem = NSMenuItem(title: "Stop Current Task", action: #selector(handleStopTask), keyEquivalent: ".")
+        stopTaskItem.target = self
+        stopTaskItem.isHidden = true
+        menu.addItem(stopTaskItem)
+
         setupNeededItem = NSMenuItem(title: "Setup Required: Grant Permissions…", action: #selector(handleOpenPermissions), keyEquivalent: "")
         setupNeededItem.target = self
         setupNeededItem.isHidden = true
@@ -163,6 +169,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
             controller.refreshPermissionsAndDevices()
         }
         statusLineItem?.title = controller.serverStatusText
+        stopTaskItem?.isHidden = !controller.isTurnRunning
         commandBarMenuItem?.title = "Command Bar… (\(controller.config.commandBarShortcut))"
         if let missing = controller.missingRequiredPermissionsSummary {
             setupNeededItem?.title = "Setup Needed: Grant \(missing)…"
@@ -182,6 +189,11 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleOpenPermissions() {
         openSettings(pane: .safety)
+    }
+
+    @objc private func handleStopTask() {
+        controller.stopCurrentTask()
+        refreshMenuState()
     }
 
     @objc private func handleCommandBar() {

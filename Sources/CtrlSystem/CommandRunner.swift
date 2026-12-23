@@ -245,20 +245,24 @@ public enum CommandRunner {
     }
 
     /// Recursively terminates a subprocess and all its descendants via `proc_listchildpids`.
+    /// Note: on macOS Darwin, `proc_listchildpids` returns the NUMBER of PIDs (NOT bytes!).
     fileprivate static func terminateProcessTree(rootPID: pid_t) {
         guard rootPID > 0 else { return }
+        var visited = Set<pid_t>()
         func collectDescendants(of pid: pid_t) -> [pid_t] {
-            var buf = [pid_t](repeating: 0, count: 64)
-            let bytes = proc_listchildpids(pid, &buf, Int32(buf.count * MemoryLayout<pid_t>.size))
-            guard bytes > 0 else { return [] }
-            let count = Int(bytes) / MemoryLayout<pid_t>.size
+            guard visited.insert(pid).inserted else { return [] }
+            var buf = [pid_t](repeating: 0, count: 128)
+            let returned = proc_listchildpids(pid, &buf, Int32(buf.count * MemoryLayout<pid_t>.size))
+            guard returned > 0 else { return [] }
+            let count = min(Int(returned), buf.count)
             var all: [pid_t] = []
-            for child in buf.prefix(count) where child > 0 {
+            for child in buf.prefix(count) where child > 0 && child != pid {
                 all.append(contentsOf: collectDescendants(of: child))
                 all.append(child)
             }
             return all
         }
+        // Kill deepest descendants FIRST so children cannot be reparented to launchd before signaling.
         let targets = collectDescendants(of: rootPID) + [rootPID]
         for pid in targets {
             _ = Darwin.kill(pid, SIGTERM)
@@ -336,9 +340,19 @@ private final class ProcessRunState: @unchecked Sendable {
             return
         }
         resumed = true
+        let wasAborted = timedOut || cancelled
         lock.unlock()
-        ioGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-            cont.resume()
+
+        if wasAborted {
+            // Bound pipe drain to 0.5 s after forced kill so a detached grandchild holding an fd open can never wedge cancellation.
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = ioGroup.wait(timeout: .now() + .milliseconds(500))
+                cont.resume()
+            }
+        } else {
+            ioGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                cont.resume()
+            }
         }
     }
 }

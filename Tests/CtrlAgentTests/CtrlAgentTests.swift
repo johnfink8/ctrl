@@ -1798,21 +1798,26 @@ struct CtrlAgentTests {
         #expect(bigRes.stdout.contains("TAIL_MARKER"))
         #expect(bigRes.stdout.contains("truncated"))
 
-        // 6. Timeout kills slow command cleanly
-        let timeoutRes = await CommandRunner.run(command: "sleep 10", cwd: "/tmp", timeoutSeconds: 1)
+        // 6. Timeout kills compound command WITH forked child (`sleep 30; echo never`) cleanly
+        let timeoutRes = await CommandRunner.run(command: "sleep 30; echo never", cwd: "/tmp", timeoutSeconds: 1)
         #expect(!timeoutRes.ok)
         #expect(timeoutRes.timedOut)
+        #expect(!timeoutRes.stdout.contains("never"))
         #expect(timeoutRes.durationMs < 3500)
 
-        // 7. Swift Task cancellation kills running subprocess cleanly
+        // 7. Swift Task cancellation kills compound command WITH forked child (`sleep 30; echo never`) promptly
+        let cancelStart = DispatchTime.now().uptimeNanoseconds
         let cancelTask = Task {
-            await CommandRunner.run(command: "sleep 10", cwd: "/tmp", timeoutSeconds: 30)
+            await CommandRunner.run(command: "sleep 30; echo never", cwd: "/tmp", timeoutSeconds: 30)
         }
-        try? await Task.sleep(nanoseconds: 150_000_000)
+        try? await Task.sleep(nanoseconds: 180_000_000)
         cancelTask.cancel()
         let cancelRes = await cancelTask.value
+        let cancelElapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- cancelStart) / 1_000_000.0
         #expect(!cancelRes.ok)
         #expect(cancelRes.cancelled)
+        #expect(!cancelRes.stdout.contains("never"))
+        #expect(cancelElapsedMs < 2500)
     }
 
     @Test("SafetyGate blocks dangerous run_command invocations and TurnCoordinator treats command output as untrusted for skill writes")

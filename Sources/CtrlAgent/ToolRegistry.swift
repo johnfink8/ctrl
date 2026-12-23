@@ -250,7 +250,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "run_command",
-            description: "Execute a local macOS shell command directly via `/bin/zsh -c` (e.g. `git status`, `git log`, `ls`, `rg`, `swift test`, scripts, or CLI tools) and return its exit code, stdout, and stderr. Prefer `run_command` over typing into Terminal/Ghostty whenever you need CLI execution or output. NEVER use `run_command` to launch/focus macOS apps (`open -a ...`) or open web links (`open https://...`) — ALWAYS use `open_app` and `open_url` for those.",
+            description: "Execute a quick local macOS shell command directly via `/bin/zsh -c` (e.g. `git status`, `git log`, `ls`, `rg`, `swift test`, scripts, or CLI tools) and return its exit code, stdout, and stderr. Prefer `run_command` over typing into Terminal/Ghostty whenever you need CLI execution or output. NEVER use `run_command` to launch/focus macOS apps (`open -a ...`) or open web links (`open https://...`) — ALWAYS use `open_app` and `open_url`. NEVER use `sleep` inside `run_command` to poll or wait for another app, review, or long-running task — check once immediately and report if it is still running.",
             parameters: [
                 "type": "object",
                 "properties": [
