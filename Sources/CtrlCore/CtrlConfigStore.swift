@@ -55,8 +55,11 @@ public final class InMemoryConfigBacking: ConfigBacking, @unchecked Sendable {
 public final class CtrlConfigStore: @unchecked Sendable {
     public static let suiteName = "com.ctrl.app"
     private static let configKey = "ctrl.config.v1"
+    private static let corruptBackupKey = "ctrl.config.v1.corrupt_backup"
 
     private let backing: ConfigBacking
+    private let lock = NSLock()
+    public private(set) var lastLoadError: String?
 
     public init(backing: ConfigBacking = UserDefaultsConfigBacking()) {
         self.backing = backing
@@ -64,14 +67,24 @@ public final class CtrlConfigStore: @unchecked Sendable {
 
     public func load() -> CtrlConfig {
         guard let data = backing.readData(forKey: Self.configKey) else {
+            lock.withLock { lastLoadError = nil }
             return CtrlConfig()
         }
         do {
-            return try JSONDecoder().decode(CtrlConfig.self, from: data)
+            let decoded = try JSONDecoder().decode(CtrlConfig.self, from: data)
+            lock.withLock { lastLoadError = nil }
+            return decoded
         } catch {
-            CtrlLogger.shared.error("config", "Failed to decode saved CtrlConfig: \(error)")
+            // M6: Preserve corrupt raw config under backup key so a subsequent save never destroys it.
+            backing.writeData(data, forKey: Self.corruptBackupKey)
+            lock.withLock { lastLoadError = "\(error)" }
+            CtrlLogger.shared.error("config", "Failed to decode saved CtrlConfig (backed up raw bytes): \(error)")
             return CtrlConfig()
         }
+    }
+
+    public func corruptBackupData() -> Data? {
+        backing.readData(forKey: Self.corruptBackupKey)
     }
 
     public func save(_ config: CtrlConfig) throws {

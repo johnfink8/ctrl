@@ -22,12 +22,12 @@ public final class SfnxClient: @unchecked Sendable {
     /// URLSessionConfiguration that bypasses macOS system proxies for direct LAN connections.
     /// `waitsForConnectivity = true` allows macOS 15+/26 Local Network privacy (`nehelper`) to
     /// authorize the first LAN connection cleanly instead of failing immediately with `-1009 offline`.
-    public static func makeLANConfiguration() -> URLSessionConfiguration {
+    public static func makeLANConfiguration(resourceTimeoutSeconds: TimeInterval = 25) -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
         cfg.waitsForConnectivity = true
         cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 60
+        cfg.timeoutIntervalForResource = max(8, resourceTimeoutSeconds)
         cfg.httpMaximumConnectionsPerHost = 4
         return cfg
     }
@@ -40,7 +40,17 @@ public final class SfnxClient: @unchecked Sendable {
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let (data, response) = try await performData(req)
+        // M11: Bound connectivity wait to the requested probe timeout while preserving injected protocolClasses.
+        let probeCfg = (session.configuration.copy() as? URLSessionConfiguration) ?? Self.makeLANConfiguration(resourceTimeoutSeconds: timeoutSeconds)
+        probeCfg.timeoutIntervalForResource = max(1, timeoutSeconds)
+        let probeSession = URLSession(configuration: probeCfg)
+        defer { probeSession.finishTasksAndInvalidate() }
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await probeSession.data(for: req)
+        } catch {
+            throw InferenceError.transport(error.localizedDescription)
+        }
         try validateHTTP(response, body: data)
 
         struct ModelsEnvelope: Decodable {

@@ -68,7 +68,22 @@ struct SettingsRootView: View {
 private struct ServerSettingsPane: View {
     let controller: AppController
     @State private var urlDraft: String = ""
+    @State private var urlValidationError: String?
     @State private var sttModelDraft: String = ""
+
+    private func commitServerURL() {
+        let trimmed = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let u = URL(string: trimmed), (u.scheme == "http" || u.scheme == "https"), u.host != nil else {
+            urlValidationError = "Enter a valid http:// or https:// URL"
+            return
+        }
+        urlValidationError = nil
+        if u != controller.config.serverBaseURL {
+            controller.applyConfig { $0.serverBaseURL = u }
+        } else {
+            Task { await controller.discoverAndWarmUp() }
+        }
+    }
 
     var body: some View {
         Form {
@@ -76,22 +91,22 @@ private struct ServerSettingsPane: View {
                 HStack {
                     TextField("Base URL", text: $urlDraft)
                         .textFieldStyle(.roundedBorder)
-                        .onChange(of: urlDraft) { _, next in
-                            let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if let u = URL(string: trimmed), u.scheme == "http" || u.scheme == "https", u.host != nil {
-                                controller.applyConfig { $0.serverBaseURL = u }
-                            }
-                        }
+                        .onSubmit { commitServerURL() }
                     Button {
-                        Task { await controller.discoverAndWarmUp() }
+                        commitServerURL()
                     } label: {
                         if controller.isDiscoveringModels {
                             ProgressView().controlSize(.small)
                         } else {
-                            Text("Discover Models")
+                            Text("Connect")
                         }
                     }
                     .disabled(controller.isDiscoveringModels)
+                }
+                if let urlValidationError {
+                    Text(urlValidationError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
                 }
 
                 LabeledContent("Status") {
@@ -190,6 +205,36 @@ private struct InteractionSettingsPane: View {
     let controller: AppController
     @State private var customPTTDraft = ""
     @State private var commandBarDraft = ""
+    @State private var shortcutError: String?
+
+    /// M3: Global shortcuts MUST include at least one modifier key so bare letters (e.g. `o`)
+    /// never hijack normal typing while the user edits the field.
+    private static func isValidGlobalShortcut(_ combo: String) -> Bool {
+        guard let keys = Keys.parseCombo(combo) else { return false }
+        let hasModifier = keys.contains(where: Keys.isModifier)
+        let hasMainKey = keys.contains(where: { !Keys.isModifier($0) })
+        return hasModifier && hasMainKey
+    }
+
+    private func commitCustomPTT() {
+        let trimmed = customPTTDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidGlobalShortcut(trimmed) else {
+            shortcutError = "Shortcut must include a modifier + key (e.g. option+ctrl+space)"
+            return
+        }
+        shortcutError = nil
+        controller.applyConfig { $0.pushToTalkTrigger = .customCombo(trimmed) }
+    }
+
+    private func commitCommandBarShortcut() {
+        let trimmed = commandBarDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidGlobalShortcut(trimmed) else {
+            shortcutError = "Command Bar shortcut must include a modifier + key (e.g. option+space)"
+            return
+        }
+        shortcutError = nil
+        controller.applyConfig { $0.commandBarShortcut = trimmed }
+    }
 
     private enum PTTChoice: String, CaseIterable, Identifiable {
         case controlKey = "⌃ Control (Left or Right)"
@@ -225,7 +270,8 @@ private struct InteractionSettingsPane: View {
                         case .rightOption: controller.applyConfig { $0.pushToTalkTrigger = .rightOption }
                         case .fnKey: controller.applyConfig { $0.pushToTalkTrigger = .fnKey }
                         case .custom:
-                            let combo = customPTTDraft.isEmpty ? "option+space" : customPTTDraft
+                            let combo = Self.isValidGlobalShortcut(customPTTDraft) ? customPTTDraft : "option+ctrl+space"
+                            customPTTDraft = combo
                             controller.applyConfig { $0.pushToTalkTrigger = .customCombo(combo) }
                         }
                     }
@@ -236,13 +282,12 @@ private struct InteractionSettingsPane: View {
                 }
 
                 if selectedPTTChoice == .custom {
-                    TextField("Custom Combo (e.g. option+space)", text: $customPTTDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: customPTTDraft) { _, next in
-                            if Keys.parseCombo(next) != nil {
-                                controller.applyConfig { $0.pushToTalkTrigger = .customCombo(next) }
-                            }
-                        }
+                    HStack {
+                        TextField("Custom Combo (e.g. option+ctrl+space)", text: $customPTTDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { commitCustomPTT() }
+                        Button("Apply") { commitCustomPTT() }
+                    }
                 } else {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -265,13 +310,17 @@ private struct InteractionSettingsPane: View {
                     }
                 }
 
-                TextField("Command Bar Shortcut", text: $commandBarDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .onChange(of: commandBarDraft) { _, next in
-                        if Keys.parseCombo(next) != nil {
-                            controller.applyConfig { $0.commandBarShortcut = next }
-                        }
-                    }
+                HStack {
+                    TextField("Command Bar Shortcut", text: $commandBarDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { commitCommandBarShortcut() }
+                    Button("Apply") { commitCommandBarShortcut() }
+                }
+                if let shortcutError {
+                    Text(shortcutError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
 
             Section("Microphone & Hands-Free Live Mode") {

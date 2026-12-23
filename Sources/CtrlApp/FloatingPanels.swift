@@ -69,37 +69,70 @@ final class KeyCapablePanel: NSPanel {
 
 @MainActor
 final class AmbientHUDManager {
+    private enum LayoutKind: Equatable {
+        case hidden
+        case liveArmed
+        case edgePill
+        case answer
+        case confirming
+    }
+
     private let controller: AppController
     private var panel: NonActivatingPanel?
+    private var hostingView: NSHostingView<AmbientHUDRootView>?
+    private var currentLayout: LayoutKind = .hidden
     private var clickOutsideMonitor: Any?
 
     init(controller: AppController) {
         self.controller = controller
     }
 
+    /// H6: Reuses ONE persistent `NSHostingView<AmbientHUDRootView>` so audio-level ticks (25 Hz)
+    /// and streaming answer tokens never recreate the view hierarchy or reset ScrollView selection.
     func update(for state: HUDState) {
+        let nextLayout: LayoutKind
+        let size: CGSize
+        let dismissOnClickAway: Bool
+
         switch state {
         case .idle:
             if controller.isLiveListening {
-                show(view: AnyView(LiveArmedPillView(controller: controller)), width: 158, height: 30, dismissOnClickAway: false)
+                nextLayout = .liveArmed
+                size = CGSize(width: 158, height: 30)
+                dismissOnClickAway = false
             } else {
                 hide()
+                return
             }
         case .listening, .acting, .error:
-            show(view: AnyView(EdgePillView(controller: controller)), width: 410, height: 42, dismissOnClickAway: false)
+            nextLayout = .edgePill
+            size = CGSize(width: 410, height: 42)
+            dismissOnClickAway = false
         case .answer:
-            show(view: AnyView(AnswerCardView(controller: controller)), width: 480, height: 240, dismissOnClickAway: true)
+            nextLayout = .answer
+            size = CGSize(width: 480, height: 240)
+            dismissOnClickAway = true
         case .confirming:
-            show(view: AnyView(ConfirmationBarView(controller: controller)), width: 520, height: 84, dismissOnClickAway: false)
+            nextLayout = .confirming
+            size = CGSize(width: 520, height: 92)
+            dismissOnClickAway = false
         }
+
+        // Fast path: same layout already visible — @Observable SwiftUI updates in place with zero AppKit churn!
+        if currentLayout == nextLayout, let p = panel, p.isVisible {
+            return
+        }
+        currentLayout = nextLayout
+        show(width: size.width, height: size.height, dismissOnClickAway: dismissOnClickAway)
     }
 
     func hide() {
+        currentLayout = .hidden
         removeClickMonitor()
         panel?.orderOut(nil)
     }
 
-    private func show(view: AnyView, width: CGFloat, height: CGFloat, dismissOnClickAway: Bool) {
+    private func show(width: CGFloat, height: CGFloat, dismissOnClickAway: Bool) {
         let screen = NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let x = visible.midX - width / 2
@@ -111,12 +144,14 @@ final class AmbientHUDManager {
             p = existing
         } else {
             p = NonActivatingPanel(contentRect: frame)
-            panel = p
+            let hosting = NSHostingView(rootView: AmbientHUDRootView(controller: controller))
+            hosting.autoresizingMask = [.width, .height]
+            p.contentView = hosting
+            self.hostingView = hosting
+            self.panel = p
         }
 
-        let hosting = NSHostingView(rootView: view)
-        hosting.frame = NSRect(origin: .zero, size: frame.size)
-        p.contentView = hosting
+        hostingView?.frame = NSRect(origin: .zero, size: frame.size)
         p.setFrame(frame, display: true)
         p.orderFrontRegardless()
 
@@ -150,6 +185,29 @@ final class AmbientHUDManager {
 
 // MARK: - Ambient SwiftUI Views (Zero Vibeslop)
 
+private struct AmbientHUDRootView: View {
+    let controller: AppController
+
+    var body: some View {
+        Group {
+            switch controller.hudState {
+            case .idle:
+                if controller.isLiveListening {
+                    LiveArmedPillView(controller: controller)
+                } else {
+                    EmptyView()
+                }
+            case .listening, .acting, .error:
+                EdgePillView(controller: controller)
+            case .answer:
+                AnswerCardView(controller: controller)
+            case .confirming:
+                ConfirmationBarView(controller: controller)
+            }
+        }
+    }
+}
+
 struct LiveArmedPillView: View {
     let controller: AppController
 
@@ -163,7 +221,7 @@ struct LiveArmedPillView: View {
                 .foregroundStyle(.primary)
             Spacer(minLength: 2)
             Button("Stop") {
-                controller.stopLiveListening()
+                controller.stopLiveListening(disablePersisted: true)
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
@@ -205,7 +263,7 @@ struct EdgePillView: View {
                 if liveMode {
                     Spacer(minLength: 4)
                     Button("Stop") {
-                        controller.stopLiveListening()
+                        controller.stopLiveListening(disablePersisted: true)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
@@ -273,10 +331,18 @@ struct AnswerCardView: View {
                 }
 
                 ScrollView {
-                    Text(Self.markdownAttributed(text))
-                        .font(.system(size: 13))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                            if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                                Spacer().frame(height: 4)
+                            } else {
+                                Text(Self.markdownAttributed(line))
+                                    .font(.system(size: 13))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
                 }
             }
             .padding(14)
@@ -313,12 +379,12 @@ struct ConfirmationBarView: View {
 
                 Spacer(minLength: 8)
 
-                Button("Cancel") {
+                Button("Cancel (Esc)") {
                     controller.resolveConfirmation(approved: false)
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button("Allow") {
+                Button("Allow (↩)") {
                     controller.resolveConfirmation(approved: true)
                 }
                 .buttonStyle(.borderedProminent)
@@ -338,6 +404,8 @@ struct ConfirmationBarView: View {
 final class CommandBarManager {
     private let controller: AppController
     private var panel: KeyCapablePanel?
+    /// H2: Remember the app focused before Command Bar opened so submitting restores focus first.
+    private var previousApp: NSRunningApplication?
 
     init(controller: AppController) {
         self.controller = controller
@@ -345,13 +413,18 @@ final class CommandBarManager {
 
     func toggle() {
         if let p = panel, p.isVisible {
-            hide()
+            hide(restoreFocus: true)
         } else {
             show()
         }
     }
 
     func show() {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousApp = front
+        }
+
         let width: CGFloat = 560
         let height: CGFloat = 58
         let screen = NSScreen.main ?? NSScreen.screens.first
@@ -363,25 +436,24 @@ final class CommandBarManager {
             p = existing
         } else {
             p = KeyCapablePanel(contentRect: frame)
-            p.onDismiss = { [weak self] in self?.hide() }
+            p.onDismiss = { [weak self] in self?.hide(restoreFocus: false) }
             panel = p
         }
 
         let root = CommandBarView(
             isLiveListening: controller.isLiveListening,
             onSubmit: { [weak self] text in
-                self?.hide()
-                self?.controller.submitUserRequest(text)
+                self?.submitRestoringPreviousApp(text)
             },
             onCancel: { [weak self] in
-                self?.hide()
+                self?.hide(restoreFocus: true)
             },
             onStopLive: { [weak self] in
-                self?.controller.stopLiveListening()
-                self?.hide()
+                self?.controller.stopLiveListening(disablePersisted: true)
+                self?.hide(restoreFocus: true)
             },
             onOpenSettings: { [weak self] in
-                self?.hide()
+                self?.hide(restoreFocus: false)
                 self?.controller.onOpenSettings?()
             }
         )
@@ -391,8 +463,32 @@ final class CommandBarManager {
         p.makeKeyAndOrderFront(nil)
     }
 
-    func hide() {
+    func hide(restoreFocus: Bool = false) {
         panel?.orderOut(nil)
+        if restoreFocus, let prev = previousApp, !prev.isTerminated {
+            prev.activate()
+        }
+    }
+
+    /// H2: Restores focus to the previous app and waits up to 200 ms for macOS activation
+    /// before dispatching the turn so AX capture and Excluded Apps see the real target app.
+    private func submitRestoringPreviousApp(_ text: String) {
+        let target = previousApp
+        panel?.orderOut(nil)
+        if let target, !target.isTerminated {
+            target.activate()
+            Task { @MainActor [weak self] in
+                for _ in 0..<10 {
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+                self?.controller.submitUserRequest(text)
+            }
+        } else {
+            controller.submitUserRequest(text)
+        }
     }
 }
 

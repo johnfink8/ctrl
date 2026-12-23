@@ -34,11 +34,15 @@ public struct LocalEOSDetector: Sendable {
     public private(set) var noiseFloorRMS: Double = 0.0012
     private var consecutiveAboveCount = 0
     private var lastTranscriptFinal = false
+    /// Tracks steady/flat RMS during prolonged `.speaking` so constant fan/AC noise adapts the floor up instead of looping forever (H4).
+    private var speakingMinRMS: Double = 1.0
+    private var speakingMaxRMS: Double = 0.0
+    private var speakingFlatSince: Double?
 
     public init(
         sensitivity: Double = 0.5,
         silenceTimeoutMs: Int = 800,
-        minSpeechDurationMs: Int = 220,
+        minSpeechDurationMs: Int = 120,
         maxUtteranceSeconds: Double = 25.0,
         onsetFramesRequired: Int = 2
     ) {
@@ -67,6 +71,9 @@ public struct LocalEOSDetector: Sendable {
         phase = .idle
         consecutiveAboveCount = 0
         lastTranscriptFinal = false
+        speakingMinRMS = 1.0
+        speakingMaxRMS = 0.0
+        speakingFlatSince = nil
     }
 
     /// Optional hint from `DictationTranscriber` when it marks the latest segment `isFinal`.
@@ -85,6 +92,9 @@ public struct LocalEOSDetector: Sendable {
                 if consecutiveAboveCount >= onsetFramesRequired {
                     consecutiveAboveCount = 0
                     lastTranscriptFinal = false
+                    speakingMinRMS = clampedRMS
+                    speakingMaxRMS = clampedRMS
+                    speakingFlatSince = time
                     phase = .speaking(startedAt: time, lastVoiceAt: time)
                     return .speechStarted
                 }
@@ -101,6 +111,25 @@ public struct LocalEOSDetector: Sendable {
                 phase = .speaking(startedAt: startedAt, lastVoiceAt: lastVoiceAt)
             }
 
+            // H4: Detect steady, unmodulated background noise (e.g. fan/HVAC hum above threshold).
+            // Real speech has strong amplitude modulation (syllable peaks & dips); steady noise stays flat.
+            speakingMinRMS = min(speakingMinRMS, clampedRMS)
+            speakingMaxRMS = max(speakingMaxRMS, clampedRMS)
+            let ratio = speakingMaxRMS / max(0.0001, speakingMinRMS)
+            if ratio > 1.75 {
+                // Modulated speech detected — reset flat-noise tracker window
+                speakingMinRMS = clampedRMS
+                speakingMaxRMS = clampedRMS
+                speakingFlatSince = time
+            } else if let flatStart = speakingFlatSince, (time - flatStart) >= 2.2 {
+                // Continuous flat energy for >= 2.2s: raise ambient noise floor above this steady hum and discard!
+                noiseFloorRMS = min(0.05, max(noiseFloorRMS, clampedRMS * 1.15))
+                phase = .idle
+                lastTranscriptFinal = false
+                speakingFlatSince = nil
+                return .falseTriggerDiscarded
+            }
+
             let utteranceDuration = time - startedAt
             let silenceDuration = time - lastVoiceAt
             // If DictationTranscriber already finalized a clause, trim trailing wait by 25% for snappier EOS.
@@ -109,6 +138,7 @@ public struct LocalEOSDetector: Sendable {
             if utteranceDuration >= maxUtteranceSeconds || silenceDuration >= effectiveSilenceLimit {
                 phase = .idle
                 lastTranscriptFinal = false
+                speakingFlatSince = nil
                 let activeSpeechSpan = max(0, lastVoiceAt - startedAt)
                 if activeSpeechSpan < minSpeechDurationSeconds {
                     return .falseTriggerDiscarded

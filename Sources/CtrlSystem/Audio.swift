@@ -1,5 +1,6 @@
 import AudioToolbox
 @preconcurrency import AVFoundation
+import CtrlCore
 import Foundation
 
 /// Converts arbitrary hardware microphone PCM buffers to 24 kHz mono 16-bit PCM.
@@ -154,7 +155,7 @@ public final class MicStreamer: @unchecked Sendable {
         guard !running else { return }
         let input = engine.inputNode
         if var id = deviceID, let unit = input.audioUnit {
-            _ = AudioUnitSetProperty(
+            let status = AudioUnitSetProperty(
                 unit,
                 kAudioOutputUnitProperty_CurrentDevice,
                 kAudioUnitScope_Global,
@@ -162,6 +163,9 @@ public final class MicStreamer: @unchecked Sendable {
                 &id,
                 UInt32(MemoryLayout<UInt32>.size)
             )
+            if status != noErr {
+                CtrlLogger.shared.warn("audio", "Failed to select input device \(id) (OSStatus \(status)); falling back to default")
+            }
         }
         let fmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
         converter = PCMConverter(from: fmt)

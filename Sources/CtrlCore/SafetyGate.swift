@@ -8,6 +8,7 @@ public enum SafetyRisk: String, Codable, Equatable, Sendable {
     case financialOrAuth = "financial_or_auth"
     case memoryModification = "memory_modification"
     case systemSession = "system_session"
+    case excludedApp = "excluded_app"
 }
 
 public enum SafetyDecision: Equatable, Sendable {
@@ -29,6 +30,10 @@ public struct SafetyContext: Sendable {
     public var recentClipboardText: String?
     /// True if sensitive communication/private screen text was read in this turn.
     public var recentSensitiveRead: Bool
+    /// Bundle IDs (from Settings > Excluded Apps) that `ctrl` must NEVER read or control.
+    public var excludedBundleIDs: [String]
+    /// Resolved bundle ID of an explicit target app argument (e.g. `open_app("1Password")`), if known.
+    public var targetBundleID: String?
 
     public init(
         toolName: String,
@@ -37,7 +42,9 @@ public struct SafetyContext: Sendable {
         frontmostBundleID: String? = nil,
         targetElement: AXElementInfo? = nil,
         recentClipboardText: String? = nil,
-        recentSensitiveRead: Bool = false
+        recentSensitiveRead: Bool = false,
+        excludedBundleIDs: [String] = [],
+        targetBundleID: String? = nil
     ) {
         self.toolName = toolName
         self.arguments = arguments
@@ -46,6 +53,8 @@ public struct SafetyContext: Sendable {
         self.targetElement = targetElement
         self.recentClipboardText = recentClipboardText
         self.recentSensitiveRead = recentSensitiveRead
+        self.excludedBundleIDs = excludedBundleIDs
+        self.targetBundleID = targetBundleID
     }
 }
 
@@ -144,11 +153,61 @@ public enum SafetyGate {
         return false
     }
 
+    public static func isExcluded(
+        bundleID: String?,
+        appName: String?,
+        excludedBundleIDs: [String]
+    ) -> Bool {
+        guard !excludedBundleIDs.isEmpty else { return false }
+        let excludedLower = excludedBundleIDs.map { $0.lowercased() }
+        if let b = bundleID?.lowercased(), !b.isEmpty {
+            if excludedLower.contains(b) { return true }
+        }
+        if let rawName = appName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawName.isEmpty {
+            if excludedLower.contains(rawName) { return true }
+            let compactName = rawName.components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
+            guard compactName.count >= 3 else { return false }
+            for ex in excludedLower {
+                let segments = ex.split(separator: ".").map(String.init)
+                if segments.contains(where: { $0 == compactName || $0.replacingOccurrences(of: "-", with: "") == compactName }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     public static func evaluate(_ ctx: SafetyContext) -> SafetyDecision {
         let frontUnknown = (ctx.frontmostAppName == nil && ctx.frontmostBundleID == nil)
         let inTerminal = isTerminalOrIDE(appName: ctx.frontmostAppName, bundleID: ctx.frontmostBundleID)
         let inMessaging = isMessagingApp(appName: ctx.frontmostAppName, bundleID: ctx.frontmostBundleID)
         let appLabel = ctx.frontmostAppName ?? ctx.frontmostBundleID ?? "unknown frontmost app"
+
+        // H1: Enforce Excluded Apps ("Never Read or Controlled") at the tool level before ANY tool runs.
+        if !ctx.excludedBundleIDs.isEmpty {
+            let explicitAppArg = (try? ctx.arguments.optionalString("app"))
+            let targetsAppArg = ["get_ax_elements", "open_app", "query_app", "look_at_screen"].contains(ctx.toolName)
+            let actsOnFrontmost = [
+                "get_ax_elements", "look_at_screen", "ax_press", "ax_set_value",
+                "key_chord", "type_text", "click_point", "scroll", "drag", "read_clipboard",
+            ].contains(ctx.toolName)
+
+            if targetsAppArg,
+               isExcluded(bundleID: ctx.targetBundleID, appName: explicitAppArg, excludedBundleIDs: ctx.excludedBundleIDs) {
+                return .hardDeny(
+                    risk: .excludedApp,
+                    reason: "Target app '\(explicitAppArg ?? ctx.targetBundleID ?? "excluded")' is in Excluded Apps (never read or controlled)."
+                )
+            }
+            if actsOnFrontmost && (explicitAppArg == nil || ctx.toolName != "open_app") {
+                if isExcluded(bundleID: ctx.frontmostBundleID, appName: ctx.frontmostAppName, excludedBundleIDs: ctx.excludedBundleIDs) {
+                    return .hardDeny(
+                        risk: .excludedApp,
+                        reason: "Frontmost app '\(appLabel)' is in Excluded Apps (never read or controlled)."
+                    )
+                }
+            }
+        }
 
         switch ctx.toolName {
         // Strictly read-only / navigation tools

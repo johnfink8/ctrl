@@ -64,6 +64,11 @@ public protocol DesktopEnvironment: Sendable {
     func setClipboard(_ text: String) async -> ToolExecutionResult
     func scrollAtPointer(dyPx: Int) async -> ToolExecutionResult
     func releaseHeldInput() async
+    func resolveBundleID(for appName: String) async -> String?
+}
+
+public extension DesktopEnvironment {
+    func resolveBundleID(for appName: String) async -> String? { nil }
 }
 
 /// Live macOS desktop environment backed by `AXSearch`, `DesktopExecutor`, `Apps`, and `AppQuery`.
@@ -84,6 +89,24 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             bundleID: app.bundleIdentifier,
             pid: app.processIdentifier
         )
+    }
+
+    public func resolveBundleID(for appName: String) -> String? {
+        if let running = Apps.find(appName), let bid = running.bundleIdentifier {
+            return bid
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appName),
+           let bundle = Bundle(url: url), let bid = bundle.bundleIdentifier {
+            return bid
+        }
+        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        for dir in ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications"] {
+            let candidate = "\(dir)/\(trimmed.hasSuffix(".app") ? trimmed : "\(trimmed).app")"
+            if let bundle = Bundle(path: candidate), let bid = bundle.bundleIdentifier {
+                return bid
+            }
+        }
+        return nil
     }
 
     public func captureFrontmostAX(limit: Int) -> CapturedAXContext? {
@@ -259,7 +282,7 @@ public actor TurnCoordinator {
 
     // Explicit FIFO turn serialization (Swift actors are reentrant across `await`!).
     private var turnInProgress = false
-    private var turnWaiters: [CheckedContinuation<Void, Never>] = []
+    private var turnWaiters: [CheckedContinuation<Bool, Never>] = []
     private var activeWorkTask: Task<TurnResult, Never>?
     private var cancelReason: String?
 
@@ -299,17 +322,30 @@ public actor TurnCoordinator {
         self.config = newConfig
     }
 
-    /// Cancels any active turn immediately and releases held OS keys/mouse buttons.
-    /// Wired directly to `UserInputTap` (`Esc Esc` / user takeover) and Tier 0 `"stop"`.
+    /// Cancels the active turn immediately and releases held OS keys/mouse buttons.
+    /// Wired to user takeover and Tier 0 `"stop"`.
     public func cancelCurrentTurn(reason: String = "cancelled by user") async {
         cancelReason = reason
         activeWorkTask?.cancel()
         await environment.releaseHeldInput()
     }
 
+    /// B3: Cancels the active turn AND flushes every queued turn waiting for a slot so nothing
+    /// runs after `Esc Esc` kill switch or app shutdown.
+    public func cancelAllTurns(reason: String = "Esc Esc kill switch") async {
+        cancelReason = reason
+        let queued = turnWaiters
+        turnWaiters.removeAll()
+        for waiter in queued {
+            waiter.resume(returning: false)
+        }
+        activeWorkTask?.cancel()
+        await environment.releaseHeldInput()
+    }
+
     /// Starts a fresh append-only thread (reloading profile and global rules into Zone 1).
     public func resetThread() async throws {
-        await acquireTurnSlot()
+        guard await acquireTurnSlot() else { return }
         defer { releaseTurnSlot() }
         let profile = try store.loadProfile()
         let globalRules = try store.listAppRules(globalOnly: true).map(\.ruleText)
@@ -327,7 +363,7 @@ public actor TurnCoordinator {
     /// so the first real user turn strictly extends the already-cached prefix on `sfnx`.
     @discardableResult
     public func warmUpThread() async throws -> ChatResponse {
-        await acquireTurnSlot()
+        guard await acquireTurnSlot() else { throw CancellationError() }
         defer { releaseTurnSlot() }
         let seedMessages = thread.fullMessages + [.userText(ThreadSession.warmupPrompt)]
         let opts = ChatRequestOptions(
@@ -369,7 +405,23 @@ public actor TurnCoordinator {
             )
         }
 
-        await acquireTurnSlot()
+        let acquired = await acquireTurnSlot()
+        guard acquired else {
+            let traceID = Self.newTraceID()
+            let reason = cancelReason ?? "cancelled while queued"
+            recordTraceSafe(
+                traceID: traceID, userText: userText, frontApp: nil,
+                promptTokens: 0, cachedTokens: 0, completionTokens: 0,
+                ttftMs: 0, totalMs: 0, toolInvocations: [],
+                status: .cancelled, error: reason
+            )
+            return TurnResult(
+                traceID: traceID, status: .cancelled, answerText: "",
+                toolInvocations: [], pendingConfirmation: nil, steps: 0,
+                promptTokens: 0, cachedTokens: 0, completionTokens: 0,
+                firstTTFTMs: 0, totalMs: 0, error: reason, hadPreToolNarration: false
+            )
+        }
         defer {
             activeWorkTask = nil
             cancelReason = nil
@@ -406,12 +458,12 @@ public actor TurnCoordinator {
         await environment.releaseHeldInput()
     }
 
-    private func acquireTurnSlot() async {
+    private func acquireTurnSlot() async -> Bool {
         if !turnInProgress {
             turnInProgress = true
-            return
+            return true
         }
-        await withCheckedContinuation { cont in
+        return await withCheckedContinuation { cont in
             turnWaiters.append(cont)
         }
     }
@@ -419,7 +471,7 @@ public actor TurnCoordinator {
     private func releaseTurnSlot() {
         if !turnWaiters.isEmpty {
             let next = turnWaiters.removeFirst()
-            next.resume()
+            next.resume(returning: true)
         } else {
             turnInProgress = false
         }
@@ -456,11 +508,16 @@ public actor TurnCoordinator {
             )
         }
 
-        // 2. Capture frontmost AX observation (compact <=50 rows)
+        // 2. Capture frontmost AX observation (compact <=50 rows) — H1: never read AX of an Excluded App!
         let initialFront = await environment.frontmostApp()
+        let initialFrontExcluded = SafetyGate.isExcluded(
+            bundleID: initialFront?.bundleID,
+            appName: initialFront?.name,
+            excludedBundleIDs: config.excludedBundleIDs
+        )
         var axContext: CapturedAXContext? = nil
         var observation = DesktopObservation(appName: initialFront?.name, bundleID: initialFront?.bundleID, pid: initialFront?.pid)
-        if captureAX {
+        if captureAX && !initialFrontExcluded {
             axContext = await environment.captureFrontmostAX(limit: ElementOrdering.defaultLimit)
             if let ax = axContext {
                 let appRules: [String]
@@ -506,6 +563,7 @@ public actor TurnCoordinator {
         var hadPreToolNarration = false
         var lastCallSignature: String?
         var repeatedCallCount = 0
+        var lastStepHadFailure = false
 
         // 3. Bounded Tier 1 loop
         for step in 1...limits.maxSteps {
@@ -518,13 +576,16 @@ public actor TurnCoordinator {
                 )
             }
 
+            let shouldThink = config.thinkingMode == .on ||
+                (config.thinkingMode == .escalate && (step >= 4 || lastStepHadFailure))
             let opts = ChatRequestOptions(
                 model: config.modelID,
-                enableThinking: config.thinkingMode == .on,
+                enableThinking: shouldThink,
                 maxTokens: 1024,
                 temperature: 0.0,
-                timeoutSeconds: config.actionTimeoutSeconds
+                timeoutSeconds: shouldThink ? config.visionTimeoutSeconds : config.actionTimeoutSeconds
             )
+            lastStepHadFailure = false
 
             let response: ChatResponse
             do {
@@ -698,13 +759,17 @@ public actor TurnCoordinator {
                     }
                 }
 
-                // BLOCKER 1 FIX: Always query the REAL current OS frontmost application right before SafetyGate!
+                // BLOCKER 1 + H1 FIX: Query REAL frontmost app & resolve explicit target app bundle ID before SafetyGate!
                 let liveFrontBefore = await environment.frontmostApp()
                 var targetEl: AXElementInfo?
                 if (call.name == "ax_press" || call.name == "ax_set_value"),
                    let tid = try? call.arguments.optionalString("table_id"),
                    let eid = try? call.arguments.optionalInt("element_id") {
                     targetEl = await environment.lookupElement(tableID: tid, elementID: eid)
+                }
+                var resolvedTargetBundleID: String?
+                if let explicitApp = try? call.arguments.optionalString("app"), !explicitApp.isEmpty {
+                    resolvedTargetBundleID = await environment.resolveBundleID(for: explicitApp)
                 }
 
                 let safetyCtx = SafetyContext(
@@ -714,7 +779,9 @@ public actor TurnCoordinator {
                     frontmostBundleID: liveFrontBefore?.bundleID,
                     targetElement: targetEl,
                     recentClipboardText: recentClipboardText,
-                    recentSensitiveRead: recentSensitiveRead
+                    recentSensitiveRead: recentSensitiveRead,
+                    excludedBundleIDs: config.excludedBundleIDs,
+                    targetBundleID: resolvedTargetBundleID
                 )
 
                 var wasConfirmedNow = false
@@ -798,6 +865,7 @@ public actor TurnCoordinator {
 
                 // Dispatch tool execution — all errors become structured JSON ToolResults!
                 let dispatched = await dispatchTool(call)
+                if !dispatched.ok { lastStepHadFailure = true }
                 if let clip = dispatched.clipboardRead {
                     recentClipboardText = clip
                     recentSensitiveRead = true

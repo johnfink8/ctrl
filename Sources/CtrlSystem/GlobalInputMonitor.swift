@@ -15,9 +15,11 @@ public final class GlobalInputMonitor: @unchecked Sendable {
     public var onPTTFinishListening: (@Sendable () -> Void)?
     public var onCommandBarToggle: (@Sendable () -> Void)?
     public var onEscape: (@Sendable () -> Void)?
+    public var onConfirmApprove: (@Sendable () -> Void)?
     public var onKillSwitch: (@Sendable () -> Void)?
     public var onUserTakeover: (@Sendable () -> Void)?
     public var agentBusy: @Sendable () -> Bool = { false }
+    public var awaitingConfirmation: @Sendable () -> Bool = { false }
 
     public private(set) var error: String?
     public private(set) var isRunning = false
@@ -75,20 +77,32 @@ public final class GlobalInputMonitor: @unchecked Sendable {
             let me = Unmanaged<GlobalInputMonitor>.fromOpaque(refcon).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                 if let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) }
-            } else {
-                me.handleCGEvent(type, event)
+                return Unmanaged.passUnretained(event)
             }
-            return Unmanaged.passUnretained(event)
+            let swallow = me.handleCGEvent(type, event)
+            return swallow ? nil : Unmanaged.passUnretained(event)
         }
 
-        guard let t = CGEvent.tapCreate(
+        // H3: Prefer an active tap (`.defaultTap`) so Command Bar (`⌥Space`), custom PTT combos,
+        // and confirmation `Return`/`Esc` are swallowed instead of typing into the focused app.
+        // Fall back to `.listenOnly` if only Input Monitoring is granted.
+        let createdTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: UserInputTap.mask,
+            callback: cb,
+            userInfo: ref
+        ) ?? CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .listenOnly,
             eventsOfInterest: UserInputTap.mask,
             callback: cb,
             userInfo: ref
-        ) else {
+        )
+
+        guard let t = createdTap else {
             lock.lock()
             error = "Cannot start global hotkey monitor (grant Accessibility or Input Monitoring in System Settings)."
             lock.unlock()
@@ -123,17 +137,37 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         if let s { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
     }
 
-    private func handleCGEvent(_ type: CGEventType, _ event: CGEvent) {
+    /// Processes one CGEvent. Returns `true` when the active tap should swallow the event
+    /// (e.g. `⌥Space` Command Bar shortcut, custom PTT combo, or Return/Esc while confirming).
+    private func handleCGEvent(_ type: CGEventType, _ event: CGEvent) -> Bool {
         let userData = event.getIntegerValueField(.eventSourceUserData)
-        if userData == Ctrl.eventTag { return }
+        if userData == Ctrl.eventTag { return false }
         let now = clock.now()
+        let rawFlags = event.flags.rawValue & UserInputTap.modifierMask
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
 
-        // 1. Feed UserInputTap / InputArbiter (Esc Esc killswitch + user takeover)
+        // B1: Keyboard approve (`Return`) / deny (`Esc`) while a confirmation bar is open.
+        // Only physical non-synthetic events reach here (`userData != Ctrl.eventTag`).
+        let isConfirming = awaitingConfirmation()
+        if isConfirming && type == .keyDown {
+            let noMods = (rawFlags & ~CGEventFlags.maskAlphaShift.rawValue) == 0
+            if keyCode == Keys.codes["return"] && noMods {
+                onConfirmApprove?()
+                return true
+            }
+            if keyCode == Keys.escapeKeyCode {
+                onEscape?()
+                return true
+            }
+        }
+
+        // 1. Feed UserInputTap / InputArbiter (Esc Esc killswitch + user takeover).
+        // B1: Takeover is suspended while awaiting confirmation so moving/clicking Allow never cancels!
         if let observed = UserInputTap.observe(type, event, time: now) {
             if observed.kind == .keyDown, observed.keyCode == Keys.escapeKeyCode {
                 onEscape?()
             }
-            let busy = agentBusy()
+            let busy = !isConfirming && agentBusy()
             lock.lock()
             let decision = arbiter.observe(observed, agentBusy: busy)
             lock.unlock()
@@ -147,18 +181,16 @@ public final class GlobalInputMonitor: @unchecked Sendable {
             }
         }
 
-        // 2. Check Command Bar shortcut (`keyDown` matching configured combo)
-        let rawFlags = event.flags.rawValue & UserInputTap.modifierMask
-        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        // 2. Check Command Bar shortcut (`keyDown` matching configured combo) — swallow so ⌥Space never types NBSP!
         if type == .keyDown {
             lock.lock()
             let combo = commandBarCombo
             lock.unlock()
             if let combo, keyCode == combo.keyCode, (rawFlags & combo.requiredFlags) == combo.requiredFlags {
-                // Ensure no unrelated extra modifiers (e.g. Shift+Option+Space doesn't misfire Option+Space)
                 let extraMods = rawFlags & ~combo.requiredFlags & ~CGEventFlags.maskAlphaShift.rawValue
                 if extraMods == 0 {
                     onCommandBarToggle?()
+                    return true
                 }
             }
         }
@@ -178,8 +210,10 @@ public final class GlobalInputMonitor: @unchecked Sendable {
             pttEvent = nil
         }
 
-        guard let pttEvent else { return }
+        guard let pttEvent else { return false }
         lock.lock()
+        let isCustomCombo: Bool
+        if case .customCombo = ptt.trigger { isCustomCombo = true } else { isCustomCombo = false }
         let effect = ptt.handle(pttEvent)
         if effect == .beginPreCapture {
             scheduleArmTimerLocked(delaySeconds: ptt.holdThresholdSeconds)
@@ -189,6 +223,11 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         lock.unlock()
 
         dispatchEffect(effect)
+        // H3: Swallow custom PTT combo keyDown/keyUp so it doesn't type into focused apps; never swallow bare modifiers.
+        if isCustomCombo && (effect == .startListening || effect == .finishListening) && (type == .keyDown || type == .keyUp) {
+            return true
+        }
+        return false
     }
 
     private func scheduleArmTimerLocked(delaySeconds: Double) {
@@ -227,6 +266,8 @@ public final class GlobalInputMonitor: @unchecked Sendable {
     private static func parseShortcut(_ combo: String) -> (keyCode: UInt16, requiredFlags: UInt64)? {
         guard let keys = Keys.parseCombo(combo) else { return nil }
         let mods = keys.filter(Keys.isModifier)
+        // M3 defense-in-depth: never register a modifier-less single letter as a global hotkey.
+        guard !mods.isEmpty else { return nil }
         guard let main = keys.first(where: { !Keys.isModifier($0) }),
               let code = Keys.codes[main] else { return nil }
         return (code, Keys.flags(for: mods))

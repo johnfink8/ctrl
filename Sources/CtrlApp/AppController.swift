@@ -32,7 +32,11 @@ final class AppController {
     // Live UI & voice state
     var hudState: HUDState = .idle
     var isLiveListening: Bool = false
-    var isTurnRunning: Bool = false
+    /// H8: Ref-counted active turns so overlapping/queued turns never drop takeover protection early.
+    private var activeTurnCount: Int = 0
+    var isTurnRunning: Bool { activeTurnCount > 0 }
+    /// B1/B2: True while a confirmation bar is open and awaiting user Allow/Cancel.
+    private(set) var isAwaitingConfirmation: Bool = false
     var hotkeysActive: Bool = false
     var hotkeysError: String?
 
@@ -71,6 +75,10 @@ final class AppController {
     private let mic = MicStreamer()
     private var streamingSTT: StreamingDictationSession?
     private var streamingStartTask: Task<Void, Never>?
+    private var finalizeTask: Task<Void, Never>?
+    private var pttSafetyTimer: Task<Void, Never>?
+    private var voiceGeneration: UInt64 = 0
+    private var hudGeneration: UInt64 = 0
     private var sfnxPCMBuffer = Data()
     private var preRoll = AudioPreRollBuffer(maxChunks: 20)
     private var eosDetector: LocalEOSDetector
@@ -79,6 +87,7 @@ final class AppController {
     private var confirmationContinuation: CheckedContinuation<ConfirmationOutcome, Never>?
     private var pttActive = false
     private var liveSessionStarted = false
+    private var liveHasTranscript = false
     private var streamingAnswerBuffer = ""
 
     // Panel visibility hooks wired by CtrlAppDelegate
@@ -123,6 +132,14 @@ final class AppController {
         hotkeysActive = inputMonitor.start()
         hotkeysError = inputMonitor.error
         Task {
+            // M10: Ensure macOS 26 Apple Dictation ANE assets are installed proactively.
+            if config.sttBackend == .appleDictation {
+                do {
+                    try await AppleDictationSTT().ensureAssetsInstalled()
+                } catch {
+                    CtrlLogger.shared.warn("stt", "Apple Dictation asset check failed: \(error)")
+                }
+            }
             await discoverAndWarmUp()
             if config.liveVADEnabled {
                 startLiveListening()
@@ -131,11 +148,16 @@ final class AppController {
     }
 
     func shutdown() {
-        stopLiveListening()
+        // M1: App quit stops the mic WITHOUT flipping persisted `config.liveVADEnabled` off!
+        voiceGeneration &+= 1
+        finalizeTask?.cancel()
+        finalizeTask = nil
+        stopLiveListening(disablePersisted: false)
         cancelVoiceCapture()
+        resolveConfirmation(approved: false, reason: "app quitting")
         inputMonitor.stop()
         if let coord = coordinator {
-            Task { await coord.cancelCurrentTurn(reason: "app quitting") }
+            Task { await coord.cancelAllTurns(reason: "app quitting") }
         }
     }
 
@@ -144,11 +166,19 @@ final class AppController {
         let oldURL = config.serverBaseURL
         let oldModel = config.modelID
         let oldLive = config.liveVADEnabled
+        let oldMic = config.microphoneDeviceID
+        let oldTrigger = config.pushToTalkTrigger
         mutate(&config)
         do {
             try configStore.save(config)
         } catch {
             CtrlLogger.shared.error("app", "Failed to save config: \(error)")
+        }
+
+        // M12: Changing PTT trigger mid-hold cancels active PTT capture so the mic is never stranded.
+        if oldTrigger != config.pushToTalkTrigger && pttActive {
+            cancelVoiceCapture()
+            setHUD(.idle)
         }
 
         inputMonitor.updateSettings(
@@ -160,6 +190,19 @@ final class AppController {
         eosDetector.sensitivity = config.vadSensitivity
         eosDetector.silenceTimeoutSeconds = Double(max(200, config.vadSilenceMs)) / 1000.0
         mic.deviceID = config.microphoneDeviceID
+
+        // M9: Switching microphone device while Live is running restarts the audio tap onto the new device.
+        if oldMic != config.microphoneDeviceID && isLiveListening && !pttActive {
+            mic.stop()
+            do {
+                configureMicRouter()
+                try mic.start()
+            } catch {
+                CtrlLogger.shared.error("audio", "Failed to switch microphone: \(error)")
+                setHUD(.error("Microphone switch failed: \(error.localizedDescription)"))
+                scheduleAutoDismiss(after: 3.0)
+            }
+        }
 
         if oldURL != config.serverBaseURL {
             rebuildCoordinator()
@@ -176,7 +219,7 @@ final class AppController {
             if config.liveVADEnabled {
                 startLiveListening()
             } else {
-                stopLiveListening()
+                stopLiveListening(disablePersisted: false)
             }
         }
     }
@@ -203,9 +246,12 @@ final class AppController {
             let models = try await client.listModels(timeoutSeconds: 6)
             discoveredModels = models
             isServerReachable = true
-            let active = models.first(where: { $0.id == config.modelID }) ?? models.first
-            if let active, active.id != config.modelID {
-                applyConfig { $0.modelID = active.id }
+            // M5: Never silently swap the user's configured model; report a clear status warning if missing.
+            if !models.isEmpty && !models.contains(where: { $0.id == config.modelID }) {
+                let avail = models.map(\.id).prefix(3).joined(separator: ", ")
+                serverStatusText = "Model '\(config.modelID)' not found on server (available: \(avail))"
+                CtrlLogger.shared.warn("app", serverStatusText)
+                return
             }
             if let coord = coordinator {
                 let warm = try await coord.warmUpThread()
@@ -250,7 +296,7 @@ final class AppController {
         let normalized = text.lowercased()
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         if isLiveListening && Self.isStopListeningPhrase(normalized) {
-            stopLiveListening()
+            stopLiveListening(disablePersisted: true)
             setHUD(.acting(status: "Live listening off"))
             scheduleAutoDismiss(after: 1.2)
             return
@@ -263,19 +309,23 @@ final class AppController {
 
         // Respect excluded apps (e.g. password managers) before touching AX or posting input!
         if let frontBundle = Apps.frontmost?.bundleIdentifier,
-           config.excludedBundleIDs.contains(where: { $0.caseInsensitiveCompare(frontBundle) == .orderedSame }) {
+           SafetyGate.isExcluded(bundleID: frontBundle, appName: Apps.frontmost?.localizedName, excludedBundleIDs: config.excludedBundleIDs) {
             setHUD(.error("Paused: \(Apps.frontmost?.localizedName ?? frontBundle) is in Excluded Apps."))
             scheduleAutoDismiss(after: 2.5)
             return
         }
 
         pillDismissTask?.cancel()
-        isTurnRunning = true
+        activeTurnCount += 1
         streamingAnswerBuffer = ""
         onStatusGlyphAccentChanged?(true)
         setHUD(.acting(status: text))
 
         Task {
+            defer {
+                self.activeTurnCount = max(0, self.activeTurnCount - 1)
+                self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening)
+            }
             let result = await coord.runTurn(
                 userText: text,
                 captureAX: true,
@@ -303,8 +353,6 @@ final class AppController {
                 }
             )
 
-            self.isTurnRunning = false
-            self.onStatusGlyphAccentChanged?(self.isLiveListening)
             self.reloadTraces()
 
             switch result.status {
@@ -330,7 +378,7 @@ final class AppController {
         }
     }
 
-    func resolveConfirmation(approved: Bool) {
+    func resolveConfirmation(approved: Bool, reason: String = "Cancelled by user") {
         // Security: never allow synthetic input posted by ctrl to approve its own confirmation bar!
         if approved && InjectedInput.shared.posting {
             CtrlLogger.shared.warn("safety", "Rejected confirmation click while synthetic input was in flight")
@@ -338,13 +386,14 @@ final class AppController {
         }
         guard let cont = confirmationContinuation else { return }
         confirmationContinuation = nil
+        isAwaitingConfirmation = false
         if approved {
-            setHUD(.acting(status: "Allowed…"))
+            setHUD(.acting(status: "Allowed…"), force: true)
             cont.resume(returning: .approved)
         } else {
-            setHUD(.acting(status: "Cancelled"))
+            setHUD(.acting(status: "Cancelled"), force: true)
             scheduleAutoDismiss(after: 1.0)
-            cont.resume(returning: .denied(reason: "Cancelled by user"))
+            cont.resume(returning: .denied(reason: reason))
         }
     }
 
@@ -352,14 +401,37 @@ final class AppController {
         pillDismissTask?.cancel()
         if confirmationContinuation != nil {
             resolveConfirmation(approved: false)
+            return
         }
         setHUD(.idle)
     }
 
+    /// B2: Cancellation-safe confirmation prompt. If the turn task is cancelled (timeout, `Esc Esc`,
+    /// or shutdown), `withTaskCancellationHandler` immediately resolves the continuation as denied
+    /// so the turn slot is NEVER deadlocked.
     private func requestUserConfirmation(summary: String, risk: SafetyRisk, source: String) async -> ConfirmationOutcome {
-        setHUD(.confirming(summary: summary, risk: risk, source: source))
-        return await withCheckedContinuation { cont in
-            self.confirmationContinuation = cont
+        if Task.isCancelled {
+            return .denied(reason: "Cancelled before confirmation")
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                // Defensive: if a prior continuation somehow lingered, deny it so it can never leak.
+                if let prior = self.confirmationContinuation {
+                    self.confirmationContinuation = nil
+                    prior.resume(returning: .denied(reason: "Superseded"))
+                }
+                self.confirmationContinuation = cont
+                self.isAwaitingConfirmation = true
+                self.pillDismissTask?.cancel()
+                self.setHUD(.confirming(summary: summary, risk: risk, source: source), force: true)
+                if Task.isCancelled {
+                    self.resolveConfirmation(approved: false, reason: "Cancelled")
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resolveConfirmation(approved: false, reason: "Cancelled")
+            }
         }
     }
 
@@ -367,9 +439,45 @@ final class AppController {
 
     func toggleLiveListening() {
         if isLiveListening {
-            stopLiveListening()
+            stopLiveListening(disablePersisted: true)
         } else {
+            if !config.liveVADEnabled {
+                config.liveVADEnabled = true
+                try? configStore.save(config)
+            }
             startLiveListening()
+        }
+    }
+
+    /// H5: Single unified audio chunk router for both Push-to-Talk and Hands-Free Live Mode
+    /// so holding `⌃` while Live is active smoothly takes over the mic without dropping frames.
+    private func configureMicRouter() {
+        mic.deviceID = config.microphoneDeviceID
+        mic.onRawBuffer = nil
+        mic.onChunk = { [weak self] pcm in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.pttActive {
+                    self.handlePTTChunk(pcm)
+                } else if self.isLiveListening {
+                    self.handleLiveVADChunk(pcm)
+                } else {
+                    self.preRoll.append(pcm)
+                }
+            }
+        }
+    }
+
+    private func handlePTTChunk(_ pcm: Data) {
+        if config.sttBackend == .sfnx {
+            sfnxPCMBuffer.append(pcm)
+        } else {
+            streamingSTT?.appendPCM24kMono(pcm)
+        }
+        let samples = pcm.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        let lvl = AudioLevel.level(samples)
+        if case .listening(let txt, _, let live) = hudState {
+            setHUD(.listening(transcript: txt, level: lvl, liveMode: live))
         }
     }
 
@@ -386,18 +494,12 @@ final class AppController {
         }
         isLiveListening = true
         liveSessionStarted = false
+        liveHasTranscript = false
         eosDetector.reset()
         preRoll = AudioPreRollBuffer(maxChunks: 20)
         onStatusGlyphAccentChanged?(true)
 
-        mic.deviceID = config.microphoneDeviceID
-        mic.onRawBuffer = nil
-        mic.onChunk = { [weak self] pcm in
-            Task { @MainActor [weak self] in
-                guard let self, self.isLiveListening, !self.pttActive else { return }
-                self.handleLiveVADChunk(pcm)
-            }
-        }
+        configureMicRouter()
         do {
             try mic.start()
             onHUDStateChanged?(hudState)
@@ -409,18 +511,24 @@ final class AppController {
         }
     }
 
-    func stopLiveListening() {
+    /// Stops Hands-Free Live Mode. Pass `disablePersisted: true` for explicit user stop actions
+    /// (`Stop` button, `Esc Esc`, `"stop listening"` / `"mute control"`, menu toggle) and `false`
+    /// for app shutdown (M1: quitting preserves the user's saved Live preference).
+    func stopLiveListening(disablePersisted: Bool = true) {
         let wasLive = isLiveListening
         isLiveListening = false
         liveSessionStarted = false
-        if config.liveVADEnabled {
+        liveHasTranscript = false
+        if disablePersisted && config.liveVADEnabled {
             config.liveVADEnabled = false
             try? configStore.save(config)
         }
         guard wasLive else { return }
-        streamingSTT?.cancel()
-        streamingSTT = nil
         if !pttActive {
+            streamingSTT?.cancel()
+            streamingSTT = nil
+            streamingStartTask?.cancel()
+            streamingStartTask = nil
             mic.stop()
             onStatusGlyphAccentChanged?(isTurnRunning)
         }
@@ -454,6 +562,7 @@ final class AppController {
         switch ev {
         case .speechStarted:
             liveSessionStarted = true
+            liveHasTranscript = false
             sfnxPCMBuffer.removeAll(keepingCapacity: true)
             var preRollBytes = Data()
             for chunk in preRoll.drain() {
@@ -466,11 +575,16 @@ final class AppController {
             }
         case .speechEnded:
             liveSessionStarted = false
-            finalizeVoiceAndDispatch()
+            let hadText = liveHasTranscript
+            liveHasTranscript = false
+            finalizeVoiceAndDispatch(liveMode: true, hadLivePartial: hadText)
         case .falseTriggerDiscarded:
             liveSessionStarted = false
+            liveHasTranscript = false
             streamingSTT?.cancel()
             streamingSTT = nil
+            streamingStartTask?.cancel()
+            streamingStartTask = nil
             sfnxPCMBuffer.removeAll(keepingCapacity: true)
             setHUD(.idle)
         case .none:
@@ -481,55 +595,56 @@ final class AppController {
     }
 
     private func handlePTTBeginPreCapture() {
-        guard !isLiveListening else { return }
-        guard MicStreamer.permission == .authorized else { return }
-        preRoll = AudioPreRollBuffer(maxChunks: 20)
-        sfnxPCMBuffer.removeAll(keepingCapacity: true)
-        mic.deviceID = config.microphoneDeviceID
-        mic.onRawBuffer = nil
-        mic.onChunk = { [weak self] pcm in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.pttActive {
-                    if self.config.sttBackend == .sfnx {
-                        self.sfnxPCMBuffer.append(pcm)
-                    } else {
-                        self.streamingSTT?.appendPCM24kMono(pcm)
-                    }
-                    let samples = pcm.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
-                    let lvl = AudioLevel.level(samples)
-                    if case .listening(let txt, _, let live) = self.hudState {
-                        self.setHUD(.listening(transcript: txt, level: lvl, liveMode: live))
-                    }
-                } else {
-                    self.preRoll.append(pcm)
-                }
-            }
-        }
-        try? mic.start()
+        // M2: Do NOT start the microphone on initial modifier-down (<180ms hold threshold) so
+        // ordinary `Ctrl+C`, `Ctrl+R`, and `Ctrl+Click` never touch the mic or flash the orange dot.
+        // If Live Mode already has the mic running, `preRoll` is already populated.
     }
 
     private func handlePTTCancelPreCapture() {
-        guard !isLiveListening else { return }
-        pttActive = false
-        streamingSTT?.cancel()
-        streamingSTT = nil
-        mic.stop()
-        sfnxPCMBuffer.removeAll(keepingCapacity: true)
+        // H7: Also handles slow-chord cancellation (e.g. hold Control > 180ms then press C or click).
+        guard pttActive else { return }
+        cancelVoiceCapture()
+        setHUD(.idle)
     }
 
     private func handlePTTStartListening() {
         guard MicStreamer.permission == .authorized else {
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 Task { @MainActor [weak self] in self?.refreshPermissionsAndDevices() }
             }
             setHUD(.error("Grant Microphone access to use Push-to-Talk."))
             scheduleAutoDismiss(after: 2.5)
             return
         }
+
+        // H5: If Live Mode had a partial utterance in flight, cleanly yield the mic to Push-to-Talk.
+        if liveSessionStarted {
+            liveSessionStarted = false
+            liveHasTranscript = false
+            streamingSTT?.cancel()
+            streamingSTT = nil
+            streamingStartTask?.cancel()
+            streamingStartTask = nil
+            eosDetector.reset()
+        }
+
+        configureMicRouter()
+        if !mic.running {
+            do {
+                try mic.start()
+            } catch {
+                // M5: Fail loudly instead of displaying "Listening…" when the mic cannot start.
+                CtrlLogger.shared.error("audio", "Push-to-Talk mic.start failed: \(error)")
+                setHUD(.error("Microphone failed to start: \(error.localizedDescription)"))
+                scheduleAutoDismiss(after: 3.0)
+                return
+            }
+        }
+
         pttActive = true
         onStatusGlyphAccentChanged?(true)
         pillDismissTask?.cancel()
+        sfnxPCMBuffer.removeAll(keepingCapacity: true)
         var preRollBytes = Data()
         for chunk in preRoll.drain() {
             sfnxPCMBuffer.append(chunk)
@@ -537,9 +652,18 @@ final class AppController {
         }
         setHUD(.listening(transcript: "Listening…", level: 0, liveMode: false))
 
-        if !mic.running {
-            handlePTTBeginPreCapture()
+        // M12: Max 30 s PTT safety timeout so a missed key-up never strands the mic open forever.
+        pttSafetyTimer?.cancel()
+        pttSafetyTimer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.pttActive else { return }
+                CtrlLogger.shared.warn("stt", "PTT max hold duration (30s) reached; finalizing capture")
+                self.handlePTTFinishListening()
+            }
         }
+
         if config.sttBackend == .appleDictation {
             startStreamingDictation(liveMode: false, preRollPCM: preRollBytes)
         }
@@ -548,19 +672,31 @@ final class AppController {
     private func handlePTTFinishListening() {
         guard pttActive else { return }
         pttActive = false
+        pttSafetyTimer?.cancel()
+        pttSafetyTimer = nil
         if !isLiveListening {
             mic.stop()
+        } else {
+            eosDetector.reset()
         }
-        finalizeVoiceAndDispatch()
+        finalizeVoiceAndDispatch(liveMode: false, hadLivePartial: true)
     }
 
     private func cancelVoiceCapture() {
         pttActive = false
+        pttSafetyTimer?.cancel()
+        pttSafetyTimer = nil
         liveSessionStarted = false
+        liveHasTranscript = false
         streamingSTT?.cancel()
         streamingSTT = nil
+        streamingStartTask?.cancel()
+        streamingStartTask = nil
         if !isLiveListening {
             mic.stop()
+            onStatusGlyphAccentChanged?(isTurnRunning)
+        } else {
+            eosDetector.reset()
         }
         sfnxPCMBuffer.removeAll(keepingCapacity: true)
     }
@@ -578,6 +714,9 @@ final class AppController {
                 guard let self else { return }
                 if liveMode {
                     self.eosDetector.noteTranscriptUpdate(isFinal: isFinal)
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.liveHasTranscript = true
+                    }
                 }
                 if !text.isEmpty, case .listening(_, let lvl, let lm) = self.hudState {
                     self.setHUD(.listening(transcript: text, level: lvl, liveMode: lm))
@@ -596,7 +735,7 @@ final class AppController {
         }
     }
 
-    private func finalizeVoiceAndDispatch() {
+    private func finalizeVoiceAndDispatch(liveMode: Bool, hadLivePartial: Bool) {
         let backend = config.sttBackend
         let activeSession = streamingSTT
         let startTask = streamingStartTask
@@ -604,13 +743,20 @@ final class AppController {
         streamingStartTask = nil
         let capturedPCM = sfnxPCMBuffer
         sfnxPCMBuffer.removeAll(keepingCapacity: true)
+        let gen = voiceGeneration
 
-        Task {
+        finalizeTask?.cancel()
+        finalizeTask = Task { [weak self] in
+            guard let self else { return }
             do {
                 let sttResult: STTResult
                 switch backend {
                 case .appleDictation:
                     await startTask?.value
+                    guard !Task.isCancelled && self.voiceGeneration == gen else {
+                        activeSession?.cancel()
+                        return
+                    }
                     if let activeSession {
                         sttResult = try await activeSession.finish()
                     } else {
@@ -618,30 +764,42 @@ final class AppController {
                     }
                 case .sfnx:
                     guard !capturedPCM.isEmpty else {
-                        setHUD(.idle)
+                        if case .listening = self.hudState { self.setHUD(.idle) }
                         return
                     }
                     let wav = WAVEncoder.encodePCM16Mono(capturedPCM, sampleRate: 24_000)
                     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-utt-\(UUID().uuidString).wav")
                     try wav.write(to: tmp)
                     defer { try? FileManager.default.removeItem(at: tmp) }
-                    let hotwordsList = HotwordBuilder.build(store: store, inventory: inventory, profileText: profileText)
-                    let client = SfnxSTTClient(baseURL: config.serverBaseURL, model: config.sttModelID, timeoutSeconds: config.sttTimeoutSeconds)
+                    let hotwordsList = HotwordBuilder.build(store: self.store, inventory: self.inventory, profileText: self.profileText)
+                    let client = SfnxSTTClient(baseURL: self.config.serverBaseURL, model: self.config.sttModelID, timeoutSeconds: self.config.sttTimeoutSeconds)
                     sttResult = try await client.transcribe(audioFileURL: tmp, hotwords: hotwordsList)
                 }
 
+                // B3: Drop speech that finished finalizing after an `Esc Esc` kill switch!
+                guard !Task.isCancelled && self.voiceGeneration == gen else { return }
+
                 let text = sttResult.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
                 if text.isEmpty {
-                    onStatusGlyphAccentChanged?(isLiveListening)
-                    setHUD(.idle)
+                    self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening)
+                    if case .listening = self.hudState { self.setHUD(.idle) }
                     return
                 }
-                CtrlLogger.shared.info("stt", "provider=\(sttResult.provider) post_eos=\(sttResult.elapsedMs)ms text=\"\(text)\"")
-                submitUserRequest(text)
+                // H4: Suppress pure noise triggers in Live Mode if transcriber produced only punctuation.
+                if liveMode && !hadLivePartial && text.unicodeScalars.allSatisfy({ !CharacterSet.alphanumerics.contains($0) }) {
+                    self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening)
+                    if case .listening = self.hudState { self.setHUD(.idle) }
+                    return
+                }
+                CtrlLogger.shared.info("stt", "provider=\(sttResult.provider) post_eos=\(sttResult.elapsedMs)ms chars=\(text.count) text=\"\(text)\"")
+                self.submitUserRequest(text)
+            } catch is CancellationError {
+                return
             } catch {
-                onStatusGlyphAccentChanged?(isLiveListening)
-                setHUD(.error("STT error: \(error.localizedDescription)"))
-                scheduleAutoDismiss(after: 2.5)
+                guard !Task.isCancelled && self.voiceGeneration == gen else { return }
+                self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening)
+                self.setHUD(.error("STT error: \(error.localizedDescription)"))
+                self.scheduleAutoDismiss(after: 2.5)
             }
         }
     }
@@ -650,15 +808,25 @@ final class AppController {
 
     func reloadMemorySnapshots() {
         guard let store else { return }
-        profileText = (try? store.loadProfile()) ?? ""
-        appRules = (try? store.listAppRules()) ?? []
-        hotwords = (try? store.rankedHotwords(limit: 200)) ?? []
-        traces = (try? store.listTraces(limit: 50)) ?? []
+        do { profileText = try store.loadProfile() } catch {
+            CtrlLogger.shared.error("db", "Failed to load profile: \(error)")
+        }
+        do { appRules = try store.listAppRules() } catch {
+            CtrlLogger.shared.error("db", "Failed to load app rules: \(error)")
+        }
+        do { hotwords = try store.rankedHotwords(limit: 200) } catch {
+            CtrlLogger.shared.error("db", "Failed to load hotwords: \(error)")
+        }
+        do { traces = try store.listTraces(limit: 50) } catch {
+            CtrlLogger.shared.error("db", "Failed to load traces: \(error)")
+        }
     }
 
     func reloadTraces() {
         guard let store else { return }
-        traces = (try? store.listTraces(limit: 50)) ?? []
+        do { traces = try store.listTraces(limit: 50) } catch {
+            CtrlLogger.shared.error("db", "Failed to load traces: \(error)")
+        }
     }
 
     func saveProfile(_ newText: String) {
@@ -723,7 +891,11 @@ final class AppController {
     private func wireInputMonitor() {
         inputMonitor.agentBusy = { [weak self] in
             guard let self else { return false }
-            return MainActor.assumeIsolated { self.isTurnRunning }
+            return MainActor.assumeIsolated { self.isTurnRunning && !self.isAwaitingConfirmation }
+        }
+        inputMonitor.awaitingConfirmation = { [weak self] in
+            guard let self else { return false }
+            return MainActor.assumeIsolated { self.isAwaitingConfirmation }
         }
         inputMonitor.onPTTBeginPreCapture = { [weak self] in
             Task { @MainActor [weak self] in self?.handlePTTBeginPreCapture() }
@@ -745,27 +917,39 @@ final class AppController {
                 guard let self else { return }
                 if case .answer = self.hudState {
                     self.dismissHUD()
-                } else if case .confirming = self.hudState {
+                } else if self.isAwaitingConfirmation {
                     self.resolveConfirmation(approved: false)
                 }
+            }
+        }
+        inputMonitor.onConfirmApprove = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isAwaitingConfirmation else { return }
+                self.resolveConfirmation(approved: true)
             }
         }
         inputMonitor.onKillSwitch = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let wasLive = self.isLiveListening
-                self.stopLiveListening()
+                // B3: Bump generation, cancel finalizing speech, stop Live, deny confirmation, and flush ALL queued turns!
+                self.voiceGeneration &+= 1
+                self.finalizeTask?.cancel()
+                self.finalizeTask = nil
+                self.stopLiveListening(disablePersisted: true)
                 self.cancelVoiceCapture()
+                self.resolveConfirmation(approved: false, reason: "Esc Esc kill switch")
                 if let coord = self.coordinator {
-                    await coord.cancelCurrentTurn(reason: "Esc Esc kill switch")
+                    await coord.cancelAllTurns(reason: "Esc Esc kill switch")
                 }
-                self.setHUD(.acting(status: wasLive ? "Live listening off (Esc Esc)" : "Stopped (Esc Esc)"))
+                self.setHUD(.acting(status: wasLive ? "Live listening off (Esc Esc)" : "Stopped (Esc Esc)"), force: true)
                 self.scheduleAutoDismiss(after: 1.2)
             }
         }
         inputMonitor.onUserTakeover = { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isTurnRunning else { return }
+                // B1: Never trigger takeover while the user is clicking Allow/Cancel on a confirmation bar!
+                guard let self, self.isTurnRunning, !self.isAwaitingConfirmation else { return }
                 if let coord = self.coordinator {
                     await coord.cancelCurrentTurn(reason: "user takeover")
                 }
@@ -773,17 +957,26 @@ final class AppController {
         }
     }
 
-    private func setHUD(_ next: HUDState) {
+    private func setHUD(_ next: HUDState, force: Bool = false) {
+        // B2: Never allow background HUD transitions (listening, auto-dismiss, etc.) to overwrite a pending confirmation!
+        if isAwaitingConfirmation && !force {
+            return
+        }
+        hudGeneration &+= 1
         hudState = next
         onHUDStateChanged?(next)
     }
 
     private func scheduleAutoDismiss(after seconds: Double) {
         pillDismissTask?.cancel()
+        let expectedGen = hudGeneration
         pillDismissTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            self?.setHUD(.idle)
+            await MainActor.run {
+                guard let self, self.hudGeneration == expectedGen, !self.isAwaitingConfirmation else { return }
+                self.setHUD(.idle)
+            }
         }
     }
 

@@ -330,6 +330,78 @@ struct CtrlCoreTests {
         #expect(eos.feed(rms: 0.0006, at: 2.08) == .speechEnded(durationSeconds: 1.84))
     }
 
+    @Test("H4: LocalEOSDetector adapts noise floor in 120s of steady background noise with zero dispatches")
+    func localEOSSteadyNoiseNoDispatch() {
+        var eos = LocalEOSDetector(sensitivity: 0.5, silenceTimeoutMs: 800)
+        var endedCount = 0
+        for step in 0..<3000 { // 120 seconds at 40ms/frame
+            let ev = eos.feed(rms: 0.0045, at: Double(step) * 0.04)
+            if case .speechEnded = ev {
+                endedCount += 1
+            }
+        }
+        #expect(endedCount == 0)
+        #expect(eos.noiseFloorRMS >= 0.0045)
+    }
+
+    @Test("H4/VoiceGate: LocalEOSDetector accepts short single-syllable commands like Mute (~160ms)")
+    func localEOSShortCommandAccepted() {
+        var eos = LocalEOSDetector(sensitivity: 0.5, silenceTimeoutMs: 800)
+        for i in 0..<5 { _ = eos.feed(rms: 0.0006, at: Double(i) * 0.04) }
+        #expect(eos.feed(rms: 0.014, at: 0.20) == .none)
+        #expect(eos.feed(rms: 0.016, at: 0.24) == .speechStarted)
+        #expect(eos.feed(rms: 0.015, at: 0.28) == .none)
+        #expect(eos.feed(rms: 0.012, at: 0.36) == .none)
+        #expect(eos.feed(rms: 0.009, at: 0.40) == .none) // 160ms active speech span
+        let end = eos.feed(rms: 0.0006, at: 1.24)
+        if case .speechEnded = end {
+            // expected
+        } else {
+            Issue.record("Expected short 160ms command to dispatch speechEnded, got \(end)")
+        }
+    }
+
+    @Test("H7: PushToTalk cancels voice on slow Control chords (>180ms) instead of dispatching")
+    func pttSlowChordCancelsListening() {
+        var sm = PushToTalkStateMachine(trigger: .controlKey, holdThresholdMs: 180)
+        let ctrlFlag: UInt64 = 0x0004_0000
+        let cmdFlag: UInt64 = 0x0010_0000
+
+        // Slow Ctrl+C after hold threshold
+        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.00)) == .beginPreCapture)
+        #expect(sm.handle(.tick(time: 1.25)) == .startListening)
+        #expect(sm.handle(.keyDown(keyCode: 8, flags: ctrlFlag, time: 1.35)) == .cancelPreCapture)
+        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 1.45)) == .none)
+
+        // Slow Ctrl+Click after hold threshold
+        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 2.00)) == .beginPreCapture)
+        #expect(sm.handle(.tick(time: 2.25)) == .startListening)
+        #expect(sm.handle(.mouseDown(time: 2.40)) == .cancelPreCapture)
+        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 2.50)) == .none)
+
+        // Slow Ctrl+Cmd after hold threshold
+        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 3.00)) == .beginPreCapture)
+        #expect(sm.handle(.tick(time: 3.25)) == .startListening)
+        #expect(sm.handle(.flagsChanged(flags: ctrlFlag | cmdFlag, keyCode: 55, time: 3.30)) == .cancelPreCapture)
+        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 3.40)) == .none)
+    }
+
+    @Test("M6: CtrlConfigStore backs up corrupt JSON before falling back so subsequent save never destroys it")
+    func configStorePreservesCorruptBackup() throws {
+        let backing = InMemoryConfigBacking()
+        let corrupt = Data("{not valid json".utf8)
+        backing.writeData(corrupt, forKey: "ctrl.config.v1")
+        let store = CtrlConfigStore(backing: backing)
+
+        let loaded = store.load()
+        #expect(loaded.modelID == Ctrl.defaultModelID)
+        #expect(store.lastLoadError != nil)
+        #expect(store.corruptBackupData() == corrupt)
+
+        try store.save(loaded)
+        #expect(store.corruptBackupData() == corrupt)
+    }
+
     @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events")
     func unicodeChunking() {
         let text = String(repeating: "a", count: 45)

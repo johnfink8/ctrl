@@ -12,6 +12,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var statusLineItem: NSMenuItem!
     private var setupNeededItem: NSMenuItem!
+    private var commandBarMenuItem: NSMenuItem!
     private var liveToggleItem: NSMenuItem!
     private var settingsWindow: NSWindow?
     private var settingsPaneState = SettingsPaneSelection()
@@ -19,6 +20,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        setupMainEditMenu()
         hudManager = AmbientHUDManager(controller: controller)
         commandBarManager = CommandBarManager(controller: controller)
 
@@ -26,7 +28,6 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
         controller.onHUDStateChanged = { [weak self] state in
             self?.hudManager.update(for: state)
-            self?.refreshMenuState()
         }
         controller.onCommandBarToggle = { [weak self] in
             self?.commandBarManager.toggle()
@@ -39,7 +40,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         controller.start()
-        refreshMenuState()
+        refreshMenuState(refreshSystemDevices: true)
 
         // If required permissions (Accessibility or Microphone) aren't granted yet, open Settings
         // straight to Safety & Permissions so the user never has to hunt for them. Once granted,
@@ -47,6 +48,33 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         if controller.needsRequiredPermissions {
             openSettings(pane: .safety)
         }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        controller.refreshPermissionsAndDevices()
+    }
+
+    /// Low fix: Install standard macOS Edit menu so ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z work in Settings and Command Bar.
+    private func setupMainEditMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        let appSub = NSMenu()
+        appSub.addItem(withTitle: "Quit ctrl", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appSub
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+        NSApp.mainMenu = mainMenu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -71,10 +99,9 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        let cmdItem = NSMenuItem(title: "Command Bar…", action: #selector(handleCommandBar), keyEquivalent: " ")
-        cmdItem.keyEquivalentModifierMask = [.option]
-        cmdItem.target = self
-        menu.addItem(cmdItem)
+        commandBarMenuItem = NSMenuItem(title: "Command Bar…", action: #selector(handleCommandBar), keyEquivalent: "")
+        commandBarMenuItem.target = self
+        menu.addItem(commandBarMenuItem)
 
         liveToggleItem = NSMenuItem(title: "Toggle Live Listening", action: #selector(handleToggleLive), keyEquivalent: "l")
         liveToggleItem.target = self
@@ -114,9 +141,13 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         button.toolTip = active ? "ctrl — active" : "ctrl"
     }
 
-    private func refreshMenuState() {
-        controller.refreshPermissionsAndDevices()
+    /// H6: Only re-query permissions & audio devices when the menu opens or app activates, NEVER per HUD frame.
+    private func refreshMenuState(refreshSystemDevices: Bool = false) {
+        if refreshSystemDevices {
+            controller.refreshPermissionsAndDevices()
+        }
         statusLineItem?.title = controller.serverStatusText
+        commandBarMenuItem?.title = "Command Bar… (\(controller.config.commandBarShortcut))"
         if let missing = controller.missingRequiredPermissionsSummary {
             setupNeededItem?.title = "Setup Needed: Grant \(missing)…"
             setupNeededItem?.isHidden = false
@@ -199,7 +230,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
 extension CtrlAppDelegate: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
-        refreshMenuState()
+        refreshMenuState(refreshSystemDevices: true)
     }
 }
 

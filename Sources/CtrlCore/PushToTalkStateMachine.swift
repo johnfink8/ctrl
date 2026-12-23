@@ -145,6 +145,11 @@ public struct PushToTalkStateMachine: Sendable {
                     state = .idle
                     return .finishListening
                 }
+                if otherModsDown {
+                    // H7: Slow modifier chord (e.g. hold Control > 180ms then add Cmd/Shift) -> cancel voice!
+                    state = .abortedChord
+                    return .cancelPreCapture
+                }
                 return .none
 
             case .abortedChord:
@@ -156,8 +161,8 @@ public struct PushToTalkStateMachine: Sendable {
 
         case .keyDown(_, _, _), .mouseDown(_):
             switch state {
-            case .arming:
-                // Classic chord (`Ctrl+C`, `Ctrl+R`, `Ctrl+Click`) -> abort before listening ever starts!
+            case .arming, .listening:
+                // H7: Classic or slow chord (`Ctrl+C`, `Ctrl+R`, `Ctrl+Click`) -> abort without dispatching voice!
                 state = .abortedChord
                 return .cancelPreCapture
             default:

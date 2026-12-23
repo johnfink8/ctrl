@@ -529,4 +529,121 @@ struct CtrlAgentTests {
         #expect(terms.contains("ctrl"))
         #expect(terms.contains("atlas"))
     }
+
+    @Test("H1: Excluded Apps blocks get_ax_elements, open_app, query_app, and type_text targeting 1Password")
+    func excludedAppsEnforcedAtToolLevel() async throws {
+        let getAX = try ToolCall.parse(id: "e1", name: "get_ax_elements", rawArguments: "{\"app\":\"1Password\"}")
+        let open1P = try ToolCall.parse(id: "e2", name: "open_app", rawArguments: "{\"app\":\"com.1password.1password\"}")
+        let type1P = try ToolCall.parse(id: "e3", name: "type_text", rawArguments: "{\"text\":\"hello\"}")
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [getAX, open1P, type1P], finishReason: "tool_calls"),
+            ChatResponse(content: "Blocked.", finishReason: "stop"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "1Password",
+            bundleID: "com.1password.1password",
+            elements: [AXElementInfo(role: "AXTextField", title: "Master Password", x: 0, y: 0, w: 100, h: 24)]
+        ))
+        let coord = try TurnCoordinator(
+            inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
+            config: CtrlConfig(), systemPrompt: "System."
+        )
+
+        let res = await coord.runTurn(userText: "Read 1Password", captureAX: true)
+        #expect(res.status == .completed)
+        #expect(res.toolInvocations.count == 3)
+        #expect(res.toolInvocations.allSatisfy { !$0.ok && $0.gatedBySafety })
+        #expect(await env.executedActions.isEmpty)
+        // Initial AX capture must also have been skipped for excluded frontmost 1Password!
+        let serializedThread = String(describing: await coord.thread.fullMessages)
+        #expect(!serializedThread.contains("Master Password"))
+    }
+
+    @Test("B1+B2: Suspending takeover during confirmation lets Allow run, and timeout cancellation frees the turn slot")
+    func cancelledConfirmationUnblocksNextTurn() async throws {
+        // B1: While confirming (`awaitingConfirmation == true`), InputArbiter sees `agentBusy = false`,
+        // so moving the mouse and clicking Allow NEVER triggers takeover cancellation!
+        var arbiter = InputArbiter()
+        let isConfirming = true
+        let isRunning = true
+        #expect(arbiter.observe(ObservedInput(kind: .mouseMove, time: 0.01, x: 10, y: 10), agentBusy: isRunning && !isConfirming) == .ignore)
+        #expect(arbiter.observe(ObservedInput(kind: .mouseMove, time: 0.05, x: 50, y: 10), agentBusy: isRunning && !isConfirming) == .ignore)
+        #expect(arbiter.observe(ObservedInput(kind: .mouseMove, time: 0.09, x: 90, y: 10), agentBusy: isRunning && !isConfirming) == .ignore)
+        #expect(arbiter.observe(ObservedInput(kind: .mouseDown, time: 0.12, x: 90, y: 10), agentBusy: isRunning && !isConfirming) == .ignore)
+
+        // B2: Proper cancellation-safe slot pattern matching AppController.requestUserConfirmation
+        final class Slot: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: CheckedContinuation<ConfirmationOutcome, Never>?
+            func wait() async -> ConfirmationOutcome {
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { c in
+                        lock.withLock { self.cont = c }
+                        if Task.isCancelled { self.resolve(.denied(reason: "cancelled")) }
+                    }
+                } onCancel: {
+                    self.resolve(.denied(reason: "cancelled"))
+                }
+            }
+            func resolve(_ outcome: ConfirmationOutcome) {
+                let c: CheckedContinuation<ConfirmationOutcome, Never>? = lock.withLock {
+                    defer { self.cont = nil }
+                    return self.cont
+                }
+                c?.resume(returning: outcome)
+            }
+        }
+
+        let rmCall = try ToolCall.parse(id: "c1", name: "type_text", rawArguments: "{\"text\":\"rm -rf x\\n\"}")
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "Ghostty", bundleID: "com.mitchellh.ghostty", elements: []
+        ))
+        let mock2 = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [rmCall], finishReason: "tool_calls"),
+            ChatResponse(content: "Next turn ok", finishReason: "stop"),
+        ])
+        let coord2 = try TurnCoordinator(
+            inference: mock2, environment: env, store: try CtrlStore(path: ":memory:"),
+            systemPrompt: "System.",
+            limits: AgentLimits(wallClockTimeoutSeconds: 0.15)
+        )
+        let slot = Slot()
+        let r1 = await coord2.runTurn(userText: "Delete x", captureAX: false, confirmationHandler: { _, _, _ in
+            await slot.wait()
+        })
+        #expect(r1.status == .limitReached)
+
+        let r2 = await coord2.runTurn(userText: "Hello after timeout", captureAX: false)
+        #expect(r2.status == .completed)
+        #expect(r2.answerText == "Next turn ok")
+    }
+
+    @Test("B3: cancelAllTurns flushes queued turns so nothing executes after Esc Esc kill switch")
+    func cancelAllTurnsFlushesQueuedWork() async throws {
+        let openCall = try ToolCall.parse(id: "q1", name: "open_app", rawArguments: "{\"app\":\"Safari\"}")
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "Slow first turn", finishReason: "stop"),
+            ChatResponse(content: "", toolCalls: [openCall], finishReason: "tool_calls"),
+            ChatResponse(content: "Opened", finishReason: "stop"),
+        ], delayMs: 250)
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "Finder", bundleID: "com.apple.finder", elements: []
+        ))
+        let coord = try TurnCoordinator(
+            inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
+            systemPrompt: "System."
+        )
+
+        let t1 = Task { await coord.runTurn(userText: "First", captureAX: false) }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        let t2 = Task { await coord.runTurn(userText: "Queued open Safari", captureAX: false) }
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        await coord.cancelAllTurns(reason: "Esc Esc kill switch")
+        let r1 = await t1.value
+        let r2 = await t2.value
+        #expect(r1.status == .cancelled)
+        #expect(r2.status == .cancelled)
+        #expect(await env.executedActions.isEmpty)
+    }
 }

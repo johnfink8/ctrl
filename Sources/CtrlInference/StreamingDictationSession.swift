@@ -77,36 +77,32 @@ public final class StreamingDictationSession: @unchecked Sendable {
             return (full, doneNanos)
         }
 
-        let bufferedToFlush: [AVAudioPCMBuffer] = lock.withLock {
+        lock.withLock {
             if self.finished {
                 cont.finish()
                 reader.cancel()
-                return []
+                return
             }
             self.analyzer = analyzer
-            self.continuation = cont
             self.targetFormat = fmt
             self.readerTask = reader
 
-            var toSend: [AVAudioPCMBuffer] = []
+            // Yield pre-roll + startup buffers under lock BEFORE exposing `continuation` so no concurrent
+            // `append()` can ever jump ahead of buffered startup frames!
             if !self.preRollPCM24kMono.isEmpty,
                let preBuf = Self.makePCM16Buffer(from: self.preRollPCM24kMono, sampleRate: 24_000),
                let convertedPre = self.convertBufferLocked(preBuf, to: fmt) {
-                toSend.append(convertedPre)
+                cont.yield(AnalyzerInput(buffer: convertedPre))
             }
             self.preRollPCM24kMono.removeAll(keepingCapacity: false)
 
             for raw in self.pendingBuffers {
                 if let converted = self.convertBufferLocked(raw, to: fmt) {
-                    toSend.append(converted)
+                    cont.yield(AnalyzerInput(buffer: converted))
                 }
             }
             self.pendingBuffers.removeAll(keepingCapacity: false)
-            return toSend
-        }
-
-        for buf in bufferedToFlush {
-            cont.yield(AnalyzerInput(buffer: buf))
+            self.continuation = cont
         }
     }
 
