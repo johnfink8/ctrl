@@ -2652,4 +2652,300 @@ struct CtrlAgentTests {
         #expect(report.droppedNonTimers.map(\.label) == ["Drop me on restart"])
         _ = await persistMgr2.cancelAllWatches()
     }
+
+    // MARK: - Roadmap #6, #7, #8: Mid-Turn Injection, Destructive Verification, Wider AX Exposure
+
+    @Test("Mid-turn context injection lands at tool boundaries with timestamps, stale warnings, expiry drops, and unconsumed handoff")
+    func midTurnContextInjectionAndFreshness() async throws {
+        // 1. UtteranceQueue freshness handling
+        var q = UtteranceQueue()
+        let now = Date()
+        q.enqueue("too old", at: now.addingTimeInterval(-120))
+        q.enqueue("aging note", at: now.addingTimeInterval(-30))
+        q.enqueue("fresh note", at: now.addingTimeInterval(-2))
+        let drained = q.drainFresh(now: now, staleWarningSeconds: 20, dropAfterSeconds: 90)
+        #expect(drained.droppedCount == 1)
+        #expect(drained.text?.contains("[Queued 30s ago") == true)
+        #expect(drained.text?.contains("aging note") == true)
+        #expect(drained.text?.contains("fresh note") == true)
+        #expect(drained.text?.contains("too old") == false)
+
+        // 2. Live TurnCoordinator tool-boundary injection (fresh + stale-warning + expired dropped)
+        let openCall = try ToolCall.parse(id: "m1", name: "open_app", rawArguments: "{\"app\":\"Notes\"}")
+        let backend = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [openCall], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Done with your update.\",\"print\":\"\"}", finishReason: "stop"),
+        ], delayMs: 80)
+
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "Finder", bundleID: "com.apple.finder", elements: []
+        ))
+        var limits = AgentLimits()
+        limits.midTurnStaleWarningSeconds = 15
+        limits.midTurnDropAfterSeconds = 60
+
+        let coord = try TurnCoordinator(
+            inference: backend,
+            environment: env,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-midturn-\(UUID().uuidString)")),
+            systemPrompt: "System.",
+            limits: limits
+        )
+
+        // Inject while step 1 is in flight so items land right after open_app finishes!
+        let turnTask = Task {
+            await coord.runTurn(userText: "Open Notes and organize it", captureAX: false)
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        let injectedFresh = await coord.injectMidTurnContext("actually put it under Work", source: .liveVoice, timestamp: Date())
+        let injectedAging = await coord.injectMidTurnContext("maybe check archive too", source: .pushToTalk, timestamp: Date().addingTimeInterval(-25))
+        let injectedExpired = await coord.injectMidTurnContext("stale from two minutes ago", source: .liveVoice, timestamp: Date().addingTimeInterval(-120))
+        #expect(injectedFresh && injectedAging && injectedExpired)
+
+        let res = await turnTask.value
+        #expect(res.status == .completed)
+        #expect(backend.recordedRequests.count == 2)
+        // Step 2 request MUST contain the fresh + stale-warned mid-turn context and MUST NOT contain the expired one!
+        if case .user(let parts) = backend.recordedRequests[1].last, case .text(let body) = parts[0] {
+            #expect(body.contains("<mid_turn_context>"))
+            #expect(body.contains("actually put it under Work"))
+            #expect(body.contains("maybe check archive too"))
+            #expect(body.contains("[STALE WARNING:"))
+            #expect(!body.contains("stale from two minutes ago"))
+        } else {
+            Issue.record("Expected <mid_turn_context> user message at tool boundary before step 2")
+        }
+
+        // 3. Injection arriving during final step (no more tool calls) is returned in `unconsumedInjections`!
+        let finalOnlyBackend = ScriptedInferenceBackend([
+            ChatResponse(content: "{\"speak\":\"All set.\",\"print\":\"\"}", finishReason: "stop"),
+        ], delayMs: 80)
+        let coordFinal = try TurnCoordinator(
+            inference: finalOnlyBackend,
+            environment: env,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-midturn2-\(UUID().uuidString)")),
+            systemPrompt: "System.",
+            limits: limits
+        )
+        let finalTask = Task { await coordFinal.runTurn(userText: "Say hi", captureAX: false) }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        _ = await coordFinal.injectMidTurnContext("also open Safari", source: .commandBar, timestamp: Date())
+        let finalRes = await finalTask.value
+        #expect(finalRes.status == .completed)
+        #expect(finalRes.unconsumedInjections.map(\.text) == ["also open Safari"])
+    }
+
+    @Test("Destructive action guard blocks bulk multi-row delete (59-notes incident), verifies row_delta, anomalies, and new dialogs")
+    func destructiveActionGuardAndSurroundingVerification() async throws {
+        // Pure unit tests of classifier & bulk intent
+        #expect(DestructiveActionGuard.classifyMenuPath("Edit > Delete") == .delete)
+        #expect(DestructiveActionGuard.classifyMenuPath("File > Move to Trash") == .delete)
+        #expect(DestructiveActionGuard.classifyMenuPath("Edit > Cut") == .cut)
+        #expect(DestructiveActionGuard.classifyMenuPath("Message > Send") == .send)
+        #expect(DestructiveActionGuard.classifyMenuPath("File > New Note") == nil)
+        #expect(DestructiveActionGuard.classifyKeyChord("cmd+backspace") == .delete)
+        #expect(DestructiveActionGuard.classifyKeyChord("cmd+x") == .cut)
+        #expect(DestructiveActionGuard.classifyKeyChord("cmd+c") == nil)
+        #expect(!DestructiveActionGuard.userExplicitlyRequestedBulk("Delete the grocery list note"))
+        #expect(DestructiveActionGuard.userExplicitlyRequestedBulk("Delete all 59 notes"))
+        #expect(DestructiveActionGuard.userExplicitlyRequestedBulk("Empty the trash"))
+
+        // Scripted DesktopEnvironment that simulates Notes' 59-note sidebar!
+        actor MockNotesEnv: DesktopEnvironment {
+            var isDryRun: Bool { false }
+            var states: [SurroundingStateSnapshot]
+            var menuClicks = 0
+            init(states: [SurroundingStateSnapshot]) { self.states = states }
+            func frontmostApp() -> FrontmostAppInfo? { FrontmostAppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 42) }
+            func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
+            func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
+            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
+            func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "key", via: "mock") }
+            func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "type", via: "mock") }
+            func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "open", via: "mock") }
+            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "url", via: "mock") }
+            func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
+            func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func scrollAtPointer(dyPx: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func releaseHeldInput() {}
+            func clickMenuItem(appName: String?, path: String) -> ToolExecutionResult {
+                menuClicks += 1
+                return ToolExecutionResult(ok: true, detail: "Clicked \(path)", via: "mock-menu")
+            }
+            func captureSurroundingState(appName: String?, excludedBundleIDs: [String]) -> SurroundingStateSnapshot? {
+                states.isEmpty ? nil : states.removeFirst()
+            }
+        }
+
+        // 1. 59 notes selected in Notes, user asked to delete ONE note -> REFUSED BEFORE CLICKING!
+        let bulkSelected = SurroundingStateSnapshot(
+            appName: "Notes", focusedRole: "AXOutline", containerRole: "AXOutline",
+            totalRowCount: 59, selectedRowCount: 59, selectedSampleTitles: ["Grocery List", "Tax Notes", "Ideas"]
+        )
+        let mockEnvBulk = MockNotesEnv(states: [bulkSelected])
+        let menuDelete = try ToolCall.parse(id: "md1", name: "menu_bar", rawArguments: "{\"action\":\"click\",\"path\":\"Edit > Delete\"}")
+        let coordBulk = try TurnCoordinator(
+            inference: ScriptedInferenceBackend([
+                ChatResponse(content: "", toolCalls: [menuDelete], finishReason: "tool_calls"),
+                ChatResponse(content: "{\"speak\":\"Stopped before deleting 59 notes.\",\"print\":\"\"}", finishReason: "stop"),
+            ]),
+            environment: mockEnvBulk,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-dest1-\(UUID().uuidString)")),
+            systemPrompt: "System."
+        )
+        let rBulk = await coordBulk.runTurn(userText: "Delete the Grocery List note", captureAX: false)
+        #expect(rBulk.status == .completed)
+        #expect(!rBulk.toolInvocations[0].ok)
+        #expect(rBulk.toolInvocations[0].detail.contains("59 of 59"))
+        #expect(await mockEnvBulk.menuClicks == 0)
+
+        // 2. Single item selected, but post-action rows unexpectedly drop 59 -> 0 AND a dialog appears -> flags anomaly + dialog!
+        let beforeSingle = SurroundingStateSnapshot(
+            appName: "Notes", focusedRole: "AXRow", containerRole: "AXOutline",
+            totalRowCount: 59, selectedRowCount: 1, selectedSampleTitles: ["Grocery List"], dialogs: []
+        )
+        let afterDisaster = SurroundingStateSnapshot(
+            appName: "Notes", focusedRole: "AXOutline", containerRole: "AXOutline",
+            totalRowCount: 0, selectedRowCount: 0,
+            dialogs: ["Moved 59 notes to Recently Deleted [Buttons: OK]"]
+        )
+        let mockEnvAnomaly = MockNotesEnv(states: [beforeSingle, afterDisaster])
+        let anomalyBackend = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [menuDelete], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Undoing!\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let coordAnomaly = try TurnCoordinator(
+            inference: anomalyBackend,
+            environment: mockEnvAnomaly,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-dest2-\(UUID().uuidString)")),
+            systemPrompt: "System."
+        )
+        let rAnom = await coordAnomaly.runTurn(userText: "Delete the Grocery List note", captureAX: false)
+        #expect(rAnom.status == .completed)
+        #expect(await mockEnvAnomaly.menuClicks == 1)
+        #expect(rAnom.toolInvocations[0].detail.contains("ALERT: 59 items were removed"))
+        // Verify the tool response sent back to the model included row_delta=-59, dialog_appeared, and anomaly!
+        if case .tool(_, _, let toolContent) = anomalyBackend.recordedRequests[1].last {
+            #expect(toolContent.contains("\"row_delta\":-59"))
+            #expect(toolContent.contains("\"dialog_appeared\":true"))
+            #expect(toolContent.contains("\"anomaly\""))
+        } else {
+            Issue.record("Expected tool result with verification report")
+        }
+    }
+
+    @Test("Wider AX exposure: UTF-16 text range resolution, ax_text dispatch & Excluded Apps guard, and HID navigation key flags")
+    func widerAXExposureAndKeyboardNavigation() async throws {
+        // 1. UTF-16 line & substring range resolution (including emoji surrogate pairs & blank lines)
+        let doc = "# Heading\n\n🎉 Intro line\nTarget second line\nTarget third line"
+        let lines = DesktopExecutor.utf16LineRanges(in: doc)
+        #expect(lines.count == 5)
+        #expect(lines[1].contentLength == 0) // blank line preserved
+
+        // Match 2nd occurrence of "Target" with selectLine=true
+        let occ2 = try DesktopExecutor.resolveTextRange(
+            in: doc, location: nil, length: nil,
+            matchText: "Target", occurrence: 2, selectLine: true, line: nil, endLine: nil
+        ).get()
+        let selected2 = (doc as NSString).substring(with: occ2)
+        #expect(selected2 == "Target third line")
+
+        // Line selection (line 3 with emoji)
+        let line3 = try DesktopExecutor.resolveTextRange(
+            in: doc, location: nil, length: nil,
+            matchText: nil, occurrence: 1, selectLine: false, line: 3, endLine: nil
+        ).get()
+        #expect((doc as NSString).substring(with: line3) == "🎉 Intro line")
+
+        // Out of bounds fails loudly
+        let badLine = DesktopExecutor.resolveTextRange(
+            in: doc, location: nil, length: nil,
+            matchText: nil, occurrence: 1, selectLine: false, line: 99, endLine: nil
+        )
+        if case .failure = badLine {} else { Issue.record("Expected failure for out-of-bounds line 99") }
+
+        // 2. Fine-grained keyboard navigation flags (Home/End/Arrows/ForwardDelete + modifier settle)
+        #expect(Keys.normalize("up_arrow") == "up")
+        #expect(Keys.normalize("forward_delete") == "forwarddelete")
+
+        let homePlan = EventPlanner.pressKeys(["shift", "home"])
+        #expect(homePlan.contains(where: { $0.kind == .sleep && $0.ms == 8 }))
+        let homeDown = try #require(homePlan.first(where: { $0.kind == .keyDown && $0.key == "home" }))
+        #expect((homeDown.flags & Keys.secondaryFnFlag) != 0)
+        #expect((homeDown.flags & (Keys.modifierFlags["shift"] ?? 0)) != 0)
+
+        let arrowPlan = EventPlanner.pressKeys(["cmd", "shift", "right"])
+        let rightDown = try #require(arrowPlan.first(where: { $0.kind == .keyDown && $0.key == "right" }))
+        #expect((rightDown.flags & Keys.secondaryFnFlag) != 0)
+        #expect((rightDown.flags & Keys.numericPadFlag) != 0)
+        #expect((rightDown.flags & (Keys.modifierFlags["cmd"] ?? 0)) != 0)
+        #expect((rightDown.flags & (Keys.modifierFlags["shift"] ?? 0)) != 0)
+
+        // 3. `ax_text` blocked by SafetyGate on Excluded Apps
+        let exDecision = SafetyGate.evaluate(SafetyContext(
+            toolName: "ax_text",
+            arguments: ToolArguments(["action": .string("read"), "table_id": .string("e1"), "element_id": .int(1)]),
+            frontmostAppName: "1Password",
+            frontmostBundleID: "com.1password.1password",
+            excludedBundleIDs: ["com.1password.1password"]
+        ))
+        if case .hardDeny(.excludedApp, _) = exDecision {} else {
+            Issue.record("Expected SafetyGate to hardDeny ax_text on Excluded App")
+        }
+
+        // 4. TurnCoordinator `ax_text` dispatch (read + insert + select + replace_selection + copy + paste)
+        actor MockTextEnv: DesktopEnvironment {
+            var isDryRun: Bool { false }
+            func frontmostApp() -> FrontmostAppInfo? { FrontmostAppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 77) }
+            func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
+            func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
+            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
+            func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
+            func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func scrollAtPointer(dyPx: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func releaseHeldInput() {}
+            func axReadText(tableID: String, elementID: Int, offset: Int, maxChars: Int) -> ToolExecutionResult {
+                ToolExecutionResult(ok: true, detail: "Read full note", via: "mock", data: [
+                    "text": "## Section 1\nOld line\n## Section 2",
+                    "total_length": "34", "offset": "0", "line_count": "3", "truncated": "false",
+                    "selected_location": "13", "selected_length": "8", "selected_text": "Old line",
+                ])
+            }
+            func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool) -> ToolExecutionResult {
+                ToolExecutionResult(ok: true, detail: "Inserted after '\(afterText ?? "")'", via: "ax-selected-text", data: ["offset": "12"])
+            }
+        }
+        let readCall = try ToolCall.parse(id: "ax1", name: "ax_text", rawArguments: "{\"action\":\"read\",\"table_id\":\"e1\",\"element_id\":2}")
+        let insertCall = try ToolCall.parse(id: "ax2", name: "ax_text", rawArguments: "{\"action\":\"insert\",\"table_id\":\"e1\",\"element_id\":2,\"after_text\":\"## Section 1\",\"at_line_end\":true,\"text\":\"\\nNew bullet\"}")
+        let textBackend = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [readCall, insertCall], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Added under Section 1.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let textCoord = try TurnCoordinator(
+            inference: textBackend,
+            environment: MockTextEnv(),
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-axtext-\(UUID().uuidString)")),
+            systemPrompt: "System."
+        )
+        let rText = await textCoord.runTurn(userText: "Add a bullet under Section 1", captureAX: false)
+        #expect(rText.status == .completed)
+        #expect(rText.toolInvocations.count == 2)
+        #expect(rText.toolInvocations[0].ok && rText.toolInvocations[1].ok)
+        #expect(rText.toolInvocations[1].detail.contains("## Section 1"))
+    }
 }

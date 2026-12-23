@@ -50,6 +50,43 @@ public struct AXNode: CustomStringConvertible, @unchecked Sendable {
     public var label: String { string(kAXDescriptionAttribute) ?? "" }
     public var value: String? { string(kAXValueAttribute) }
     public var enabled: Bool { (attr(kAXEnabledAttribute) as? Bool) ?? true }
+    public var selectedText: String? { string(kAXSelectedTextAttribute) }
+    public var numberOfCharacters: Int? { (attr(kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue }
+
+    /// Current UTF-16 selection/cursor range (`kAXSelectedTextRangeAttribute`), if exposed by the element.
+    public var selectedTextRange: CFRange? {
+        guard let raw = attr(kAXSelectedTextRangeAttribute), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var range = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(raw as! AXValue, .cfRange, &range) else { return nil }
+        return range
+    }
+
+    @discardableResult
+    public func setSelectedTextRange(_ range: CFRange) -> Bool {
+        var r = range
+        guard let axVal = AXValueCreate(.cfRange, &r) else { return false }
+        return set(kAXSelectedTextRangeAttribute, axVal)
+    }
+
+    @discardableResult
+    public func setSelectedText(_ text: String) -> Bool {
+        set(kAXSelectedTextAttribute, text as CFString)
+    }
+
+    public var rows: [AXNode] {
+        guard let arr = attr(kAXRowsAttribute) as? [AXUIElement] else { return [] }
+        return arr.map { AXNode($0, timeout: timeoutSeconds) }
+    }
+
+    public var selectedRows: [AXNode] {
+        guard let arr = attr(kAXSelectedRowsAttribute) as? [AXUIElement] else { return [] }
+        return arr.map { AXNode($0, timeout: timeoutSeconds) }
+    }
+
+    public var selectedChildren: [AXNode] {
+        guard let arr = attr(kAXSelectedChildrenAttribute) as? [AXUIElement] else { return [] }
+        return arr.map { AXNode($0, timeout: timeoutSeconds) }
+    }
 
     /// Detects Chromium/Electron `<div contenteditable="true" role="textbox">` inputs that
     /// sometimes report `AXGroup` with `AXEditable` / editable `AXRoleDescription` / settable value.

@@ -6,33 +6,73 @@ import Foundation
 /// (or while the user pauses mid-thought and keeps speaking) into one merged follow-up turn.
 /// Single utterances when idle bypass this queue completely (zero added latency).
 public struct UtteranceQueue: Equatable, Sendable {
-    public private(set) var fragments: [String] = []
+    public struct Entry: Equatable, Sendable {
+        public var text: String
+        public var timestamp: Date
+
+        public init(text: String, timestamp: Date = Date()) {
+            self.text = text
+            self.timestamp = timestamp
+        }
+    }
+
+    public private(set) var entries: [Entry] = []
 
     public init() {}
 
-    public var isEmpty: Bool { fragments.isEmpty }
-    public var count: Int { fragments.count }
+    public var fragments: [String] { entries.map(\.text) }
+    public var isEmpty: Bool { entries.isEmpty }
+    public var count: Int { entries.count }
 
     /// Concise single-line preview of queued follow-up speech for the status strip.
     public var previewText: String {
         fragments.joined(separator: " ")
     }
 
-    public mutating func enqueue(_ rawText: String) {
+    public mutating func enqueue(_ rawText: String, at timestamp: Date = Date()) {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        fragments.append(trimmed)
+        entries.append(Entry(text: trimmed, timestamp: timestamp))
     }
 
     public mutating func drainMerged() -> String? {
-        guard !fragments.isEmpty else { return nil }
+        guard !entries.isEmpty else { return nil }
         let merged = fragments.joined(separator: " ")
-        fragments.removeAll()
+        entries.removeAll()
         return merged
     }
 
+    /// Drains entries with freshness handling: drops items older than `dropAfterSeconds` and reports
+    /// both surviving text (annotated if oldest surviving item exceeds `staleWarningSeconds`) and dropped count.
+    public mutating func drainFresh(
+        now: Date = Date(),
+        staleWarningSeconds: TimeInterval = 20,
+        dropAfterSeconds: TimeInterval = 90
+    ) -> (text: String?, droppedCount: Int, oldestAgeSeconds: TimeInterval) {
+        guard !entries.isEmpty else { return (nil, 0, 0) }
+        var kept: [Entry] = []
+        var dropped = 0
+        for e in entries {
+            let age = max(0, now.timeIntervalSince(e.timestamp))
+            if age > dropAfterSeconds {
+                dropped += 1
+            } else {
+                kept.append(e)
+            }
+        }
+        entries.removeAll()
+        guard !kept.isEmpty else { return (nil, dropped, 0) }
+        let oldestAge = kept.map { max(0, now.timeIntervalSince($0.timestamp)) }.max() ?? 0
+        let joined = kept.map(\.text).joined(separator: " ")
+        if oldestAge >= staleWarningSeconds {
+            let ageSec = Int(oldestAge.rounded())
+            return ("[Queued \(ageSec)s ago — verify if still relevant] \(joined)", dropped, oldestAge)
+        }
+        return (joined, dropped, oldestAge)
+    }
+
     public mutating func clear() {
-        fragments.removeAll()
+        entries.removeAll()
     }
 }
 

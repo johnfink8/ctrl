@@ -32,8 +32,10 @@ public enum Keys {
         "enter": "return", "ret": "return", "↩": "return",
         "esc": "escape",
         "backspace": "delete", "bksp": "delete", "del": "forwarddelete",
+        "forward_delete": "forwarddelete", "fwddelete": "forwarddelete", "delete_forward": "forwarddelete",
         "pgup": "pageup", "pgdn": "pagedown", "page_up": "pageup", "page_down": "pagedown",
         "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down",
+        "left_arrow": "left", "right_arrow": "right", "up_arrow": "up", "down_arrow": "down",
         "spacebar": "space", "minus": "-", "equal": "=", "equals": "=", "comma": ",",
         "period": ".", "slash": "/", "backslash": "\\", "semicolon": ";", "quote": "'",
         "backtick": "`", "grave": "`", "plus": "+",
@@ -49,6 +51,24 @@ public enum Keys {
     public static var modifiers: Set<String> { Set(modifierFlags.keys) }
     public static func isModifier(_ key: String) -> Bool { modifierFlags[key] != nil }
     public static let escapeKeyCode: UInt16 = 53
+
+    /// Implicit Apple HID flags carried by real hardware navigation/function keys.
+    /// Arrow keys carry `maskNumericPad | maskSecondaryFn`; Home/End/PageUp/PageDown/ForwardDelete/F-keys
+    /// carry `maskSecondaryFn`. Including them makes Cocoa, Notes, WebKit, and Electron editors respond
+    /// reliably to navigation and selection chords (`shift+home`, `cmd+shift+right`, `option+left`, etc.).
+    private static let arrowKeys: Set<String> = ["left", "right", "up", "down"]
+    private static let fnNavigationKeys: Set<String> = [
+        "home", "end", "pageup", "pagedown", "forwarddelete", "help",
+        "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+    ]
+    public static let numericPadFlag: UInt64 = 0x0020_0000
+    public static let secondaryFnFlag: UInt64 = 0x0080_0000
+
+    public static func implicitNavigationFlags(for key: String) -> UInt64 {
+        if arrowKeys.contains(key) { return secondaryFnFlag | numericPadFlag }
+        if fnNavigationKeys.contains(key) { return secondaryFnFlag }
+        return 0
+    }
 
     public static func normalize(_ name: String) -> String? {
         let k = name.trimmingCharacters(in: .whitespaces).lowercased()

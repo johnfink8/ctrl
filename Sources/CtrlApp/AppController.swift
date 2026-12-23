@@ -546,13 +546,32 @@ final class AppController {
             return
         }
 
-        // If a turn is running OR a spoken reply is still playing/synthesizing, queue follow-ups cleanly
-        // so we never clobber an active turn or cut off the previous spoken answer.
+        // Mid-turn context injection: when a turn is already running (and we aren't waiting on TTS playback),
+        // inject the new context directly into the active turn's tool-boundary mailbox without interrupting!
+        if isTurnRunning && !speaker.isSpeaking && !speaker.hasPendingSpeech {
+            let capturedAt = Date()
+            Task { [weak self] in
+                guard let self else { return }
+                let injected = await coord.injectMidTurnContext(text, source: source, timestamp: capturedAt)
+                if injected {
+                    if !self.isCapturingVoice {
+                        self.setHUD(.acting(status: "Added context: \(text.prefix(48))"))
+                    }
+                    self.notifyHUDUpdated()
+                } else {
+                    // Turn finished right as we injected — fall back to fresh queue/dispatch cleanly.
+                    self.enqueueOrDispatchFollowUp(text, source: source, timestamp: capturedAt, coordinator: coord)
+                }
+            }
+            return
+        }
+
+        // If a spoken reply is still playing/synthesizing, queue follow-ups with timestamps cleanly.
         if isTurnRunning || speaker.isSpeaking || speaker.hasPendingSpeech {
             if utteranceQueue.isEmpty || source != .liveVoice {
                 queuedTurnSource = source
             }
-            utteranceQueue.enqueue(text)
+            utteranceQueue.enqueue(text, at: Date())
             notifyHUDUpdated()
             return
         }
@@ -560,9 +579,13 @@ final class AppController {
         // Preserve strict chronological order if earlier follow-ups are still sitting in the queue.
         if !utteranceQueue.isEmpty {
             let effectiveSource = (source != .liveVoice) ? source : queuedTurnSource
-            utteranceQueue.enqueue(text)
+            utteranceQueue.enqueue(text, at: Date())
             queuedTurnSource = .liveVoice
-            if let merged = utteranceQueue.drainMerged() {
+            let drained = utteranceQueue.drainFresh()
+            if drained.droppedCount > 0 {
+                CtrlLogger.shared.warn("app", "Dropped \(drained.droppedCount) stale queued utterance(s)")
+            }
+            if let merged = drained.text {
                 notifyHUDUpdated()
                 dispatchTurn(merged, source: effectiveSource, coordinator: coord)
             }
@@ -572,11 +595,27 @@ final class AppController {
         dispatchTurn(text, source: source, coordinator: coord)
     }
 
+    private func enqueueOrDispatchFollowUp(_ text: String, source: TurnInputSource, timestamp: Date, coordinator coord: TurnCoordinator) {
+        if isTurnRunning || speaker.isSpeaking || speaker.hasPendingSpeech {
+            if utteranceQueue.isEmpty || source != .liveVoice {
+                queuedTurnSource = source
+            }
+            utteranceQueue.enqueue(text, at: timestamp)
+            notifyHUDUpdated()
+        } else {
+            dispatchTurn(text, source: source, coordinator: coord)
+        }
+    }
+
     private func flushQueuedUtterancesIfReady() {
         guard !isTurnRunning, !pttActive, !liveSessionStarted,
               !speaker.isSpeaking, !speaker.hasPendingSpeech,
               let coord = coordinator else { return }
-        if let merged = utteranceQueue.drainMerged() {
+        let drained = utteranceQueue.drainFresh()
+        if drained.droppedCount > 0 {
+            CtrlLogger.shared.warn("app", "Dropped \(drained.droppedCount) stale queued utterance(s)")
+        }
+        if let merged = drained.text {
             let source = queuedTurnSource
             queuedTurnSource = .liveVoice
             notifyHUDUpdated()
@@ -796,6 +835,15 @@ final class AppController {
             self.reloadSkills()
             self.refreshActiveWatches()
             self.scheduleIdleCompaction()
+
+            if !result.unconsumedInjections.isEmpty {
+                for inj in result.unconsumedInjections {
+                    if self.utteranceQueue.isEmpty || inj.source != .liveVoice {
+                        self.queuedTurnSource = inj.source
+                    }
+                    self.utteranceQueue.enqueue(inj.text, at: inj.timestamp)
+                }
+            }
 
             switch result.status {
             case .completed:
@@ -1914,6 +1962,7 @@ final class AppController {
         case "open_url": return "Opening link…"
         case "ax_press": return "Pressing control…"
         case "ax_set_value": return "Entering text…"
+        case "ax_text": return "Editing text…"
         case "key_chord": return "Sending shortcut…"
         case "type_text": return "Typing…"
         case "scroll": return "Scrolling…"

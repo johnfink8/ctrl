@@ -197,9 +197,14 @@ public enum EventPlanner {
             acc |= Keys.flags(for: [m])
             evs.append(OSEvent(.keyDown, key: m, flags: acc))
         }
+        if !mods.isEmpty && !mains.isEmpty {
+            // Brief modifier settle so Electron/WebKit/Notes observe modifier flags before navigation keys arrive.
+            evs.append(OSEvent(.sleep, ms: 8))
+        }
         for k in mains {
-            evs.append(OSEvent(.keyDown, key: k, flags: all))
-            evs.append(OSEvent(.keyUp, key: k, flags: all))
+            let keyFlags = all | Keys.implicitNavigationFlags(for: k)
+            evs.append(OSEvent(.keyDown, key: k, flags: keyFlags))
+            evs.append(OSEvent(.keyUp, key: k, flags: keyFlags))
         }
         for m in mods.reversed() {
             acc &= ~Keys.flags(for: [m]) | f

@@ -137,6 +137,13 @@ public protocol DesktopEnvironment: Sendable {
     func lookupElement(tableID: String, elementID: Int) async -> AXElementInfo?
     func axPress(tableID: String, elementID: Int) async -> ToolExecutionResult
     func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) async -> ToolExecutionResult
+    func axReadText(tableID: String, elementID: Int, offset: Int, maxChars: Int) async -> ToolExecutionResult
+    func axSelectText(tableID: String, elementID: Int, location: Int?, length: Int?, matchText: String?, occurrence: Int, selectLine: Bool, line: Int?, endLine: Int?) async -> ToolExecutionResult
+    func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool) async -> ToolExecutionResult
+    func axReplaceSelection(tableID: String, elementID: Int, text: String) async -> ToolExecutionResult
+    func axCopyElementText(tableID: String, elementID: Int, entireField: Bool, toClipboard: Bool) async -> ToolExecutionResult
+    func axPasteElementText(tableID: String, elementID: Int, explicitText: String?) async -> ToolExecutionResult
+    func captureSurroundingState(appName: String?, excludedBundleIDs: [String]) async -> SurroundingStateSnapshot?
     func keyChord(_ combo: String, repeatCount: Int) async -> ToolExecutionResult
     func typeText(_ text: String) async -> ToolExecutionResult
     func openApp(_ name: String) async -> ToolExecutionResult
@@ -218,6 +225,25 @@ public extension DesktopEnvironment {
     func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int) async -> CommandRunResult {
         CommandRunResult(ok: false, exitCode: -1, error: "Command execution unavailable in this environment.")
     }
+    func axReadText(tableID: String, elementID: Int, offset: Int, maxChars: Int) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "ax_text_unavailable", detail: "ax_text unavailable in this environment.", via: "none")
+    }
+    func axSelectText(tableID: String, elementID: Int, location: Int?, length: Int?, matchText: String?, occurrence: Int, selectLine: Bool, line: Int?, endLine: Int?) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "ax_text_unavailable", detail: "ax_text unavailable in this environment.", via: "none")
+    }
+    func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "ax_text_unavailable", detail: "ax_text unavailable in this environment.", via: "none")
+    }
+    func axReplaceSelection(tableID: String, elementID: Int, text: String) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "ax_text_unavailable", detail: "ax_text unavailable in this environment.", via: "none")
+    }
+    func axCopyElementText(tableID: String, elementID: Int, entireField: Bool, toClipboard: Bool) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "ax_text_unavailable", detail: "ax_text unavailable in this environment.", via: "none")
+    }
+    func axPasteElementText(tableID: String, elementID: Int, explicitText: String?) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "ax_text_unavailable", detail: "ax_text unavailable in this environment.", via: "none")
+    }
+    func captureSurroundingState(appName: String?, excludedBundleIDs: [String]) async -> SurroundingStateSnapshot? { nil }
 }
 
 /// Live macOS desktop environment backed by `AXSearch`, `ScreenCapturer`, `DesktopExecutor`, `Apps`, and `AppQuery`.
@@ -702,6 +728,52 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         return executor.axSetValue(entry: entry, text: text, submit: submit, mode: mode)
     }
 
+    public func axReadText(tableID: String, elementID: Int, offset: Int, maxChars: Int) -> ToolExecutionResult {
+        guard let entry = tables.lookup(table: tableID, n: elementID) else {
+            return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Unknown table_id '\(tableID)' or element #\(elementID)", via: "none")
+        }
+        return executor.axReadText(entry: entry, offset: offset, maxChars: maxChars)
+    }
+
+    public func axSelectText(tableID: String, elementID: Int, location: Int?, length: Int?, matchText: String?, occurrence: Int, selectLine: Bool, line: Int?, endLine: Int?) -> ToolExecutionResult {
+        guard let entry = tables.lookup(table: tableID, n: elementID) else {
+            return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Unknown table_id '\(tableID)' or element #\(elementID)", via: "none")
+        }
+        return executor.axSelectText(entry: entry, location: location, length: length, matchText: matchText, occurrence: occurrence, selectLine: selectLine, line: line, endLine: endLine)
+    }
+
+    public func axInsertText(tableID: String, elementID: Int, text: String, afterText: String?, beforeText: String?, line: Int?, atLineEnd: Bool) -> ToolExecutionResult {
+        guard let entry = tables.lookup(table: tableID, n: elementID) else {
+            return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Unknown table_id '\(tableID)' or element #\(elementID)", via: "none")
+        }
+        return executor.axInsertText(entry: entry, text: text, afterText: afterText, beforeText: beforeText, line: line, atLineEnd: atLineEnd)
+    }
+
+    public func axReplaceSelection(tableID: String, elementID: Int, text: String) -> ToolExecutionResult {
+        guard let entry = tables.lookup(table: tableID, n: elementID) else {
+            return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Unknown table_id '\(tableID)' or element #\(elementID)", via: "none")
+        }
+        return executor.axReplaceSelection(entry: entry, text: text)
+    }
+
+    public func axCopyElementText(tableID: String, elementID: Int, entireField: Bool, toClipboard: Bool) -> ToolExecutionResult {
+        guard let entry = tables.lookup(table: tableID, n: elementID) else {
+            return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Unknown table_id '\(tableID)' or element #\(elementID)", via: "none")
+        }
+        return executor.axCopyElementText(entry: entry, entireField: entireField, toClipboard: toClipboard)
+    }
+
+    public func axPasteElementText(tableID: String, elementID: Int, explicitText: String?) -> ToolExecutionResult {
+        guard let entry = tables.lookup(table: tableID, n: elementID) else {
+            return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Unknown table_id '\(tableID)' or element #\(elementID)", via: "none")
+        }
+        return executor.axPasteElementText(entry: entry, explicitText: explicitText)
+    }
+
+    public func captureSurroundingState(appName: String?, excludedBundleIDs: [String]) -> SurroundingStateSnapshot? {
+        SurroundingStateInspector.capture(appName: appName, excludedBundleIDs: excludedBundleIDs)
+    }
+
     public func keyChord(_ combo: String, repeatCount: Int = 1) -> ToolExecutionResult {
         executor.keyChord(combo, repeatCount: repeatCount)
     }
@@ -908,6 +980,18 @@ public enum TurnStatus: String, Codable, Equatable, Sendable {
     case failed
 }
 
+public struct MidTurnInjection: Equatable, Sendable {
+    public var text: String
+    public var source: TurnInputSource
+    public var timestamp: Date
+
+    public init(text: String, source: TurnInputSource = .commandBar, timestamp: Date = Date()) {
+        self.text = text
+        self.source = source
+        self.timestamp = timestamp
+    }
+}
+
 public struct TurnResult: Sendable {
     public var traceID: String
     public var status: TurnStatus
@@ -923,6 +1007,9 @@ public struct TurnResult: Sendable {
     public var totalMs: Double
     public var error: String?
     public var hadPreToolNarration: Bool
+    /// Fresh mid-turn context items that arrived after the final tool boundary (while the final reply was streaming)
+    /// so the caller can dispatch them immediately as the next turn without losing user input.
+    public var unconsumedInjections: [MidTurnInjection]
 
     public init(
         traceID: String,
@@ -938,7 +1025,8 @@ public struct TurnResult: Sendable {
         firstTTFTMs: Double?,
         totalMs: Double,
         error: String?,
-        hadPreToolNarration: Bool
+        hadPreToolNarration: Bool,
+        unconsumedInjections: [MidTurnInjection] = []
     ) {
         self.traceID = traceID
         self.status = status
@@ -954,6 +1042,7 @@ public struct TurnResult: Sendable {
         self.totalMs = totalMs
         self.error = error
         self.hadPreToolNarration = hadPreToolNarration
+        self.unconsumedInjections = unconsumedInjections
     }
 }
 
@@ -1002,19 +1091,27 @@ public struct AgentLimits: Sendable {
     public var maxRepeatedIdenticalCalls: Int
     /// Hard prompt-token ceiling triggering automatic in-turn compaction before exceeding the model's context window.
     public var maxContextPromptTokens: Int
+    /// Mid-turn context injections older than this (in seconds) carry an explicit `[STALE WARNING]` tag.
+    public var midTurnStaleWarningSeconds: TimeInterval
+    /// Mid-turn context injections older than this (in seconds) are dropped as expired instead of polluting context.
+    public var midTurnDropAfterSeconds: TimeInterval
 
     public init(
         maxSteps: Int = 40,
         maxToolCalls: Int = 80,
         wallClockTimeoutSeconds: TimeInterval = 180,
         maxRepeatedIdenticalCalls: Int = 3,
-        maxContextPromptTokens: Int = 96_000
+        maxContextPromptTokens: Int = 96_000,
+        midTurnStaleWarningSeconds: TimeInterval = 20,
+        midTurnDropAfterSeconds: TimeInterval = 90
     ) {
         self.maxSteps = maxSteps
         self.maxToolCalls = maxToolCalls
         self.wallClockTimeoutSeconds = wallClockTimeoutSeconds
         self.maxRepeatedIdenticalCalls = maxRepeatedIdenticalCalls
         self.maxContextPromptTokens = maxContextPromptTokens
+        self.midTurnStaleWarningSeconds = midTurnStaleWarningSeconds
+        self.midTurnDropAfterSeconds = midTurnDropAfterSeconds
     }
 }
 
@@ -1052,6 +1149,8 @@ public actor TurnCoordinator {
     private var turnWaiters: [CheckedContinuation<Bool, Never>] = []
     private var activeWorkTask: Task<TurnResult, Never>?
     private var cancelReason: String?
+    /// Mailbox for non-interrupting mid-turn context injected at tool boundaries with freshness timestamps.
+    private var midTurnInbox: [MidTurnInjection] = []
     /// Maps active (uncompacted) Zone 2 screenshot luma frame hashes -> `shotID` so unchanged
     /// frames reuse the already-cached image in Zone 2 (~240 ms TTFT) instead of re-uploading JPEG bytes.
     private var activeShotsByHash: [String: String] = [:]
@@ -1120,10 +1219,29 @@ public actor TurnCoordinator {
         self.config = newConfig
     }
 
+    /// Enqueues additional user context into the currently running turn so it lands cleanly at the next
+    /// tool boundary without interrupting or cancelling active work. Returns `false` if no turn is active.
+    public func injectMidTurnContext(
+        _ text: String,
+        source: TurnInputSource = .commandBar,
+        timestamp: Date = Date()
+    ) -> Bool {
+        guard turnInProgress else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        midTurnInbox.append(MidTurnInjection(text: trimmed, source: source, timestamp: timestamp))
+        return true
+    }
+
+    public func clearMidTurnInbox() {
+        midTurnInbox.removeAll()
+    }
+
     /// Cancels the active turn immediately and releases held OS keys/mouse buttons.
     /// Wired to user takeover and Tier 0 `"stop"`.
     public func cancelCurrentTurn(reason: String = "cancelled by user") async {
         cancelReason = reason
+        midTurnInbox.removeAll()
         activeWorkTask?.cancel()
         await environment.releaseHeldInput()
     }
@@ -1132,6 +1250,7 @@ public actor TurnCoordinator {
     /// runs after `Esc Esc` kill switch or app shutdown.
     public func cancelAllTurns(reason: String = "Esc Esc kill switch") async {
         cancelReason = reason
+        midTurnInbox.removeAll()
         let queued = turnWaiters
         turnWaiters.removeAll()
         for waiter in queued {
@@ -1173,6 +1292,7 @@ public actor TurnCoordinator {
         self.loadedSkillFingerprints = initialFingerprints
         self.touchedBundleIDsInThread.removeAll()
         self.threadObservedUntrustedContent = false
+        self.midTurnInbox.removeAll()
         let session = ThreadSession(
             systemPrompt: systemPrompt,
             profileText: profile,
@@ -1482,6 +1602,7 @@ public actor TurnCoordinator {
         self.loadedSkillFingerprints = newFingerprints
         self.touchedBundleIDsInThread.removeAll()
         self.threadObservedUntrustedContent = false
+        self.midTurnInbox.removeAll()
         self.thread = newSession
         self.activeShotsByHash.removeAll()
         self.userTurnsInThread = 0
@@ -2164,12 +2285,14 @@ public actor TurnCoordinator {
 
                     persistUserTurnIfNeeded()
                     persistTurnSafe(role: "assistant", content: finalAnswer.isEmpty ? nil : finalAnswer)
+                    let leftover = drainFreshMidTurnInbox(now: Date()).kept
                     return finishTurn(
                         traceID: traceID, status: .completed, userText: userText, frontApp: initialFront?.name,
                         answer: finalAnswer, speakText: parsed.speak, printText: parsed.print,
                         invocations: invocations, steps: step,
                         prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                        ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration
+                        ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration,
+                        unconsumedInjections: leftover
                     )
                 } catch let replyErr as StructuredReplyError {
                     invalidOutputAttempts += 1
@@ -2560,6 +2683,14 @@ public actor TurnCoordinator {
                 }
                 persistTurnSafe(role: "user", content: extractUserText(msg))
             }
+
+            // Mid-turn context injection at clean tool boundaries (append-only, preserving KV cache,
+            // with timestamps, stale warnings, and expiry drops).
+            if let injectedBlock = drainAndFormatMidTurnContext(now: Date()) {
+                thread.appendUserFeedback(injectedBlock)
+                persistTurnSafe(role: "user", content: injectedBlock)
+                onEvent?(.status("Incorporating mid-turn context…"))
+            }
         }
 
         return finishTurn(
@@ -2804,6 +2935,16 @@ public actor TurnCoordinator {
                 let app = try call.arguments.optionalString("app")
                 if action == "click" {
                     let path = try call.arguments.requireString("path")
+                    if let kind = DestructiveActionGuard.classifyMenuPath(path) {
+                        return await runWithDestructiveVerification(
+                            kind: kind,
+                            actionLabel: "menu_bar(\(path))",
+                            appName: app,
+                            userText: currentUserText
+                        ) {
+                            await environment.clickMenuItem(appName: app, path: path)
+                        }
+                    }
                     let res = await environment.clickMenuItem(appName: app, path: path)
                     return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
                 } else {
@@ -2938,6 +3079,22 @@ public actor TurnCoordinator {
             case "ax_press":
                 let tableID = try call.arguments.requireString("table_id")
                 let elementID = try call.arguments.requireInt("element_id")
+                let targetInfo = await environment.lookupElement(tableID: tableID, elementID: elementID)
+                if let kind = DestructiveActionGuard.classifyButton(targetInfo) {
+                    let label = "ax_press(#\(elementID) '\(targetInfo?.displayName ?? "")')"
+                    let outcome = await runWithDestructiveVerification(
+                        kind: kind,
+                        actionLabel: label,
+                        appName: nil,
+                        userText: currentUserText
+                    ) {
+                        await environment.axPress(tableID: tableID, elementID: elementID)
+                    }
+                    if !outcome.ok && outcome.json.contains("\"stale_target\"") {
+                        return await handleStaleTarget(ToolExecutionResult(ok: false, errorCode: "stale_target", detail: outcome.detail, via: "none"))
+                    }
+                    return outcome
+                }
                 let res = await environment.axPress(tableID: tableID, elementID: elementID)
                 if !res.ok && res.errorCode == "stale_target" {
                     return await handleStaleTarget(res)
@@ -2956,9 +3113,112 @@ public actor TurnCoordinator {
                 }
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
 
+            case "ax_text":
+                let action = (try call.arguments.requireString("action")).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let tableID = try call.arguments.requireString("table_id")
+                let elementID = try call.arguments.requireInt("element_id")
+                switch action {
+                case "read":
+                    let offset = (try call.arguments.optionalInt("offset")) ?? 0
+                    let maxChars = (try call.arguments.optionalInt("max_chars")) ?? 16_000
+                    let res = await environment.axReadText(tableID: tableID, elementID: elementID, offset: offset, maxChars: maxChars)
+                    if !res.ok && res.errorCode == "stale_target" { return await handleStaleTarget(res) }
+                    var obj: [String: JSONValue] = [
+                        "ok": .bool(res.ok),
+                        "via": .string(res.via),
+                        "detail": .string(res.detail),
+                    ]
+                    if let code = res.errorCode { obj["error"] = .string(code) }
+                    if let t = res.data["text"] { obj["text"] = .string(t) }
+                    if let tot = res.data["total_length"].flatMap(Int.init) { obj["total_length"] = .int(tot) }
+                    if let off = res.data["offset"].flatMap(Int.init) { obj["offset"] = .int(off) }
+                    if let lc = res.data["line_count"].flatMap(Int.init) { obj["line_count"] = .int(lc) }
+                    if let trunc = res.data["truncated"] { obj["truncated"] = .bool(trunc == "true") }
+                    if let sl = res.data["selected_location"].flatMap(Int.init),
+                       let slen = res.data["selected_length"].flatMap(Int.init) {
+                        obj["selected_range"] = .object(["location": .int(sl), "length": .int(slen)])
+                    }
+                    if let st = res.data["selected_text"] { obj["selected_text"] = .string(st) }
+                    let urls = (res.data["text"] ?? "").contains("://") ? SafetyGate.extractURLs(from: res.data["text"] ?? "") : []
+                    return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeToolJSON(obj), readUntrustedScreen: res.ok, observedURLs: urls)
+
+                case "select":
+                    let location = try call.arguments.optionalInt("location")
+                    let length = try call.arguments.optionalInt("length")
+                    let matchText = try call.arguments.optionalString("match_text")
+                    let occurrence = (try call.arguments.optionalInt("occurrence")) ?? 1
+                    let selectLine = (try call.arguments.optionalBool("select_line")) ?? false
+                    let line = try call.arguments.optionalInt("line")
+                    let endLine = try call.arguments.optionalInt("end_line")
+                    let res = await environment.axSelectText(
+                        tableID: tableID, elementID: elementID,
+                        location: location, length: length,
+                        matchText: matchText, occurrence: occurrence,
+                        selectLine: selectLine, line: line, endLine: endLine
+                    )
+                    if !res.ok && res.errorCode == "stale_target" { return await handleStaleTarget(res) }
+                    return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResultWithData(res))
+
+                case "insert":
+                    let text = try call.arguments.requireString("text")
+                    let afterText = try call.arguments.optionalString("after_text")
+                    let beforeText = try call.arguments.optionalString("before_text")
+                    let line = try call.arguments.optionalInt("line")
+                    let atLineEnd = (try call.arguments.optionalBool("at_line_end")) ?? false
+                    let res = await environment.axInsertText(
+                        tableID: tableID, elementID: elementID,
+                        text: text, afterText: afterText, beforeText: beforeText,
+                        line: line, atLineEnd: atLineEnd
+                    )
+                    if !res.ok && res.errorCode == "stale_target" { return await handleStaleTarget(res) }
+                    return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResultWithData(res))
+
+                case "replace_selection":
+                    let text = try call.arguments.requireString("text")
+                    let res = await environment.axReplaceSelection(tableID: tableID, elementID: elementID, text: text)
+                    if !res.ok && res.errorCode == "stale_target" { return await handleStaleTarget(res) }
+                    return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResultWithData(res))
+
+                case "copy":
+                    let entireField = (try call.arguments.optionalBool("entire_field")) ?? false
+                    let toClipboard = (try call.arguments.optionalBool("to_clipboard")) ?? true
+                    let res = await environment.axCopyElementText(tableID: tableID, elementID: elementID, entireField: entireField, toClipboard: toClipboard)
+                    if !res.ok && res.errorCode == "stale_target" { return await handleStaleTarget(res) }
+                    let copied = res.data["text"]
+                    return DispatchOutcome(
+                        ok: res.ok,
+                        detail: res.detail,
+                        json: encodeExecResultWithData(res),
+                        readSensitive: toClipboard,
+                        readUntrustedScreen: res.ok,
+                        clipboardRead: toClipboard ? copied : nil,
+                        redactDiskPersistence: toClipboard
+                    )
+
+                case "paste":
+                    let explicitText = try call.arguments.optionalString("text")
+                    let res = await environment.axPasteElementText(tableID: tableID, elementID: elementID, explicitText: explicitText)
+                    if !res.ok && res.errorCode == "stale_target" { return await handleStaleTarget(res) }
+                    return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResultWithData(res))
+
+                default:
+                    let msg = "Unknown ax_text action '\(action)'; expected read, select, insert, replace_selection, copy, or paste."
+                    return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
+                }
+
             case "key_chord":
                 let keys = try call.arguments.requireString("keys")
                 let repeatCount = min(max(1, (try call.arguments.optionalInt("repeat")) ?? 1), 20)
+                if let kind = DestructiveActionGuard.classifyKeyChord(keys) {
+                    return await runWithDestructiveVerification(
+                        kind: kind,
+                        actionLabel: "key_chord(\(keys))",
+                        appName: nil,
+                        userText: currentUserText
+                    ) {
+                        await environment.keyChord(keys, repeatCount: repeatCount)
+                    }
+                }
                 let res = await environment.keyChord(keys, repeatCount: repeatCount)
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
 
@@ -3635,7 +3895,8 @@ public actor TurnCoordinator {
         ttft: Double?,
         startNanos: UInt64,
         error: String?,
-        hadNarration: Bool
+        hadNarration: Bool,
+        unconsumedInjections: [MidTurnInjection] = []
     ) -> TurnResult {
         let totalMs = elapsedMs(since: startNanos)
         recordTraceSafe(
@@ -3653,8 +3914,143 @@ public actor TurnCoordinator {
             speakText: speakText, printText: printText,
             toolInvocations: invocations, steps: steps,
             promptTokens: prompt, cachedTokens: cached, completionTokens: completion,
-            firstTTFTMs: ttft, totalMs: totalMs, error: error, hadPreToolNarration: hadNarration
+            firstTTFTMs: ttft, totalMs: totalMs, error: error, hadPreToolNarration: hadNarration,
+            unconsumedInjections: unconsumedInjections
         )
+    }
+
+    private func drainFreshMidTurnInbox(now: Date) -> (kept: [MidTurnInjection], dropped: Int) {
+        guard !midTurnInbox.isEmpty else { return ([], 0) }
+        let pending = midTurnInbox
+        midTurnInbox.removeAll()
+        var kept: [MidTurnInjection] = []
+        var dropped = 0
+        for item in pending {
+            let age = max(0, now.timeIntervalSince(item.timestamp))
+            if age > limits.midTurnDropAfterSeconds {
+                dropped += 1
+                CtrlLogger.shared.warn("agent", "Dropped stale mid-turn context (\(Int(age))s old > \(Int(limits.midTurnDropAfterSeconds))s): \(item.text.prefix(100))")
+            } else {
+                kept.append(item)
+            }
+        }
+        return (kept, dropped)
+    }
+
+    private func drainAndFormatMidTurnContext(now: Date) -> String? {
+        let drained = drainFreshMidTurnInbox(now: now)
+        guard !drained.kept.isEmpty else { return nil }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "HH:mm:ss"
+        var lines: [String] = []
+        for item in drained.kept {
+            let age = max(0, now.timeIntervalSince(item.timestamp))
+            let ageSec = Int(age.rounded())
+            let ts = fmt.string(from: item.timestamp)
+            let staleTag = age >= limits.midTurnStaleWarningSeconds
+                ? " [STALE WARNING: captured \(ageSec)s ago — verify if still relevant before acting]"
+                : ""
+            lines.append("- [\(ts), \(ageSec)s ago, Input: \(item.source.rawValue)]\(staleTag) \(item.text)")
+        }
+        return "<mid_turn_context>\nNew user context arrived while you were working (adjust your remaining steps if relevant; do not repeat already-completed work):\n\(lines.joined(separator: "\n"))\n</mid_turn_context>"
+    }
+
+    private func runWithDestructiveVerification(
+        kind: DestructiveActionKind,
+        actionLabel: String,
+        appName: String?,
+        userText: String,
+        execute: () async -> ToolExecutionResult
+    ) async -> DispatchOutcome {
+        let dryRun = await environment.isDryRun
+        let before: SurroundingStateSnapshot? = dryRun
+            ? nil
+            : await environment.captureSurroundingState(appName: appName, excludedBundleIDs: config.excludedBundleIDs)
+
+        if let before,
+           let refusal = DestructiveActionGuard.evaluatePreFlight(
+               kind: kind,
+               actionLabel: actionLabel,
+               before: before,
+               userText: userText
+           ) {
+            var obj: [String: JSONValue] = [
+                "ok": .bool(false),
+                "error": .string("bulk_selection_guard"),
+                "detail": .string(refusal),
+                "selected_before": .int(before.selectedRowCount),
+            ]
+            if let rows = before.totalRowCount { obj["rows_before"] = .int(rows) }
+            if let role = before.containerRole { obj["container_role"] = .string(role) }
+            if !before.selectedSampleTitles.isEmpty {
+                obj["selected_sample"] = .array(before.selectedSampleTitles.map(JSONValue.string))
+            }
+            return DispatchOutcome(ok: false, detail: refusal, json: encodeToolJSON(obj))
+        }
+
+        let res = await execute()
+        guard res.ok, !dryRun, let before else {
+            return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
+        }
+
+        // Wait briefly for macOS list counts or confirmation sheets/alerts to settle, then verify surrounding state.
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        guard let after = await environment.captureSurroundingState(appName: appName, excludedBundleIDs: config.excludedBundleIDs) else {
+            return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
+        }
+
+        let report = DestructiveActionGuard.evaluatePostAction(kind: kind, before: before, after: after, userText: userText)
+        var verObj: [String: JSONValue] = [
+            "kind": .string(report.kind.rawValue),
+            "selected_before": .int(report.selectedBefore),
+            "selected_after": .int(report.selectedAfter),
+        ]
+        if let f = report.focusedBefore { verObj["focused_before"] = .string(f) }
+        if let c = report.containerRole { verObj["container_role"] = .string(c) }
+        if let rb = report.rowsBefore { verObj["rows_before"] = .int(rb) }
+        if let ra = report.rowsAfter { verObj["rows_after"] = .int(ra) }
+        if let rd = report.rowDelta { verObj["row_delta"] = .int(rd) }
+        if !report.newDialogs.isEmpty {
+            verObj["dialog_appeared"] = .bool(true)
+            verObj["new_dialogs"] = .array(report.newDialogs.map(JSONValue.string))
+        }
+        if !report.allDialogsAfter.isEmpty {
+            verObj["dialogs"] = .array(report.allDialogsAfter.map(JSONValue.string))
+        }
+        if let anomaly = report.anomaly {
+            verObj["anomaly"] = .string(anomaly)
+        }
+
+        var out: [String: JSONValue] = [
+            "ok": .bool(res.ok),
+            "via": .string(res.via),
+            "detail": .string(res.detail),
+            "verification": .object(verObj),
+        ]
+        if let code = res.errorCode { out["error"] = .string(code) }
+        let detailSuffix = report.anomaly.map { " [\($0)]" } ?? (report.newDialogs.isEmpty ? "" : " [Dialog appeared: \(report.newDialogs[0])]")
+        return DispatchOutcome(
+            ok: res.ok,
+            detail: res.detail + detailSuffix,
+            json: encodeToolJSON(out),
+            readUntrustedScreen: !report.allDialogsAfter.isEmpty
+        )
+    }
+
+    private func encodeExecResultWithData(_ res: ToolExecutionResult) -> String {
+        var obj: [String: JSONValue] = [
+            "ok": .bool(res.ok),
+            "via": .string(res.via),
+            "detail": .string(res.detail),
+        ]
+        if let code = res.errorCode { obj["error"] = .string(code) }
+        if !res.data.isEmpty {
+            var dataObj: [String: JSONValue] = [:]
+            for (k, v) in res.data { dataObj[k] = .string(v) }
+            obj["data"] = .object(dataObj)
+        }
+        return encodeToolJSON(obj)
     }
 
     private func recordTraceSafe(

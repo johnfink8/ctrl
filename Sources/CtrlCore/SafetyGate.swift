@@ -170,7 +170,7 @@ public enum SafetyGate {
                 "menu_bar", "windows", "browser", "pointer", "click_point",
             ].contains(ctx.toolName)
             let actsOnFrontmost = [
-                "get_ax_elements", "look_at_screen", "ax_press", "ax_set_value",
+                "get_ax_elements", "look_at_screen", "ax_press", "ax_set_value", "ax_text",
                 "key_chord", "type_text", "pointer", "click_point", "scroll", "drag", "read_clipboard", "clipboard",
                 "menu_bar", "browser",
             ].contains(ctx.toolName)

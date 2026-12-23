@@ -25,7 +25,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "ax_set_value",
-            description: "Focus and set text inside a text field, search field, or text area listed in the AX table. Defaults to `mode=\"replace\"` (clears existing text first and verifies the final value); pass `mode=\"append\"` to move the caret to the end and append without replacing existing text. Optionally submit with Return.",
+            description: "Focus and set text inside a text field, search field, or text area listed in the AX table. Defaults to `mode=\"replace\"` (clears existing text first and verifies the final value); pass `mode=\"append\"` to append at the end, or `mode=\"insert_at_cursor\"` to insert at the current cursor. For surgical mid-document edits, reading full truncated text, selection control, or per-element copy/paste, use `ax_text`.",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -43,8 +43,8 @@ public enum ToolRegistry {
                     ],
                     "mode": [
                         "type": "string",
-                        "enum": ["replace", "append"],
-                        "description": "Whether to replace existing field contents (default \"replace\") or append at the end (\"append\").",
+                        "enum": ["replace", "append", "insert_at_cursor"],
+                        "description": "Whether to replace existing field contents (default \"replace\"), append at the end (\"append\"), or insert at the current cursor (\"insert_at_cursor\").",
                     ],
                     "submit": [
                         "type": "boolean",
@@ -52,6 +52,89 @@ public enum ToolRegistry {
                     ],
                 ],
                 "required": ["table_id", "element_id", "text"],
+            ]
+        ),
+        ToolDefinition(
+            name: "ax_text",
+            description: "Element-scoped text reading, cursor/selection control, surgical mid-document editing, and race-free per-element copy/paste on AX text element #N. Use `action=\"read\"` to get the full untruncated text + cursor/selection + line count; `action=\"select\"` to position cursor or highlight text by `match_text` (optional `select_line=true`), 1-based `line`/`end_line`, or UTF-16 `location`/`length`; `action=\"insert\"` to insert surgically at cursor, `after_text` (optional `at_line_end=true`), `before_text`, or `line` without rewriting the whole field; `action=\"replace_selection\"` to replace or delete only the current selection; `action=\"copy\"` / `action=\"paste\"` for element-scoped copy/paste.",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["read", "select", "insert", "replace_selection", "copy", "paste"],
+                        "description": "Surgical text operation to perform on element #N.",
+                    ],
+                    "table_id": [
+                        "type": "string",
+                        "description": "Table identifier from the AX header (e.g. \"e1\").",
+                    ],
+                    "element_id": [
+                        "type": "integer",
+                        "description": "1-based element number #N of the text field/area.",
+                    ],
+                    "text": [
+                        "type": "string",
+                        "description": "For insert/replace_selection/paste: text to insert (use \"\" in replace_selection to delete the selected text; omit in paste to paste current clipboard).",
+                    ],
+                    "offset": [
+                        "type": "integer",
+                        "description": "For read: optional UTF-16 starting offset (default 0) for paginating very large fields.",
+                    ],
+                    "max_chars": [
+                        "type": "integer",
+                        "description": "For read: max UTF-16 chars to return (default 16000, max 32000).",
+                    ],
+                    "location": [
+                        "type": "integer",
+                        "description": "For select: 0-based UTF-16 starting offset (set length=0 to place cursor).",
+                    ],
+                    "length": [
+                        "type": "integer",
+                        "description": "For select: UTF-16 selection length (default 0 = cursor).",
+                    ],
+                    "match_text": [
+                        "type": "string",
+                        "description": "For select: exact substring to locate and select.",
+                    ],
+                    "occurrence": [
+                        "type": "integer",
+                        "description": "For select with match_text: 1-based occurrence index (default 1).",
+                    ],
+                    "select_line": [
+                        "type": "boolean",
+                        "description": "For select with match_text: if true, expand selection to the entire line containing match_text.",
+                    ],
+                    "line": [
+                        "type": "integer",
+                        "description": "For select or insert: 1-based line number.",
+                    ],
+                    "end_line": [
+                        "type": "integer",
+                        "description": "For select with line: optional 1-based ending line number (inclusive).",
+                    ],
+                    "after_text": [
+                        "type": "string",
+                        "description": "For insert: locate this exact text and insert immediately after it (or at the end of its line when at_line_end=true).",
+                    ],
+                    "before_text": [
+                        "type": "string",
+                        "description": "For insert: locate this exact text and insert immediately before it.",
+                    ],
+                    "at_line_end": [
+                        "type": "boolean",
+                        "description": "For insert with after_text or line: if true, place cursor at the end of that line (before the newline).",
+                    ],
+                    "entire_field": [
+                        "type": "boolean",
+                        "description": "For copy: if true, copy the field's full text instead of only selected text.",
+                    ],
+                    "to_clipboard": [
+                        "type": "boolean",
+                        "description": "For copy: whether to also write copied text to the macOS clipboard (default true).",
+                    ],
+                ],
+                "required": ["action", "table_id", "element_id"],
             ]
         ),
         ToolDefinition(
@@ -109,7 +192,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "key_chord",
-            description: "Press a macOS keyboard shortcut or key combo (e.g. \"cmd+l\", \"cmd+t\", \"cmd+w\", \"return\", \"escape\"). Pass `repeat` (1..20) to press the same chord multiple times in one call (e.g. undo 5 times).",
+            description: "Press a macOS keyboard shortcut, editor navigation key, or modifier combo (e.g. \"cmd+l\", \"cmd+t\", \"home\", \"end\", \"pageup\", \"pagedown\", \"forwarddelete\", \"left\", \"right\", \"up\", \"down\", \"option+left\", \"cmd+shift+right\", \"shift+home\", \"return\", \"escape\"). Pass `repeat` (1..20) to press the same chord multiple times in one call.",
             parameters: [
                 "type": "object",
                 "properties": [
