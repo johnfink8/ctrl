@@ -21,15 +21,19 @@ public final class StreamingDictationSession: @unchecked Sendable {
     private var converter: AVAudioConverter?
     private var converterInputFormat: AVAudioFormat?
     private var readerTask: Task<(String, Double), Error>?
+    private var pendingBuffers: [AVAudioPCMBuffer] = []
+    private var preRollPCM24kMono: Data
     private var finished = false
 
     public init(
         localeIdentifier: String = "en_US",
         hotwords: [String] = [],
+        preRollPCM24kMono: Data = Data(),
         onPartial: @escaping @Sendable (String, Bool) -> Void = { _, _ in }
     ) {
         self.localeIdentifier = localeIdentifier
         self.hotwords = hotwords
+        self.preRollPCM24kMono = preRollPCM24kMono
         self.onPartial = onPartial
     }
 
@@ -73,20 +77,51 @@ public final class StreamingDictationSession: @unchecked Sendable {
             return (full, doneNanos)
         }
 
-        lock.withLock {
+        let bufferedToFlush: [AVAudioPCMBuffer] = lock.withLock {
+            if self.finished {
+                cont.finish()
+                reader.cancel()
+                return []
+            }
             self.analyzer = analyzer
             self.continuation = cont
             self.targetFormat = fmt
             self.readerTask = reader
-            self.finished = false
+
+            var toSend: [AVAudioPCMBuffer] = []
+            if !self.preRollPCM24kMono.isEmpty,
+               let preBuf = Self.makePCM16Buffer(from: self.preRollPCM24kMono, sampleRate: 24_000),
+               let convertedPre = self.convertBufferLocked(preBuf, to: fmt) {
+                toSend.append(convertedPre)
+            }
+            self.preRollPCM24kMono.removeAll(keepingCapacity: false)
+
+            for raw in self.pendingBuffers {
+                if let converted = self.convertBufferLocked(raw, to: fmt) {
+                    toSend.append(converted)
+                }
+            }
+            self.pendingBuffers.removeAll(keepingCapacity: false)
+            return toSend
+        }
+
+        for buf in bufferedToFlush {
+            cont.yield(AnalyzerInput(buffer: buf))
         }
     }
 
     /// Feeds one live microphone `AVAudioPCMBuffer` into the streaming SpeechAnalyzer.
-    /// Converts formats cleanly on the audio tap thread and preserves the discrete-mic `channelMap` fix.
+    /// Buffers frames arriving while `start()` is still preparing so Live VAD never clips the first word.
     public func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
-        guard !finished, let cont = continuation, let dstFormat = targetFormat else {
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        guard let cont = continuation, let dstFormat = targetFormat else {
+            if pendingBuffers.count < 64, let copy = Self.copyBuffer(buffer) {
+                pendingBuffers.append(copy)
+            }
             lock.unlock()
             return
         }
@@ -111,6 +146,8 @@ public final class StreamingDictationSession: @unchecked Sendable {
         continuation = nil
         readerTask = nil
         analyzer = nil
+        pendingBuffers.removeAll(keepingCapacity: false)
+        preRollPCM24kMono.removeAll(keepingCapacity: false)
         lock.unlock()
 
         cont?.finish()
@@ -143,6 +180,42 @@ public final class StreamingDictationSession: @unchecked Sendable {
         let (transcript, doneMs) = try await reader.value
         let postEOS = (max(0, doneMs - eosMs) * 10).rounded() / 10
         return STTResult(transcript: transcript, elapsedMs: postEOS, provider: "apple-dictation-ane")
+    }
+
+    private static func makePCM16Buffer(from pcm: Data, sampleRate: Double) -> AVAudioPCMBuffer? {
+        let frames = pcm.count / MemoryLayout<Int16>.size
+        guard frames > 0,
+              let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true),
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frames)),
+              let dst = buf.int16ChannelData?[0] else { return nil }
+        buf.frameLength = AVAudioFrameCount(frames)
+        pcm.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                memcpy(dst, base, frames * MemoryLayout<Int16>.size)
+            }
+        }
+        return buf
+    }
+
+    private static func copyBuffer(_ src: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard src.frameLength > 0,
+              let copy = AVAudioPCMBuffer(pcmFormat: src.format, frameCapacity: src.frameLength) else { return nil }
+        copy.frameLength = src.frameLength
+        let channels = src.format.isInterleaved ? 1 : Int(src.format.channelCount)
+        let mult = src.format.isInterleaved ? Int(src.format.channelCount) : 1
+        if let s = src.floatChannelData, let d = copy.floatChannelData {
+            for ch in 0..<channels {
+                memcpy(d[ch], s[ch], Int(src.frameLength) * mult * MemoryLayout<Float>.size)
+            }
+            return copy
+        }
+        if let s = src.int16ChannelData, let d = copy.int16ChannelData {
+            for ch in 0..<channels {
+                memcpy(d[ch], s[ch], Int(src.frameLength) * mult * MemoryLayout<Int16>.size)
+            }
+            return copy
+        }
+        return nil
     }
 
     private func convertBufferLocked(_ src: AVAudioPCMBuffer, to dstFormat: AVAudioFormat) -> AVAudioPCMBuffer? {

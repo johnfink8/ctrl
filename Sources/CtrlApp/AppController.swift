@@ -70,6 +70,7 @@ final class AppController {
     private let inputMonitor: GlobalInputMonitor
     private let mic = MicStreamer()
     private var streamingSTT: StreamingDictationSession?
+    private var streamingStartTask: Task<Void, Never>?
     private var sfnxPCMBuffer = Data()
     private var preRoll = AudioPreRollBuffer(maxChunks: 12)
     private var eosDetector: LocalEOSDetector
@@ -435,10 +436,14 @@ final class AppController {
         case .speechStarted:
             liveSessionStarted = true
             sfnxPCMBuffer.removeAll(keepingCapacity: true)
-            for chunk in preRoll.drain() { sfnxPCMBuffer.append(chunk) }
+            var preRollBytes = Data()
+            for chunk in preRoll.drain() {
+                sfnxPCMBuffer.append(chunk)
+                preRollBytes.append(chunk)
+            }
             setHUD(.listening(transcript: "Listening…", level: level, liveMode: true))
             if config.sttBackend == .appleDictation {
-                startStreamingDictation(liveMode: true)
+                startStreamingDictation(liveMode: true, preRollPCM: preRollBytes)
             }
         case .speechEnded:
             liveSessionStarted = false
@@ -506,14 +511,18 @@ final class AppController {
         pttActive = true
         onStatusGlyphAccentChanged?(true)
         pillDismissTask?.cancel()
-        for chunk in preRoll.drain() { sfnxPCMBuffer.append(chunk) }
+        var preRollBytes = Data()
+        for chunk in preRoll.drain() {
+            sfnxPCMBuffer.append(chunk)
+            preRollBytes.append(chunk)
+        }
         setHUD(.listening(transcript: "Listening…", level: 0, liveMode: false))
 
         if !mic.running {
             handlePTTBeginPreCapture()
         }
         if config.sttBackend == .appleDictation {
-            startStreamingDictation(liveMode: false)
+            startStreamingDictation(liveMode: false, preRollPCM: preRollBytes)
         }
     }
 
@@ -537,7 +546,7 @@ final class AppController {
         sfnxPCMBuffer.removeAll(keepingCapacity: true)
     }
 
-    private func startStreamingDictation(liveMode: Bool) {
+    private func startStreamingDictation(liveMode: Bool, preRollPCM: Data = Data()) {
         let activeAX = AXPermission.trusted ? (AXSearch.captureTable(limit: 40)?.elements ?? []) : []
         let terms = HotwordBuilder.build(
             store: store,
@@ -545,7 +554,7 @@ final class AppController {
             activeAXElements: activeAX,
             profileText: profileText
         )
-        let session = StreamingDictationSession(hotwords: terms) { [weak self] text, isFinal in
+        let session = StreamingDictationSession(hotwords: terms, preRollPCM24kMono: preRollPCM) { [weak self] text, isFinal in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if liveMode {
@@ -557,7 +566,7 @@ final class AppController {
             }
         }
         self.streamingSTT = session
-        Task {
+        self.streamingStartTask = Task {
             do {
                 try await session.start()
             } catch {
@@ -571,7 +580,9 @@ final class AppController {
     private func finalizeVoiceAndDispatch() {
         let backend = config.sttBackend
         let activeSession = streamingSTT
+        let startTask = streamingStartTask
         streamingSTT = nil
+        streamingStartTask = nil
         let capturedPCM = sfnxPCMBuffer
         sfnxPCMBuffer.removeAll(keepingCapacity: true)
 
@@ -580,6 +591,7 @@ final class AppController {
                 let sttResult: STTResult
                 switch backend {
                 case .appleDictation:
+                    await startTask?.value
                     if let activeSession {
                         sttResult = try await activeSession.finish()
                     } else {
