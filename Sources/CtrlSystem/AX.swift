@@ -256,11 +256,18 @@ public enum AXPermission {
 /// Finding running apps and on-screen windows.
 public enum Apps {
     public static func find(_ nameOrBundle: String) -> NSRunningApplication? {
-        let q = nameOrBundle.lowercased()
+        let q = nameOrBundle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return nil }
         let apps = NSWorkspace.shared.runningApplications
         return apps.first { $0.bundleIdentifier?.lowercased() == q }
             ?? apps.first { $0.localizedName?.lowercased() == q }
             ?? apps.first { $0.executableURL?.lastPathComponent.lowercased() == q }
+            ?? apps.first {
+                // Match final/distinct bundle-ID segment (e.g. "codex" -> "com.openai.codex", "vscode" -> "com.microsoft.vscode")
+                guard let bid = $0.bundleIdentifier?.lowercased() else { return false }
+                let segs = bid.split(separator: ".").map(String.init)
+                return segs.last == q || segs.dropFirst(2).contains(q)
+            }
     }
 
     public static var frontmost: NSRunningApplication? {

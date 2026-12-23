@@ -197,6 +197,25 @@ public enum ToolRegistry {
             ]
         ),
         ToolDefinition(
+            name: "scroll",
+            description: "Scroll the active viewport or pane smoothly down, up, to the bottom, or to the top (automatically scaled to the live window/scroll-area height).",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "direction": [
+                        "type": "string",
+                        "enum": ["down", "up", "bottom", "top"],
+                        "description": "Direction to scroll.",
+                    ],
+                    "pages": [
+                        "type": "integer",
+                        "description": "Optional number of pages to scroll (default 1 for up/down, 12 for bottom/top).",
+                    ],
+                ],
+                "required": ["direction"],
+            ]
+        ),
+        ToolDefinition(
             name: "search_history",
             description: "Full-text search over ctrl's own past session summaries in SQLite FTS5. Use ONLY to recall prior ctrl tasks/conversations — NEVER to find content inside live apps like chat clients, browsers, Mail, or Finder (use open_app/query_app/get_ax_elements for those).",
             parameters: [

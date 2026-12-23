@@ -1057,6 +1057,7 @@ final class AppController {
         case "ax_set_value": return "Entering text…"
         case "key_chord": return "Sending shortcut…"
         case "type_text": return "Typing…"
+        case "scroll": return "Scrolling…"
         case "query_app": return "Reading app state…"
         case "get_ax_elements": return "Scanning window…"
         case "menu_bar": return "Using menu bar…"

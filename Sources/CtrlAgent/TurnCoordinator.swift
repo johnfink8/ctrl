@@ -63,7 +63,7 @@ public protocol DesktopEnvironment: Sendable {
     func readClipboard() async -> ToolExecutionResult
     func setClipboard(_ text: String) async -> ToolExecutionResult
     func scrollAtPointer(dyPx: Int) async -> ToolExecutionResult
-    func scrollPage(direction: Int, fraction: Double) async -> ToolExecutionResult
+    func scrollPage(direction: Int, fraction: Double, pages: Int) async -> ToolExecutionResult
     func listMenuItems(appName: String?, filter: String?, limit: Int) async -> (appName: String, items: [MenuItemInfo])?
     func clickMenuItem(appName: String?, path: String) async -> ToolExecutionResult
     func listWindows(appName: String?, excludedBundleIDs: [String]) async -> [WindowInfo]
@@ -76,8 +76,12 @@ public protocol DesktopEnvironment: Sendable {
 public extension DesktopEnvironment {
     func resolveBundleID(for appName: String) async -> String? { nil }
     func runningAppNames(excluding excludedBundleIDs: [String]) async -> [String] { [] }
-    func scrollPage(direction: Int, fraction: Double) async -> ToolExecutionResult {
-        await scrollAtPointer(dyPx: direction * Int((800.0 * fraction).rounded()))
+    func scrollPage(direction: Int, fraction: Double, pages: Int) async -> ToolExecutionResult {
+        var last = ToolExecutionResult(ok: true, detail: "Scrolled", via: "stub")
+        for _ in 0..<max(1, pages) {
+            last = await scrollAtPointer(dyPx: direction * Int((800.0 * fraction).rounded()))
+        }
+        return last
     }
     func listMenuItems(appName: String?, filter: String?, limit: Int) async -> (appName: String, items: [MenuItemInfo])? { nil }
     func clickMenuItem(appName: String?, path: String) async -> ToolExecutionResult {
@@ -199,7 +203,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
     /// Responsively measures the active scrollable viewport height (`AXScrollArea`/`AXWebArea` under pointer,
     /// else frontmost window height, else active display height) and scrolls `fraction` (default 85%) of it.
     /// If the pointer is parked outside the frontmost app's windows, scrolls at the center of the frontmost window.
-    public func scrollPage(direction: Int, fraction: Double) -> ToolExecutionResult {
+    public func scrollPage(direction: Int, fraction: Double, pages: Int) -> ToolExecutionResult {
         let pointer = Displays.pointer
         var targetPoint = pointer
         var viewportHeight: Double?
@@ -247,10 +251,17 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         let clampedFraction = min(max(fraction, 0.25), 1.0)
         let magnitude = min(max(Int((effectiveHeight * clampedFraction).rounded()), 160), 2400)
         let dyPx = (direction >= 0 ? 1 : -1) * magnitude
-
         let mapping = Displays.mapping(for: display)
         let norm = mapping.globalToNorm1000(Double(targetPoint.x), Double(targetPoint.y)) ?? (500, 500)
-        return executor.scrollNorm1000(nx: Double(norm.x), ny: Double(norm.y), dxPx: 0, dyPx: dyPx, mapping: mapping)
+
+        let repeatCount = min(max(1, pages), 20)
+        var last = ToolExecutionResult(ok: true, detail: "Scrolled", via: "hid-events")
+        for i in 0..<repeatCount {
+            last = executor.scrollNorm1000(nx: Double(norm.x), ny: Double(norm.y), dxPx: 0, dyPx: dyPx, mapping: mapping)
+            if !last.ok { return last }
+            if i + 1 < repeatCount { usleep(25_000) }
+        }
+        return last
     }
 
     public func listMenuItems(appName: String?, filter: String?, limit: Int) -> (appName: String, items: [MenuItemInfo])? {
@@ -811,19 +822,24 @@ public actor TurnCoordinator {
                     )
                 }
 
-                // Stuck detection (adjacent identical repeats AND multi-step A->B->C->A->B->C cycles)
+                // Stuck detection:
+                // 1. Adjacent identical repeats (3x in a row) always abort.
+                // 2. Multi-step cycle cap applies ONLY to idempotent read/open tools (`open_app`, `query_app`,
+                //    `windows`, `search_history`), NEVER to `get_ax_elements` (which legitimately runs after
+                //    every UI mutation and is already guarded by `unchangedAXStreak`!).
                 let sig = "\(call.name)::\(call.rawArguments)"
-                totalCallCounts[sig, default: 0] += 1
                 if sig == lastCallSignature {
                     repeatedCallCount += 1
                 } else {
                     lastCallSignature = sig
                     repeatedCallCount = 1
                 }
-                let maxTotalForCall = ["open_app", "query_app", "windows", "menu_bar", "search_history"].contains(call.name)
-                    ? max(limits.maxRepeatedIdenticalCalls, 3)
-                    : max(limits.maxRepeatedIdenticalCalls * 2, 6)
-                if repeatedCallCount >= limits.maxRepeatedIdenticalCalls || totalCallCounts[sig, default: 0] >= maxTotalForCall {
+                let isCycleCapped = ["open_app", "query_app", "windows", "search_history"].contains(call.name)
+                if isCycleCapped {
+                    totalCallCounts[sig, default: 0] += 1
+                }
+                let cycleHit = isCycleCapped && totalCallCounts[sig, default: 0] >= max(limits.maxRepeatedIdenticalCalls, 3)
+                if repeatedCallCount >= limits.maxRepeatedIdenticalCalls || cycleHit {
                     let count = max(repeatedCallCount, totalCallCounts[sig, default: 0])
                     balanceSkippedTools(remaining, reason: "stuck loop: repeated \(call.name) \(count)x")
                     return finishTurn(
@@ -1220,6 +1236,22 @@ public actor TurnCoordinator {
                 let res = await environment.setClipboard(text)
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
 
+            case "scroll":
+                let dir = (try call.arguments.requireString("direction")).lowercased()
+                let pagesArg = try call.arguments.optionalInt("pages")
+                let (sign, fraction, count): (Int, Double, Int)
+                switch dir {
+                case "down": (sign, fraction, count) = (1, 0.85, pagesArg ?? 1)
+                case "up": (sign, fraction, count) = (-1, 0.85, pagesArg ?? 1)
+                case "bottom": (sign, fraction, count) = (1, 1.0, pagesArg ?? 12)
+                case "top": (sign, fraction, count) = (-1, 1.0, pagesArg ?? 12)
+                default:
+                    let msg = "Invalid scroll direction '\(dir)'; expected down, up, bottom, or top."
+                    return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
+                }
+                let res = await environment.scrollPage(direction: sign, fraction: fraction, pages: count)
+                return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
+
             case "search_history":
                 let query = try call.arguments.requireString("query")
                 let limit = min(max(1, (try call.arguments.optionalInt("limit")) ?? 5), 20)
@@ -1287,8 +1319,8 @@ public actor TurnCoordinator {
         case .cancel:
             await environment.releaseHeldInput()
             return ToolExecutionResult(ok: true, detail: "Stopped.", via: "tier0")
-        case .scrollPage(let direction, let fraction):
-            return await environment.scrollPage(direction: direction, fraction: fraction)
+        case .scrollPage(let direction, let fraction, let pages):
+            return await environment.scrollPage(direction: direction, fraction: fraction, pages: pages)
         case .keyChord(let combo):
             return await environment.keyChord(combo)
         }

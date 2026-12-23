@@ -125,10 +125,10 @@ public enum AXSearch {
             messagingTimeout: messagingTimeout,
             deadlineSeconds: deadlineSeconds
         )
-        // Cold Electron/Chromium apps build their AX tree asynchronously after the first
-        // AXManualAccessibility flip (often 150-700ms). Poll up to 3 brief steps until > 3 elements
-        // materialize, and only mark the PID as woken once real content appears!
-        if !alreadyWoken && wokeElectron && found.count <= 3 {
+        // Cold Electron/Chromium apps (or apps finishing a macOS Space switch) build/expose their AX
+        // tree asynchronously (~150-700ms). Poll up to 3 brief steps whenever a PID hasn't materialized
+        // > 3 elements yet, re-sending AXManualAccessibility each step until real controls appear!
+        if !alreadyWoken && found.count <= 3 {
             let beforeCount = found.count
             for delay in [0.15, 0.25, 0.35] {
                 Thread.sleep(forTimeInterval: delay)
@@ -143,15 +143,17 @@ public enum AXSearch {
                 )
                 if found.count > 3 { break }
             }
-            var diag = ""
-            if found.count <= 3 {
-                let winRoles = appRoot.allWindows.flatMap { $0.children.map(\.role) }.prefix(12)
-                diag = " winChildRoles=[\(winRoles.joined(separator: ","))]"
+            if wokeElectron || found.count > beforeCount {
+                var diag = ""
+                if found.count <= 3 {
+                    let winRoles = appRoot.allWindows.flatMap { $0.children.map(\.role) }.prefix(12)
+                    diag = " winChildRoles=[\(winRoles.joined(separator: ","))]"
+                }
+                CtrlLogger.shared.info(
+                    "ax",
+                    "Woke Electron/Chromium AX for \(targetApp.localizedName ?? "pid:\(pid)"): \(beforeCount) -> \(found.count) elements\(diag)"
+                )
             }
-            CtrlLogger.shared.info(
-                "ax",
-                "Woke Electron/Chromium AX for \(targetApp.localizedName ?? "pid:\(pid)"): \(beforeCount) -> \(found.count) elements\(diag)"
-            )
         }
         if found.count > 3 {
             markWoken(pid: pid)

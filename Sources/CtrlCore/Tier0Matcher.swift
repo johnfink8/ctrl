@@ -4,8 +4,8 @@ import Foundation
 /// Exact-match only so compound utterances ("scroll down and click Submit") always route to Tier 1 LLM.
 public enum Tier0Action: Equatable, Sendable {
     case cancel
-    /// Responsive viewport-relative page scroll (`direction`: `+1` down, `-1` up; `fraction`: e.g. `0.85` of active scroll area/window).
-    case scrollPage(direction: Int, fraction: Double = 0.85)
+    /// Responsive viewport-relative page scroll (`direction`: `+1` down, `-1` up; `fraction`: e.g. `0.85`; `pages`: repeat count).
+    case scrollPage(direction: Int, fraction: Double = 0.85, pages: Int = 1)
     case keyChord(String)
 }
 
@@ -21,9 +21,13 @@ public enum Tier0Matcher {
         case "stop", "cancel", "abort", "never mind", "nevermind":
             return .cancel
         case "scroll down", "page down":
-            return .scrollPage(direction: 1, fraction: 0.85)
+            return .scrollPage(direction: 1, fraction: 0.85, pages: 1)
         case "scroll up", "page up":
-            return .scrollPage(direction: -1, fraction: 0.85)
+            return .scrollPage(direction: -1, fraction: 0.85, pages: 1)
+        case "scroll all the way down", "scroll to bottom", "scroll to the bottom", "go to bottom":
+            return .scrollPage(direction: 1, fraction: 1.0, pages: 12)
+        case "scroll all the way up", "scroll to top", "scroll to the top", "go to top":
+            return .scrollPage(direction: -1, fraction: 1.0, pages: 12)
         case "next tab":
             return .keyChord("control+tab")
         case "previous tab", "prev tab", "last tab":

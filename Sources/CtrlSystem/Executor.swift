@@ -417,10 +417,31 @@ public final class DesktopExecutor: @unchecked Sendable {
                 done.signal()
             }
         case .app(let path):
-            ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, e in
+            let appURL = URL(fileURLWithPath: path)
+            let expectedBundleID = Bundle(url: appURL)?.bundleIdentifier?.lowercased()
+            let wasAlreadyFront = expectedBundleID != nil &&
+                NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() == expectedBundleID
+            ws.openApplication(at: appURL, configuration: cfg) { _, e in
                 box.error = e
                 done.signal()
             }
+            if done.wait(timeout: .now() + 5) == .timedOut {
+                return ToolExecutionResult(ok: false, errorCode: "open_timeout", detail: "Timed out opening \(target)", via: "nsworkspace")
+            }
+            if let err = box.error {
+                return ToolExecutionResult(ok: false, errorCode: "open_failed", detail: err.localizedDescription, via: "nsworkspace")
+            }
+            // Wait briefly for macOS app activation / Space switch to settle before the next AX capture runs.
+            if activate && !wasAlreadyFront, let expectedBundleID {
+                for _ in 0..<12 {
+                    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() == expectedBundleID {
+                        usleep(120_000)
+                        break
+                    }
+                    usleep(25_000)
+                }
+            }
+            return ToolExecutionResult(ok: true, detail: "Opened \(target)", via: "nsworkspace")
         case .folder(let path):
             guard let finder = ws.urlForApplication(withBundleIdentifier: "com.apple.finder") else {
                 return ToolExecutionResult(ok: false, errorCode: "open_failed", detail: "Finder unavailable", via: "nsworkspace")
