@@ -72,7 +72,7 @@ final class AppController {
     private var streamingSTT: StreamingDictationSession?
     private var streamingStartTask: Task<Void, Never>?
     private var sfnxPCMBuffer = Data()
-    private var preRoll = AudioPreRollBuffer(maxChunks: 12)
+    private var preRoll = AudioPreRollBuffer(maxChunks: 20)
     private var eosDetector: LocalEOSDetector
     private let clock = SessionClock()
     private var pillDismissTask: Task<Void, Never>?
@@ -387,16 +387,11 @@ final class AppController {
         isLiveListening = true
         liveSessionStarted = false
         eosDetector.reset()
-        preRoll = AudioPreRollBuffer(maxChunks: 12)
+        preRoll = AudioPreRollBuffer(maxChunks: 20)
         onStatusGlyphAccentChanged?(true)
 
         mic.deviceID = config.microphoneDeviceID
-        mic.onRawBuffer = { [weak self] buf in
-            Task { @MainActor [weak self] in
-                guard let self, self.isLiveListening, !self.pttActive else { return }
-                self.streamingSTT?.append(buf)
-            }
-        }
+        mic.onRawBuffer = nil
         mic.onChunk = { [weak self] pcm in
             Task { @MainActor [weak self] in
                 guard let self, self.isLiveListening, !self.pttActive else { return }
@@ -447,8 +442,12 @@ final class AppController {
 
         if !liveSessionStarted {
             preRoll.append(pcm)
-        } else if config.sttBackend == .sfnx {
-            sfnxPCMBuffer.append(pcm)
+        } else {
+            if config.sttBackend == .sfnx {
+                sfnxPCMBuffer.append(pcm)
+            } else {
+                streamingSTT?.appendPCM24kMono(pcm)
+            }
         }
 
         let ev = eosDetector.feed(rms: rms, at: now)
@@ -484,19 +483,19 @@ final class AppController {
     private func handlePTTBeginPreCapture() {
         guard !isLiveListening else { return }
         guard MicStreamer.permission == .authorized else { return }
-        preRoll = AudioPreRollBuffer(maxChunks: 12)
+        preRoll = AudioPreRollBuffer(maxChunks: 20)
         sfnxPCMBuffer.removeAll(keepingCapacity: true)
         mic.deviceID = config.microphoneDeviceID
-        mic.onRawBuffer = { [weak self] buf in
-            Task { @MainActor [weak self] in
-                self?.streamingSTT?.append(buf)
-            }
-        }
+        mic.onRawBuffer = nil
         mic.onChunk = { [weak self] pcm in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.pttActive {
-                    self.sfnxPCMBuffer.append(pcm)
+                    if self.config.sttBackend == .sfnx {
+                        self.sfnxPCMBuffer.append(pcm)
+                    } else {
+                        self.streamingSTT?.appendPCM24kMono(pcm)
+                    }
                     let samples = pcm.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
                     let lvl = AudioLevel.level(samples)
                     if case .listening(let txt, _, let live) = self.hudState {
@@ -567,11 +566,11 @@ final class AppController {
     }
 
     private func startStreamingDictation(liveMode: Bool, preRollPCM: Data = Data()) {
-        let activeAX = AXPermission.trusted ? (AXSearch.captureTable(limit: 40)?.elements ?? []) : []
+        // Never block audio startup on a synchronous AX tree walk (up to 250ms); use fast in-memory hotwords.
         let terms = HotwordBuilder.build(
             store: store,
             inventory: inventory,
-            activeAXElements: activeAX,
+            activeAXElements: [],
             profileText: profileText
         )
         let session = StreamingDictationSession(hotwords: terms, preRollPCM24kMono: preRollPCM) { [weak self] text, isFinal in

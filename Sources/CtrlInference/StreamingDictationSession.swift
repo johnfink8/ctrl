@@ -110,6 +110,14 @@ public final class StreamingDictationSession: @unchecked Sendable {
         }
     }
 
+    /// Feeds immutable 24 kHz mono Int16 PCM bytes (e.g. from `MicStreamer.onChunk`) into the
+    /// streaming SpeechAnalyzer, guaranteeing zero gaps between pre-roll and live frames and
+    /// zero `AVAudioEngine` tap-buffer aliasing.
+    public func appendPCM24kMono(_ pcm: Data) {
+        guard let buf = Self.makePCM16Buffer(from: pcm, sampleRate: 24_000) else { return }
+        append(buf)
+    }
+
     /// Feeds one live microphone `AVAudioPCMBuffer` into the streaming SpeechAnalyzer.
     /// Buffers frames arriving while `start()` is still preparing so Live VAD never clips the first word.
     public func append(_ buffer: AVAudioPCMBuffer) {
@@ -119,7 +127,7 @@ public final class StreamingDictationSession: @unchecked Sendable {
             return
         }
         guard let cont = continuation, let dstFormat = targetFormat else {
-            if pendingBuffers.count < 64, let copy = Self.copyBuffer(buffer) {
+            if pendingBuffers.count < 128, let copy = Self.copyBuffer(buffer) {
                 pendingBuffers.append(copy)
             }
             lock.unlock()
