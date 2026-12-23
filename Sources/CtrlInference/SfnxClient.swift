@@ -20,10 +20,14 @@ public final class SfnxClient: @unchecked Sendable {
     }
 
     /// URLSessionConfiguration that bypasses macOS system proxies for direct LAN connections.
+    /// `waitsForConnectivity = true` allows macOS 15+/26 Local Network privacy (`nehelper`) to
+    /// authorize the first LAN connection cleanly instead of failing immediately with `-1009 offline`.
     public static func makeLANConfiguration() -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
-        cfg.waitsForConnectivity = false
+        cfg.waitsForConnectivity = true
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 60
         cfg.httpMaximumConnectionsPerHost = 4
         return cfg
     }

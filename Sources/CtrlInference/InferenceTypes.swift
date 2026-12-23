@@ -258,7 +258,7 @@ public enum ChatStreamEvent: Equatable, Sendable {
     case completed(ChatResponse)
 }
 
-public enum InferenceError: Error, Equatable, CustomStringConvertible, Sendable {
+public enum InferenceError: Error, LocalizedError, Equatable, CustomStringConvertible, Sendable {
     case invalidURL(String)
     case httpStatus(Int, String)
     case serverError(String)
@@ -266,6 +266,8 @@ public enum InferenceError: Error, Equatable, CustomStringConvertible, Sendable 
     case invalidResponse(String)
     case invalidToolArguments(tool: String, raw: String, detail: String)
     case transport(String)
+
+    public var errorDescription: String? { description }
 
     public var description: String {
         switch self {

@@ -89,12 +89,15 @@ private struct ServerSettingsPane: View {
                 }
 
                 LabeledContent("Status") {
-                    HStack(spacing: 6) {
+                    HStack(alignment: .top, spacing: 6) {
                         Circle()
                             .fill(controller.isServerReachable ? Color.green : Color.orange)
                             .frame(width: 8, height: 8)
+                            .padding(.top, 4)
                         Text(controller.serverStatusText)
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 

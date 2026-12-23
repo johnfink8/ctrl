@@ -196,13 +196,19 @@ final class AppController {
                 let warm = try await coord.warmUpThread()
                 let ttft = warm.ttftMs.map { String(format: "%.0fms", $0) } ?? "ready"
                 serverStatusText = "\(config.modelID) • Ready (warmed \(ttft))"
+                CtrlLogger.shared.info("app", "Connected to \(config.serverBaseURL.absoluteString): \(config.modelID) warmed in \(ttft)")
             } else {
                 serverStatusText = "\(config.modelID) • Ready"
             }
         } catch {
             isServerReachable = false
-            serverStatusText = "Unreachable: \(error.localizedDescription.prefix(48))"
-            CtrlLogger.shared.warn("app", "Server probe failed: \(error)")
+            let msg = "\(error)"
+            if msg.localizedCaseInsensitiveContains("offline") || msg.localizedCaseInsensitiveContains("not permitted") {
+                serverStatusText = "Local Network blocked or offline (check System Settings > Privacy & Security > Local Network)"
+            } else {
+                serverStatusText = "Unreachable: \(msg)"
+            }
+            CtrlLogger.shared.warn("app", "Server probe failed: \(msg)")
         }
     }
 

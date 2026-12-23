@@ -20,10 +20,10 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
-echo "==> Assembling $APP_DIR..."
-rm -rf "$APP_DIR"
+echo "==> Updating $APP_DIR in place (preserving bundle inode for macOS TCC / Local Network)..."
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/prompts"
 cp "$BIN_PATH" "$MACOS_DIR/CtrlApp"
+rm -f "$RESOURCES_DIR/prompts/"*.md
 cp "$ROOT_DIR/prompts/"*.md "$RESOURCES_DIR/prompts/"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
