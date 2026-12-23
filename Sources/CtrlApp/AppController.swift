@@ -52,6 +52,7 @@ final class AppController {
     var availableSTTLocaleOptions: [STTLocaleOption] = []
     var availableTTSVoices: [TTSVoiceOption] = []
     var sttLocaleStatus: String?
+    var ttsStatus: String?
     var inventory: SystemInventory
 
     /// True when core permissions needed for `⌃ Control` Push-to-Talk are still missing.
@@ -142,6 +143,9 @@ final class AppController {
             guard let self else { return }
             self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening || speaking)
         }
+        speaker.onStatusChanged = { [weak self] status in
+            self?.ttsStatus = status
+        }
     }
 
     // MARK: - Lifecycle & Live Settings Apply
@@ -149,6 +153,7 @@ final class AppController {
     func start() {
         hotkeysActive = inputMonitor.start()
         hotkeysError = inputMonitor.error
+        speaker.prepareBackend(for: config)
         Task {
             self.availableSTTLocaleOptions = await AppleDictationSTT.supportedLocales()
             // M10: Ensure macOS 26 Apple Dictation ANE assets are installed proactively.
@@ -166,7 +171,7 @@ final class AppController {
         // M1: App quit stops the mic WITHOUT flipping persisted `config.liveVADEnabled` off!
         cancelIdleCompaction()
         stopAnswerExpiryTimer()
-        speaker.stop()
+        speaker.shutdown()
         utteranceQueue.clear()
         voiceGeneration &+= 1
         finalizeTask?.cancel()
@@ -251,6 +256,7 @@ final class AppController {
         if !config.ttsEnabled {
             speaker.stop()
         }
+        speaker.prepareBackend(for: config)
 
         if oldLive != config.liveVADEnabled {
             if config.liveVADEnabled {

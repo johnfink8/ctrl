@@ -57,11 +57,13 @@ public enum STTBackendChoice: String, Codable, CaseIterable, Equatable, Sendable
 }
 
 public enum TTSBackendChoice: String, Codable, CaseIterable, Equatable, Sendable {
+    case pocketTTS = "pocket_tts"
     case appleSystem = "apple_system"
     case openAICompatible = "openai_compatible"
 
     public var displayName: String {
         switch self {
+        case .pocketTTS: return "Pocket TTS (Local Neural)"
         case .appleSystem: return "macOS Built-in Voices"
         case .openAICompatible: return "Local / LAN Server (/v1/audio/speech)"
         }
@@ -101,9 +103,13 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     public var jpegQuality: Double
     public var ttsEnabled: Bool
     public var ttsBackend: TTSBackendChoice
+    /// Pocket TTS model variant (`english_18m_2026-10`, `english_7m_2026-10`, `english`, etc.).
+    public var ttsPocketLanguage: String
+    /// Pocket TTS built-in voice name (`mary`, `alba`, `jane`, `marius`, etc.).
+    public var ttsPocketVoice: String
     /// Selected macOS `AVSpeechSynthesisVoice` identifier, or `nil` for auto best installed voice.
     public var ttsVoiceIdentifier: String?
-    /// Relative speech rate multiplier (`0.75...1.45`, default `1.05`).
+    /// Relative speech rate multiplier (`0.75...1.65`, default `1.20`).
     public var ttsRate: Double
     /// Optional OpenAI-compatible `/v1/audio/speech` base URL (defaults to `serverBaseURL` when nil).
     public var ttsServerURL: URL?
@@ -143,9 +149,11 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         maxScreenshotEdge: Int = 1280,
         jpegQuality: Double = 0.78,
         ttsEnabled: Bool = true,
-        ttsBackend: TTSBackendChoice = .appleSystem,
+        ttsBackend: TTSBackendChoice = .pocketTTS,
+        ttsPocketLanguage: String = "english_18m_2026-10",
+        ttsPocketVoice: String = "mary",
         ttsVoiceIdentifier: String? = nil,
-        ttsRate: Double = 1.05,
+        ttsRate: Double = 1.20,
         ttsServerURL: URL? = nil,
         ttsServerModel: String = "kokoro",
         ttsServerVoice: String = "af_heart",
@@ -175,6 +183,8 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.jpegQuality = jpegQuality
         self.ttsEnabled = ttsEnabled
         self.ttsBackend = ttsBackend
+        self.ttsPocketLanguage = ttsPocketLanguage
+        self.ttsPocketVoice = ttsPocketVoice
         self.ttsVoiceIdentifier = ttsVoiceIdentifier
         self.ttsRate = ttsRate
         self.ttsServerURL = ttsServerURL
@@ -191,7 +201,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         case pointerTolerance, excludedBundleIDs
         case actionTimeoutSeconds, visionTimeoutSeconds, sttTimeoutSeconds
         case maxScreenshotEdge, jpegQuality
-        case ttsEnabled, ttsBackend, ttsVoiceIdentifier, ttsRate
+        case ttsEnabled, ttsBackend, ttsPocketLanguage, ttsPocketVoice, ttsVoiceIdentifier, ttsRate
         case ttsServerURL, ttsServerModel, ttsServerVoice, showAnswerPanelWithTTS
     }
 
@@ -223,6 +233,8 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.jpegQuality = try c.decodeIfPresent(Double.self, forKey: .jpegQuality) ?? d.jpegQuality
         self.ttsEnabled = try c.decodeIfPresent(Bool.self, forKey: .ttsEnabled) ?? d.ttsEnabled
         self.ttsBackend = try c.decodeIfPresent(TTSBackendChoice.self, forKey: .ttsBackend) ?? d.ttsBackend
+        self.ttsPocketLanguage = try c.decodeIfPresent(String.self, forKey: .ttsPocketLanguage) ?? d.ttsPocketLanguage
+        self.ttsPocketVoice = try c.decodeIfPresent(String.self, forKey: .ttsPocketVoice) ?? d.ttsPocketVoice
         self.ttsVoiceIdentifier = try c.decodeIfPresent(String.self, forKey: .ttsVoiceIdentifier)
         self.ttsRate = try c.decodeIfPresent(Double.self, forKey: .ttsRate) ?? d.ttsRate
         self.ttsServerURL = try c.decodeIfPresent(URL.self, forKey: .ttsServerURL)

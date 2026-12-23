@@ -24,23 +24,65 @@ public struct TTSVoiceOption: Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
-/// Native macOS TTS engine supporting streaming sentence-by-sentence `AVSpeechSynthesizer`
-/// (preferring installed Premium / Enhanced voices automatically) and optional OpenAI-compatible
-/// `/v1/audio/speech` endpoints, with instant barge-in cancellation and echo-tail timestamps.
+public struct PocketTTSVariant: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { language }
+    public let language: String
+    public let label: String
+
+    public static let all: [PocketTTSVariant] = [
+        PocketTTSVariant(language: "english_18m_2026-10", label: "English 18M (Fast, Recommended)"),
+        PocketTTSVariant(language: "english_18m_refl_2026-10", label: "English 18M (Reward-Tuned)"),
+        PocketTTSVariant(language: "english_7m_2026-10", label: "English 7M (Tiny)"),
+        PocketTTSVariant(language: "english", label: "English 100M (Full)"),
+    ]
+}
+
+/// Native macOS TTS engine supporting:
+/// 1. Local managed Kyutai **Pocket TTS** (`pocket-tts serve` on `127.0.0.1:18421`, ~260 ms CPU synthesis, 18M–100M),
+/// 2. Built-in macOS `AVSpeechSynthesizer` (Premium / Enhanced voices),
+/// 3. Optional OpenAI-compatible `/v1/audio/speech` server.
+///
+/// Uses a strict FIFO synthesis queue + pipelined `AVAudioPlayer` (with pitch-preserving `enableRate`)
+/// so streamed sentences play in exact order with zero gaps, instant barge-in, and echo-tail gating.
 @MainActor
 public final class SpeechSpeaker: NSObject {
+    public static let pocketTTSVoices: [String] = [
+        "mary", "alba", "anna", "vera", "jane", "eve",
+        "fantine", "cosette", "eponine", "azelma",
+        "marius", "javert", "jean", "charles", "paul", "george", "michael",
+    ]
+
+    public static let pocketPort = 18421
+    private static var pocketBaseURL: URL { URL(string: "http://127.0.0.1:\(pocketPort)")! }
+
     public private(set) var isSpeaking: Bool = false
     /// Monotonic uptime timestamp (`ProcessInfo.processInfo.systemUptime`) when speech last ended,
     /// used by Live VAD to ignore ~350 ms of acoustic speaker tail after speech finishes.
     public private(set) var lastSpeechEndedUptime: Double = 0
+    public private(set) var backendStatus: String?
     public var onSpeakingStateChanged: ((Bool) -> Void)?
+    public var onStatusChanged: ((String?) -> Void)?
 
     private let synthesizer = AVSpeechSynthesizer()
     private var audioPlayer: AVAudioPlayer?
-    private var activeServerTasks: [Task<Void, Never>] = []
-    private var serverAudioQueue: [Data] = []
-    private var pendingUtteranceCount: Int = 0
+    private var audioQueue: [(data: Data, rate: Float)] = []
+    private var pendingRequests: [(gen: UInt64, text: String, config: CtrlConfig)] = []
+    private var workerTask: Task<Void, Never>?
+    private var pendingAppleUtterances: Int = 0
     private var generation: UInt64 = 0
+
+    // Managed local `pocket-tts serve` child process
+    private var pocketProcess: Process?
+    private var pocketRunningLanguage: String?
+    private var pocketDefaultVoice: String?
+    private var pocketBootTask: Task<Bool, Never>?
+
+    private let lanSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.timeoutIntervalForRequest = 20
+        return URLSession(configuration: cfg)
+    }()
 
     public override init() {
         super.init()
@@ -54,6 +96,148 @@ public final class SpeechSpeaker: NSObject {
         return (ProcessInfo.processInfo.systemUptime - lastSpeechEndedUptime) < cooldownSeconds
     }
 
+    // MARK: - Pocket TTS Managed Local Server Lifecycle
+
+    /// Pre-warms `pocket-tts serve` in the background when Pocket TTS is active so first reply speaks immediately.
+    public func prepareBackend(for config: CtrlConfig) {
+        guard config.ttsEnabled && config.ttsBackend == .pocketTTS else {
+            stopPocketServer()
+            setStatus(nil)
+            return
+        }
+        _ = ensurePocketServerReady(language: config.ttsPocketLanguage, defaultVoice: config.ttsPocketVoice)
+    }
+
+    /// Shuts down the managed `pocket-tts` subprocess cleanly (call on app termination).
+    public func shutdown() {
+        stop()
+        stopPocketServer()
+    }
+
+    private func ensurePocketServerReady(language: String, defaultVoice: String) -> Task<Bool, Never> {
+        if let proc = pocketProcess, proc.isRunning, pocketRunningLanguage == language {
+            if let existing = pocketBootTask {
+                return existing
+            }
+            return Task { true }
+        }
+
+        // Language changed or process exited: restart cleanly.
+        stopPocketServer()
+
+        guard let uvxPath = Self.resolveUVXPath() else {
+            let msg = "Pocket TTS requires `uvx` (install uv via Homebrew: brew install uv)."
+            CtrlLogger.shared.error("tts", msg)
+            setStatus(msg)
+            return Task { false }
+        }
+
+        setStatus("Starting Pocket TTS (\(language))…")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: uvxPath)
+        proc.arguments = [
+            "--python", "3.12",
+            "pocket-tts", "serve",
+            "--host", "127.0.0.1",
+            "--port", "\(Self.pocketPort)",
+            "--language", language,
+            "--default-voice", defaultVoice,
+        ]
+        var env = ProcessInfo.processInfo.environment
+        let extraPath = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin"
+        env["PATH"] = extraPath + ":" + (env["PATH"] ?? "/usr/bin:/bin")
+        proc.environment = env
+
+        let stderrPipe = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = stderrPipe
+        proc.terminationHandler = { [weak self] terminated in
+            Task { @MainActor [weak self] in
+                guard let self, self.pocketProcess === terminated else { return }
+                self.pocketProcess = nil
+                self.pocketRunningLanguage = nil
+                self.pocketBootTask = nil
+                if terminated.terminationStatus != 0 && terminated.terminationReason == .exit {
+                    let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    let snippet = String(decoding: errData, as: UTF8.self)
+                        .split(separator: "\n")
+                        .suffix(3)
+                        .joined(separator: " | ")
+                    CtrlLogger.shared.error("tts", "pocket-tts exited (\(terminated.terminationStatus)): \(snippet)")
+                    self.setStatus("Pocket TTS stopped (\(terminated.terminationStatus))")
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            let msg = "Failed to launch Pocket TTS: \(error.localizedDescription)"
+            CtrlLogger.shared.error("tts", msg)
+            setStatus(msg)
+            return Task { false }
+        }
+
+        pocketProcess = proc
+        pocketRunningLanguage = language
+        pocketDefaultVoice = defaultVoice
+
+        let boot = Task<Bool, Never> { [weak self] in
+            let healthURL = Self.pocketBaseURL.appendingPathComponent("health")
+            let deadline = Date().addingTimeInterval(60)
+            while Date() < deadline && !Task.isCancelled {
+                guard let self else { return false }
+                if self.pocketProcess !== proc || !proc.isRunning {
+                    return false
+                }
+                do {
+                    let (_, resp) = try await self.lanSession.data(from: healthURL)
+                    if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                        CtrlLogger.shared.info("tts", "Pocket TTS ready on 127.0.0.1:\(Self.pocketPort) (\(language), voice=\(defaultVoice))")
+                        self.setStatus("Ready (\(language))")
+                        return true
+                    }
+                } catch {
+                    // Still booting / loading weights
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            if let self, self.pocketProcess === proc {
+                CtrlLogger.shared.error("tts", "Pocket TTS timed out waiting for /health")
+                self.setStatus("Pocket TTS startup timed out")
+            }
+            return false
+        }
+        pocketBootTask = boot
+        return boot
+    }
+
+    private func stopPocketServer() {
+        pocketBootTask?.cancel()
+        pocketBootTask = nil
+        if let proc = pocketProcess {
+            pocketProcess = nil
+            pocketRunningLanguage = nil
+            pocketDefaultVoice = nil
+            if proc.isRunning {
+                proc.terminate()
+            }
+        }
+    }
+
+    private static func resolveUVXPath() -> String? {
+        let candidates = [
+            "/opt/homebrew/bin/uvx",
+            "/usr/local/bin/uvx",
+            NSHomeDirectory() + "/.local/bin/uvx",
+            "/usr/bin/uvx",
+        ]
+        let fm = FileManager.default
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    // MARK: - Voice Discovery (macOS Built-in)
+
     /// Lists installed macOS speech voices sorted by quality (Premium → Enhanced → Default) and name.
     public static func availableAppleVoices(preferredLocaleIdentifier: String = "en_US") -> [TTSVoiceOption] {
         let preferredLang = preferredLocaleIdentifier
@@ -63,7 +247,6 @@ public final class SpeechSpeaker: NSObject {
             .map { String($0).lowercased() } ?? "en"
 
         let options: [TTSVoiceOption] = AVSpeechSynthesisVoice.speechVoices().compactMap { voice in
-            // Skip novelty/sound-effect voices (`Albert`, `Bells`, `Boing`, etc.)
             if voice.voiceTraits.contains(.isNoveltyVoice) { return nil }
             let (rank, label): (Int, String)
             switch voice.quality {
@@ -89,7 +272,7 @@ public final class SpeechSpeaker: NSObject {
         }
     }
 
-    /// Picks the highest-quality installed voice for `localeIdentifier` when user selects "Auto".
+    /// Picks the highest-quality installed macOS voice for `localeIdentifier` when user selects "Auto".
     public static func bestInstalledAppleVoice(for localeIdentifier: String) -> AVSpeechSynthesisVoice? {
         let normalized = localeIdentifier.replacingOccurrences(of: "_", with: "-").lowercased()
         let langPrefix = normalized.split(separator: "-").first.map(String.init) ?? "en"
@@ -121,7 +304,9 @@ public final class SpeechSpeaker: NSObject {
         }
     }
 
-    /// Enqueues one clean spoken sentence using the active `CtrlConfig`.
+    // MARK: - Enqueue & Barge-In Stop
+
+    /// Enqueues one clean spoken sentence in strict FIFO order using the active `CtrlConfig`.
     public func speakSentence(_ sentence: String, config: CtrlConfig) {
         let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -129,22 +314,24 @@ public final class SpeechSpeaker: NSObject {
         switch config.ttsBackend {
         case .appleSystem:
             speakApple(trimmed, config: config)
-        case .openAICompatible:
-            speakViaServer(trimmed, config: config)
+        case .pocketTTS, .openAICompatible:
+            pendingRequests.append((generation, trimmed, config))
+            startWorkerIfNeeded()
         }
     }
 
     /// Stops all active and queued speech immediately (barge-in on PTT, Esc, or new turn).
     public func stop() {
         generation &+= 1
-        for task in activeServerTasks { task.cancel() }
-        activeServerTasks.removeAll()
-        serverAudioQueue.removeAll()
+        workerTask?.cancel()
+        workerTask = nil
+        pendingRequests.removeAll()
+        audioQueue.removeAll()
         if let player = audioPlayer {
             player.stop()
             audioPlayer = nil
         }
-        pendingUtteranceCount = 0
+        pendingAppleUtterances = 0
         if synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -152,6 +339,134 @@ public final class SpeechSpeaker: NSObject {
             lastSpeechEndedUptime = ProcessInfo.processInfo.systemUptime
             isSpeaking = false
             onSpeakingStateChanged?(false)
+        }
+    }
+
+    // MARK: - Serial FIFO Synthesis Worker (Pocket TTS & OpenAI-Compatible)
+
+    private func startWorkerIfNeeded() {
+        guard workerTask == nil else { return }
+        workerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, !self.pendingRequests.isEmpty else { break }
+                let req = self.pendingRequests.removeFirst()
+                guard req.gen == self.generation else { continue }
+
+                let wavData: Data?
+                let playbackRate: Float
+                switch req.config.ttsBackend {
+                case .pocketTTS:
+                    wavData = await self.fetchPocketTTS(text: req.text, config: req.config)
+                    playbackRate = Float(min(max(req.config.ttsRate, 0.75), 1.65))
+                case .openAICompatible:
+                    wavData = await self.fetchOpenAITTS(text: req.text, config: req.config)
+                    playbackRate = 1.0 // server handles `speed` natively
+                case .appleSystem:
+                    wavData = nil
+                    playbackRate = 1.0
+                }
+
+                guard !Task.isCancelled, req.gen == self.generation, let data = wavData, !data.isEmpty else {
+                    continue
+                }
+                self.audioQueue.append((data, playbackRate))
+                if self.audioPlayer == nil {
+                    self.playNextQueuedAudio()
+                }
+            }
+            if let self {
+                self.workerTask = nil
+                if !self.pendingRequests.isEmpty && !Task.isCancelled {
+                    self.startWorkerIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func fetchPocketTTS(text: String, config: CtrlConfig) async -> Data? {
+        let ready = await ensurePocketServerReady(language: config.ttsPocketLanguage, defaultVoice: config.ttsPocketVoice).value
+        guard ready, !Task.isCancelled else { return nil }
+
+        let endpoint = Self.pocketBaseURL.appendingPathComponent("tts")
+        var req = URLRequest(url: endpoint, timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+
+        var formPairs: [(String, String)] = [("text", text)]
+        if config.ttsPocketVoice != pocketDefaultVoice {
+            formPairs.append(("voice_url", config.ttsPocketVoice))
+        }
+        let bodyStr = formPairs
+            .map { "\(Self.urlEncodeForm($0.0))=\(Self.urlEncodeForm($0.1))" }
+            .joined(separator: "&")
+        req.httpBody = Data(bodyStr.utf8)
+
+        do {
+            let (data, resp) = try await lanSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                CtrlLogger.shared.error("tts", "Pocket TTS HTTP \(code) for voice=\(config.ttsPocketVoice)")
+                return nil
+            }
+            return data
+        } catch is CancellationError {
+            return nil
+        } catch {
+            CtrlLogger.shared.error("tts", "Pocket TTS request error: \(error)")
+            return nil
+        }
+    }
+
+    private func fetchOpenAITTS(text: String, config: CtrlConfig) async -> Data? {
+        let baseURL = config.ttsServerURL ?? config.serverBaseURL
+        let endpoint = baseURL.appendingPathComponent("audio/speech")
+        var req = URLRequest(url: endpoint, timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = [
+            "model": config.ttsServerModel,
+            "voice": config.ttsServerVoice,
+            "input": text,
+            "speed": min(max(config.ttsRate, 0.5), 2.0),
+            "response_format": "wav",
+        ]
+        do {
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (data, resp) = try await lanSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                CtrlLogger.shared.error("tts", "Server TTS HTTP \(code) at \(endpoint.absoluteString)")
+                return nil
+            }
+            return data
+        } catch is CancellationError {
+            return nil
+        } catch {
+            CtrlLogger.shared.error("tts", "Server TTS request error: \(error)")
+            return nil
+        }
+    }
+
+    private func playNextQueuedAudio() {
+        guard !audioQueue.isEmpty else {
+            audioPlayer = nil
+            markSpeakingFinishedIfIdle()
+            return
+        }
+        let next = audioQueue.removeFirst()
+        do {
+            let player = try AVAudioPlayer(data: next.data)
+            player.delegate = self
+            if abs(next.rate - 1.0) > 0.01 {
+                player.enableRate = true
+                player.rate = next.rate
+            }
+            audioPlayer = player
+            markSpeakingStarted()
+            player.play()
+        } catch {
+            CtrlLogger.shared.error("tts", "AVAudioPlayer failed to decode audio: \(error)")
+            playNextQueuedAudio()
         }
     }
 
@@ -171,78 +486,12 @@ public final class SpeechSpeaker: NSObject {
         utterance.rate = min(max(scaled, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
         utterance.postUtteranceDelay = 0.06
 
-        pendingUtteranceCount += 1
+        pendingAppleUtterances += 1
         markSpeakingStarted()
         synthesizer.speak(utterance)
     }
 
-    // MARK: - Optional OpenAI-Compatible `/v1/audio/speech` Backend
-
-    private func speakViaServer(_ text: String, config: CtrlConfig) {
-        let gen = generation
-        let baseURL = config.ttsServerURL ?? config.serverBaseURL
-        let endpoint = baseURL.appendingPathComponent("audio/speech")
-        let model = config.ttsServerModel
-        let voice = config.ttsServerVoice
-        let speed = min(max(config.ttsRate, 0.5), 2.0)
-
-        let task = Task { [weak self] in
-            do {
-                var req = URLRequest(url: endpoint, timeoutInterval: 20)
-                req.httpMethod = "POST"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                let payload: [String: Any] = [
-                    "model": model,
-                    "voice": voice,
-                    "input": text,
-                    "speed": speed,
-                    "response_format": "wav",
-                ]
-                req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-                let cfg = URLSessionConfiguration.ephemeral
-                cfg.connectionProxyDictionary = [:]
-                let session = URLSession(configuration: cfg)
-                let (data, resp) = try await session.data(for: req)
-                guard !Task.isCancelled else { return }
-                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-                    CtrlLogger.shared.error("tts", "Server TTS failed with HTTP \(code) at \(endpoint.absoluteString)")
-                    return
-                }
-                await MainActor.run { [weak self] in
-                    guard let self, self.generation == gen else { return }
-                    self.serverAudioQueue.append(data)
-                    if self.audioPlayer == nil {
-                        self.playNextServerAudio()
-                    }
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                CtrlLogger.shared.error("tts", "Server TTS request error: \(error)")
-            }
-        }
-        activeServerTasks.append(task)
-    }
-
-    private func playNextServerAudio() {
-        guard !serverAudioQueue.isEmpty else {
-            audioPlayer = nil
-            markSpeakingFinishedIfIdle()
-            return
-        }
-        let nextData = serverAudioQueue.removeFirst()
-        do {
-            let player = try AVAudioPlayer(data: nextData)
-            player.delegate = self
-            audioPlayer = player
-            markSpeakingStarted()
-            player.play()
-        } catch {
-            CtrlLogger.shared.error("tts", "AVAudioPlayer failed to decode server audio: \(error)")
-            playNextServerAudio()
-        }
-    }
+    // MARK: - Helpers
 
     private func markSpeakingStarted() {
         if !isSpeaking {
@@ -252,8 +501,8 @@ public final class SpeechSpeaker: NSObject {
     }
 
     private func markSpeakingFinishedIfIdle() {
-        if pendingUtteranceCount <= 0 && audioPlayer == nil && serverAudioQueue.isEmpty && !synthesizer.isSpeaking {
-            pendingUtteranceCount = 0
+        if pendingAppleUtterances <= 0 && audioPlayer == nil && audioQueue.isEmpty && !synthesizer.isSpeaking {
+            pendingAppleUtterances = 0
             if isSpeaking {
                 lastSpeechEndedUptime = ProcessInfo.processInfo.systemUptime
                 isSpeaking = false
@@ -261,13 +510,24 @@ public final class SpeechSpeaker: NSObject {
             }
         }
     }
+
+    private func setStatus(_ text: String?) {
+        backendStatus = text
+        onStatusChanged?(text)
+    }
+
+    private static func urlEncodeForm(_ s: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
 }
 
 extension SpeechSpeaker: AVSpeechSynthesizerDelegate {
     nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.pendingUtteranceCount = max(0, self.pendingUtteranceCount - 1)
+            self.pendingAppleUtterances = max(0, self.pendingAppleUtterances - 1)
             self.markSpeakingFinishedIfIdle()
         }
     }
@@ -275,7 +535,7 @@ extension SpeechSpeaker: AVSpeechSynthesizerDelegate {
     nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.pendingUtteranceCount = max(0, self.pendingUtteranceCount - 1)
+            self.pendingAppleUtterances = max(0, self.pendingAppleUtterances - 1)
             self.markSpeakingFinishedIfIdle()
         }
     }
@@ -287,7 +547,7 @@ extension SpeechSpeaker: AVAudioPlayerDelegate {
         Task { @MainActor [weak self] in
             guard let self, let current = self.audioPlayer, ObjectIdentifier(current) == finishedID else { return }
             self.audioPlayer = nil
-            self.playNextServerAudio()
+            self.playNextQueuedAudio()
         }
     }
 }

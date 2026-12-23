@@ -414,7 +414,34 @@ private struct InteractionSettingsPane: View {
                         }
                     }
 
-                    if controller.config.ttsBackend == .appleSystem {
+                    if controller.config.ttsBackend == .pocketTTS {
+                        Picker("Model", selection: Binding(
+                            get: { controller.config.ttsPocketLanguage },
+                            set: { lang in controller.applyConfig { $0.ttsPocketLanguage = lang } }
+                        )) {
+                            ForEach(PocketTTSVariant.all) { variant in
+                                Text(variant.label).tag(variant.language)
+                            }
+                        }
+                        HStack {
+                            Picker("Voice", selection: Binding(
+                                get: { controller.config.ttsPocketVoice },
+                                set: { v in controller.applyConfig { $0.ttsPocketVoice = v } }
+                            )) {
+                                ForEach(SpeechSpeaker.pocketTTSVoices, id: \.self) { v in
+                                    Text(v.capitalized).tag(v)
+                                }
+                            }
+                            Button("Test") {
+                                controller.testTTSVoice()
+                            }
+                        }
+                        if let status = controller.ttsStatus {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if controller.config.ttsBackend == .appleSystem {
                         HStack {
                             Picker("Voice", selection: Binding(
                                 get: { controller.config.ttsVoiceIdentifier ?? "" },
@@ -470,7 +497,7 @@ private struct InteractionSettingsPane: View {
                                 get: { controller.config.ttsRate },
                                 set: { v in controller.applyConfig { $0.ttsRate = v } }
                             ),
-                            in: 0.75...1.45,
+                            in: 0.75...1.65,
                             step: 0.05
                         )
                     }
