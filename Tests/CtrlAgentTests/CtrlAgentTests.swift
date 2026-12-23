@@ -3369,4 +3369,245 @@ struct CtrlAgentTests {
         }
         #expect(readToolMsg != nil, "Expected clipboard(read) tool output to include has_image:true")
     }
+
+    @Test("Stale screenshot coordinate guard: app switch, nav/scroll epoch, window identity/title/bounds/scroll drift, visual luma shift, and auto-recapture")
+    func staleScreenshotCoordinateGuardAndAutoRecapture() async throws {
+        let baseBounds = CGRect(x: 100, y: 80, width: 1200, height: 800)
+        let captured = ShotScreenState(
+            frontmostPID: 100,
+            frontmostAppName: "Claude",
+            targetPID: 100,
+            targetAppName: "Claude",
+            cropped: true,
+            windowNumber: 42,
+            windowTitle: "Ctrl commits review",
+            windowBounds: baseBounds,
+            scrollSignature: "0.000|0.250",
+            navEpoch: 3
+        )
+
+        // Identical live state -> fresh
+        #expect(ShotFreshnessGuard.evaluate(captured: captured, current: captured, shotID: "s1") == .fresh)
+
+        // 1. Exact 12/23/26 incident: switched frontmost app from Claude -> Antigravity!
+        var switchedApp = captured
+        switchedApp.frontmostPID = 200
+        switchedApp.frontmostAppName = "Antigravity"
+        let appRes = ShotFreshnessGuard.evaluate(captured: captured, current: switchedApp, shotID: "s1")
+        #expect(!appRes.isFresh)
+        #expect(appRes.staleReason?.contains("Claude") == true && appRes.staleReason?.contains("Antigravity") == true)
+
+        // Display shot also refuses after app switch
+        var displayCap = captured
+        displayCap.cropped = false
+        displayCap.targetPID = nil
+        var displaySwitched = displayCap
+        displaySwitched.frontmostPID = 200
+        displaySwitched.frontmostAppName = "Antigravity"
+        #expect(!ShotFreshnessGuard.evaluate(captured: displayCap, current: displaySwitched, shotID: "s1").isFresh)
+
+        // Explicit off-frontmost capture of Safari while Terminal was frontmost -> bringing Safari to front is allowed
+        // (provided bounds/title/scroll/epoch still match)
+        let explicitSafari = ShotScreenState(
+            frontmostPID: 50, frontmostAppName: "Terminal",
+            targetPID: 60, targetAppName: "Safari",
+            cropped: true, windowNumber: 9, windowTitle: "Docs", windowBounds: baseBounds, scrollSignature: "0.000", navEpoch: 1
+        )
+        var safariNowFront = explicitSafari
+        safariNowFront.frontmostPID = 60
+        safariNowFront.frontmostAppName = "Safari"
+        #expect(ShotFreshnessGuard.evaluate(captured: explicitSafari, current: safariNowFront, shotID: "s2") == .fresh)
+
+        // 2. Navigation / scroll epoch bumped
+        var bumpedEpoch = captured
+        bumpedEpoch.navEpoch = 4
+        let epochRes = ShotFreshnessGuard.evaluate(captured: captured, current: bumpedEpoch, shotID: "s1", lastNavReason: "scrolled page")
+        #expect(!epochRes.isFresh && epochRes.staleReason?.contains("scrolled page") == true)
+
+        // 3. Different window of same app (windowNumber changed with identical bounds/title)
+        var diffWin = captured
+        diffWin.windowNumber = 99
+        #expect(!ShotFreshnessGuard.evaluate(captured: captured, current: diffWin, shotID: "s1").isFresh)
+
+        // 4. Window moved/resized > 4pt (while <= 4pt stays fresh)
+        var tinyJitter = captured
+        tinyJitter.windowBounds = CGRect(x: 103, y: 80, width: 1200, height: 800)
+        #expect(ShotFreshnessGuard.evaluate(captured: captured, current: tinyJitter, shotID: "s1") == .fresh)
+        var movedWin = captured
+        movedWin.windowBounds = CGRect(x: 140, y: 80, width: 1200, height: 800)
+        #expect(!ShotFreshnessGuard.evaluate(captured: captured, current: movedWin, shotID: "s1").isFresh)
+
+        // 5. Window title changed (conversation/tab switch inside same window)
+        var diffTitle = captured
+        diffTitle.windowTitle = "Timer watch subsystem review"
+        #expect(!ShotFreshnessGuard.evaluate(captured: captured, current: diffTitle, shotID: "s1").isFresh)
+
+        // 6. Scrollbar position changed
+        var scrolled = captured
+        scrolled.scrollSignature = "0.000|0.610"
+        #expect(!ShotFreshnessGuard.evaluate(captured: captured, current: scrolled, shotID: "s1").isFresh)
+
+        // 7. Target window closed
+        var closedWin = captured
+        closedWin.windowBounds = nil
+        #expect(!ShotFreshnessGuard.evaluate(captured: captured, current: closedWin, shotID: "s1").isFresh)
+
+        // 8. Visual luma-grid comparison: ignores tiny cursor/clock noise, catches global & local shifts!
+        let cols = 256, rows = 160
+        let baseline = [UInt8](repeating: 40, count: cols * rows)
+        #expect(ShotFreshnessGuard.compareLumaGrids(before: baseline, after: baseline, shotID: "s1", normPoint: (500, 900)) == .fresh)
+
+        // Tiny noise in top-right corner (menu clock) does NOT invalidate bottom-center click
+        var clockTick = baseline
+        for r in 0..<4 {
+            for c in (cols - 12)..<cols {
+                clockTick[r * cols + c] = 220
+            }
+        }
+        #expect(ShotFreshnessGuard.compareLumaGrids(before: baseline, after: clockTick, shotID: "s1", normPoint: (500, 900)) == .fresh)
+
+        // Global layout shift (>18% of frame) -> stale!
+        var bigShift = baseline
+        for i in 0..<(cols * rows / 4) { bigShift[i] = 200 }
+        #expect(!ShotFreshnessGuard.compareLumaGrids(before: baseline, after: bigShift, shotID: "s1", normPoint: (500, 900)).isFresh)
+
+        // Localized shift right at target (500, 900) -> stale even though <2% of full frame!
+        var localShift = baseline
+        let targetR0 = Int(0.86 * Double(rows)), targetR1 = Int(0.94 * Double(rows))
+        let targetC0 = Int(0.46 * Double(cols)), targetC1 = Int(0.54 * Double(cols))
+        for r in targetR0..<targetR1 {
+            for c in targetC0..<targetC1 {
+                localShift[r * cols + c] = 210
+            }
+        }
+        let localRes = ShotFreshnessGuard.compareLumaGrids(before: baseline, after: localShift, shotID: "s1", normPoint: (500, 900))
+        #expect(!localRes.isFresh && localRes.staleReason?.contains("target region") == true)
+
+        // Drag destination shift -> stale!
+        let destRes = ShotFreshnessGuard.compareLumaGrids(before: baseline, after: localShift, shotID: "s1", normPoint: (100, 100), destNormPoint: (500, 900))
+        #expect(!destRes.isFresh && destRes.staleReason?.contains("drag destination") == true)
+
+        // 9. TurnCoordinator end-to-end: stale pointer click after open_app is REFUSED, auto-recaptures Antigravity as s2, and retry succeeds on s2!
+        actor MockStalePointerEnv: DesktopEnvironment {
+            var isDryRun: Bool { false }
+            var currentApp = FrontmostAppInfo(name: "Claude", bundleID: "com.anthropic.claudefordesktop", pid: 100)
+            var shotSeq = 0
+            var shotsApp: [String: pid_t] = [:]
+            var executedClicks: [(shotID: String?, pid: pid_t)] = []
+
+            func frontmostApp() -> FrontmostAppInfo? { currentApp }
+            func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
+            func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
+            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
+            func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openApp(_ name: String) -> ToolExecutionResult {
+                if name.lowercased() == "antigravity" {
+                    currentApp = FrontmostAppInfo(name: "Antigravity", bundleID: "com.google.antigravity", pid: 200)
+                }
+                return ToolExecutionResult(ok: true, detail: "Opened \(name)", via: "mock")
+            }
+            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
+            func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func scrollAtPointer(dyPx: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func releaseHeldInput() {}
+
+            func captureScreen(scope: String, appName: String?, maxEdge: Int, jpegQuality: Double, excludedBundleIDs: [String]) -> ScreenCaptureOutcome {
+                shotSeq += 1
+                let sid = "s\(shotSeq)"
+                shotsApp[sid] = currentApp.pid
+                let fakeJPEG = Data([0xFF, 0xD8, UInt8(shotSeq), 0xFF, 0xD9])
+                return .captured(CapturedScreenContext(
+                    shotID: sid,
+                    jpeg: fakeJPEG,
+                    width: 1280,
+                    height: 800,
+                    frameHash: "hash-\(currentApp.pid)-\(shotSeq)",
+                    appName: currentApp.name,
+                    bundleID: currentApp.bundleID,
+                    pid: currentApp.pid,
+                    cropped: true
+                ))
+            }
+
+            func pointerAction(
+                action: String, shotID: String?, x: Double, y: Double, toX: Double?, toY: Double?,
+                coordinateSpace: CoordinateSpace, excludedBundleIDs: [String]
+            ) -> ToolExecutionResult {
+                let effectiveID = shotID ?? "s\(shotSeq)"
+                guard let shotPID = shotsApp[effectiveID] else {
+                    return ToolExecutionResult(ok: false, errorCode: "no_screenshot", detail: "No shot", via: "none")
+                }
+                if shotPID != currentApp.pid {
+                    return ToolExecutionResult(
+                        ok: false,
+                        errorCode: "stale_screenshot",
+                        detail: "Stale screenshot '\(effectiveID)': captured while pid \(shotPID) was frontmost, but '\(currentApp.name ?? "")' is frontmost now.",
+                        via: "shot-freshness-guard"
+                    )
+                }
+                executedClicks.append((effectiveID, currentApp.pid))
+                return ToolExecutionResult(ok: true, detail: "Clicked on \(effectiveID)", via: "mock")
+            }
+        }
+
+        let staleEnv = MockStalePointerEnv()
+        let lookCall = try ToolCall.parse(id: "t1", name: "look_at_screen", rawArguments: "{}")
+        let openCall = try ToolCall.parse(id: "t2", name: "open_app", rawArguments: "{\"app\":\"Antigravity\"}")
+        let staleClick = try ToolCall.parse(id: "t3", name: "pointer", rawArguments: "{\"action\":\"click\",\"shot_id\":\"s1\",\"x\":500,\"y\":920}")
+        let freshClick = try ToolCall.parse(id: "t4", name: "pointer", rawArguments: "{\"action\":\"click\",\"shot_id\":\"s2\",\"x\":500,\"y\":940}")
+
+        let backend = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [lookCall], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [openCall, staleClick], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [freshClick], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Clicked Antigravity.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let coord = try TurnCoordinator(
+            inference: backend,
+            environment: staleEnv,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-stale-shot-\(UUID().uuidString)")),
+            systemPrompt: "System."
+        )
+        let res = await coord.runTurn(userText: "Switch to Antigravity and click the composer", captureAX: false)
+        #expect(res.status == .completed)
+        // Stale click t3 was REFUSED (ok == false), fresh click t4 SUCCEEDED!
+        #expect(res.toolInvocations.count == 4)
+        #expect(!res.toolInvocations[2].ok)
+        #expect(res.toolInvocations[3].ok)
+
+        // Only ONE real click executed, strictly against Antigravity (pid 200) on s2!
+        let clicks = await staleEnv.executedClicks
+        #expect(clicks.count == 1)
+        #expect(clicks[0].shotID == "s2" && clicks[0].pid == 200)
+
+        // Verify the third LLM request contained both `refreshed_shot_id:"s2"` and the auto-recaptured vision image!
+        let req3 = backend.recordedRequests[2]
+        let hasRefreshedToolJSON = req3.contains { msg in
+            if case .tool(_, let name, let content) = msg {
+                return name == "pointer" && content.contains("\"error\":\"stale_screenshot\"") && content.contains("\"refreshed_shot_id\":\"s2\"")
+            }
+            return false
+        }
+        #expect(hasRefreshedToolJSON, "Expected stale pointer refusal to include refreshed_shot_id s2")
+
+        let hasRefreshedVisionAttachment = req3.contains { msg in
+            if case .user(let parts) = msg {
+                return parts.contains { part in
+                    if case .text(let s) = part { return s.contains("Refreshed Screenshot s2 of Antigravity") }
+                    return false
+                } && parts.contains { part in
+                    if case .imageJPEG = part { return true }
+                    return false
+                }
+            }
+            return false
+        }
+        #expect(hasRefreshedVisionAttachment, "Expected stale pointer refusal to attach refreshed screenshot s2 JPEG")
+    }
 }

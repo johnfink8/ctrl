@@ -284,7 +284,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "pointer",
-            description: "Visual fallback pointer action (`click`, `double_click`, `right_click`, or `drag`) using coordinates from the latest `look_at_screen` shot (`norm1000` 0..1000 by default). Use ONLY when `ax_press`/`ax_set_value`/`browser`/`menu_bar` cannot reach the target.",
+            description: "Visual fallback pointer action (`click`, `double_click`, `right_click`, or `drag`) using coordinates from the latest `look_at_screen` shot (`norm1000` 0..1000 by default). Use ONLY when `ax_press`/`ax_set_value`/`browser`/`menu_bar` cannot reach the target. Hard-refuses stale screenshots after app switches, window moves/title changes, scrolling, or visual layout shifts and automatically attaches a fresh screenshot.",
             parameters: [
                 "type": "object",
                 "properties": [

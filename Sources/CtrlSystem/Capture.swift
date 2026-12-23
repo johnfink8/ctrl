@@ -48,6 +48,8 @@ public struct ScreenCaptureResult: Sendable {
     public var cropped: Bool
     /// Quantized luma SHA-256 hex digest for unchanged-screen image reuse.
     public var frameHash: String
+    /// 256×160 luma grid sampled directly from the captured pixel buffer for stale-coordinate visual checks.
+    public var lumaGrid: [UInt8]?
     public var redactedFieldCount: Int
     public var captureMs: Double
 
@@ -274,6 +276,7 @@ public final class ScreenCapturer: @unchecked Sendable {
 
         let pbW = CVPixelBufferGetWidth(pb)
         let pbH = CVPixelBufferGetHeight(pb)
+        let lumaGrid: [UInt8]? = (cropNorm1000 == nil) ? Self.lumaGrid(from: pb) : nil
 
         // Best-effort secure field redaction when Accessibility is granted.
         var secureRects: [CGRect] = []
@@ -346,8 +349,131 @@ public final class ScreenCapturer: @unchecked Sendable {
             region: finalArea,
             cropped: finalCropped,
             frameHash: frameHash,
+            lumaGrid: lumaGrid,
             redactedFieldCount: secureRects.count,
             captureMs: (elapsedMs * 10).rounded() / 10
+        )
+    }
+
+    /// Lightweight low-resolution capture returning only the 256×160 `FrameGate` luma grid (no JPEG/PNG encode)
+    /// for sub-25ms visual staleness verification before executing `pointer` clicks.
+    public func captureLumaGrid(
+        scope: CaptureScope,
+        maxEdge: Int = 320,
+        excludedBundleIDs: [String] = []
+    ) async -> [UInt8]? {
+        guard Self.hasPermission else { return nil }
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
+            return nil
+        }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        var targetPID: pid_t?
+        var requestedDisplayID: CGDirectDisplayID = CGMainDisplayID()
+        var explicitRegionRect: CGRect?
+
+        switch scope {
+        case .frontmostWindow:
+            if let front = Apps.frontmost, front.processIdentifier != ownPID {
+                targetPID = front.processIdentifier
+            }
+        case .appWindow(let pid):
+            targetPID = pid
+        case .display(let id):
+            if let id { requestedDisplayID = id }
+        case .region(let rect):
+            explicitRegionRect = rect
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            if let d = content.displays.first(where: { $0.frame.contains(center) }) ??
+                       content.displays.first(where: { $0.frame.intersects(rect) }) {
+                requestedDisplayID = d.displayID
+            }
+        }
+
+        if let pid = targetPID,
+           let w = content.windows.first(where: { $0.owningApplication?.processID == pid && $0.isOnScreen && $0.windowLayer == 0 }),
+           let d = content.displays.first(where: { $0.frame.contains(CGPoint(x: w.frame.midX, y: w.frame.midY)) }) {
+            requestedDisplayID = d.displayID
+        }
+        guard let scDisplay = content.displays.first(where: { $0.displayID == requestedDisplayID }) ?? content.displays.first else {
+            return nil
+        }
+
+        let fullDisplay = Displays.geometry(for: scDisplay.displayID)
+        var area = fullDisplay
+        var useSourceRect = false
+        let filter: SCContentFilter
+
+        if case .appWindow(let pid) = scope {
+            let candidateWin = content.windows.first {
+                $0.owningApplication?.processID == pid && $0.isOnScreen && $0.windowLayer == 0 &&
+                $0.frame.width > 50 && $0.frame.height > 50
+            } ?? content.windows.first {
+                $0.owningApplication?.processID == pid && $0.windowLayer == 0 &&
+                $0.frame.width > 50 && $0.frame.height > 50
+            }
+            guard let scWin = candidateWin else { return nil }
+            area = DisplayGeometry(
+                id: fullDisplay.id,
+                x: Double(scWin.frame.origin.x),
+                y: Double(scWin.frame.origin.y),
+                widthPt: Double(scWin.frame.size.width),
+                heightPt: Double(scWin.frame.size.height),
+                scale: fullDisplay.scale
+            )
+            filter = SCContentFilter(desktopIndependentWindow: scWin)
+        } else {
+            if let rect = explicitRegionRect {
+                let displayRect = CGRect(x: fullDisplay.x, y: fullDisplay.y, width: fullDisplay.widthPt, height: fullDisplay.heightPt)
+                let clipped = rect.intersection(displayRect)
+                guard !clipped.isNull, clipped.width >= 2, clipped.height >= 2 else { return nil }
+                area = DisplayGeometry(
+                    id: fullDisplay.id,
+                    x: Double(clipped.origin.x),
+                    y: Double(clipped.origin.y),
+                    widthPt: Double(clipped.width),
+                    heightPt: Double(clipped.height),
+                    scale: fullDisplay.scale
+                )
+                useSourceRect = true
+            } else if let pid = targetPID,
+                      let activeWin = Apps.activeWindowBounds(pid: pid),
+                      let crop = CaptureGeometry.cropRegion(windows: [activeWin], display: fullDisplay, pad: 8) {
+                area = crop
+                useSourceRect = (area != fullDisplay)
+            }
+            let excludedApps = content.applications.filter { app in
+                if app.processID == ownPID { return true }
+                return SafetyGate.isExcluded(bundleID: app.bundleIdentifier, appName: app.applicationName, excludedBundleIDs: excludedBundleIDs)
+            }
+            filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+        }
+
+        let cfg = SCStreamConfiguration()
+        let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: max(256, maxEdge))
+        cfg.width = w
+        cfg.height = h
+        if useSourceRect {
+            cfg.sourceRect = CGRect(x: area.x - fullDisplay.x, y: area.y - fullDisplay.y, width: area.widthPt, height: area.heightPt)
+        }
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.showsCursor = false
+
+        guard let sampleBuffer = try? await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg),
+              let pb = sampleBuffer.imageBuffer else {
+            return nil
+        }
+        return Self.lumaGrid(from: pb)
+    }
+
+    public static func lumaGrid(from pb: CVPixelBuffer) -> [UInt8]? {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        return FrameGate.grid(
+            bytes: base,
+            width: CVPixelBufferGetWidth(pb),
+            height: CVPixelBufferGetHeight(pb),
+            bytesPerRow: CVPixelBufferGetBytesPerRow(pb)
         )
     }
 

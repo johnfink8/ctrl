@@ -174,6 +174,7 @@ public protocol DesktopEnvironment: Sendable {
     func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?) async -> BrowserActionResult
     func runningAppNames(excluding excludedBundleIDs: [String]) async -> [String]
     func touchShot(id: String) async -> Bool
+    func touchShot(id: String, refreshedFrom freshID: String?) async -> Bool
     func resetCancellation() async
     func releaseHeldInput() async
     func resolveBundleID(for appName: String) async -> String?
@@ -185,6 +186,9 @@ public extension DesktopEnvironment {
     func resolveBundleID(for appName: String) async -> String? { nil }
     func resolveAppNames(forBundleIDs bundleIDs: [String]) async -> [String] { [] }
     func touchShot(id: String) async -> Bool { true }
+    func touchShot(id: String, refreshedFrom freshID: String?) async -> Bool {
+        await touchShot(id: id)
+    }
     func resetCancellation() async {}
     func captureAppAX(appName: String?, limit: Int, filter: String?) async -> CapturedAXContext? {
         await captureAppAX(appName: appName, limit: limit)
@@ -280,16 +284,19 @@ public extension DesktopEnvironment {
 public actor LiveDesktopEnvironment: DesktopEnvironment {
     private struct StoredShot {
         let id: String
-        let mapping: Mapping
+        var mapping: Mapping
         let targetPID: pid_t?
         let cropped: Bool
         let frameHash: String
         let appName: String?
         let bundleID: String?
-        /// Finding #4: Active window bounds at capture time so moved/resized windows fail as `stale_screenshot`.
-        let windowBoundsAtCapture: CGRect?
-        /// Finding #1: Front-to-back occluding windows at capture time for full-display occlusion verification.
-        let windowsAtCapture: [(pid: pid_t, owner: String?, rect: CGRect)]
+        var captureScope: CaptureScope
+        /// Deterministic capture-time screen state (frontmost app, window id/bounds/title, scroll offset, navEpoch).
+        var freshnessState: ShotScreenState
+        /// 256×160 luma grid captured alongside the screenshot for silent visual layout-shift detection.
+        var lumaGrid: [UInt8]?
+        /// Front-to-back occluding windows at capture time for full-display occlusion verification.
+        var windowsAtCapture: [(pid: pid_t, owner: String?, rect: CGRect)]
     }
 
     private let executor: DesktopExecutor
@@ -297,6 +304,39 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
     private var tables = ElementTableStore<AXNode>(capacity: 8)
     private var shots: [StoredShot] = []
     private var shotCounter = 0
+    private var navEpoch = 0
+    private var lastNavReason = ""
+
+    private func bumpNavEpoch(_ reason: String) {
+        navEpoch += 1
+        lastNavReason = reason
+    }
+
+    private func captureFreshnessState(
+        targetPID: pid_t?,
+        targetAppName: String?,
+        cropped: Bool
+    ) -> ShotScreenState {
+        let own = ProcessInfo.processInfo.processIdentifier
+        let liveFront = Apps.frontmost
+        let frontPID: Int32? = (liveFront != nil && liveFront!.processIdentifier != own) ? liveFront!.processIdentifier : nil
+        let frontName: String? = (frontPID != nil) ? liveFront?.localizedName : nil
+        let metaPID = targetPID ?? frontPID
+        let meta = metaPID.flatMap { Apps.activeWindowMeta(pid: $0) }
+        let scrollSig = metaPID.flatMap { Apps.scrollSignature(pid: $0) }
+        return ShotScreenState(
+            frontmostPID: frontPID,
+            frontmostAppName: frontName,
+            targetPID: targetPID,
+            targetAppName: targetAppName,
+            cropped: cropped,
+            windowNumber: meta?.windowNumber,
+            windowTitle: meta?.title,
+            windowBounds: meta?.bounds,
+            scrollSignature: scrollSig,
+            navEpoch: navEpoch
+        )
+    }
 
     public init(dryRun: Bool = false) {
         self.executor = DesktopExecutor(dryRun: dryRun)
@@ -428,9 +468,11 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             )
             shotCounter += 1
             let shotID = "s\(shotCounter)"
-            let capturedWinRect: CGRect? = targetApp.flatMap { app in
-                Apps.activeWindowBounds(pid: app.processIdentifier).map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
-            }
+            let freshnessState = captureFreshnessState(
+                targetPID: targetApp?.processIdentifier,
+                targetAppName: targetApp?.localizedName,
+                cropped: res.cropped
+            )
             let capturedStack = res.cropped ? [] : Apps.occludingWindowsSnapshot(excludingOwnPID: own)
             let stored = StoredShot(
                 id: shotID,
@@ -440,7 +482,9 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 frameHash: res.frameHash,
                 appName: targetApp?.localizedName,
                 bundleID: targetApp?.bundleIdentifier,
-                windowBoundsAtCapture: capturedWinRect,
+                captureScope: scope,
+                freshnessState: freshnessState,
+                lumaGrid: res.lumaGrid,
                 windowsAtCapture: capturedStack
             )
             shots.append(stored)
@@ -821,7 +865,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         toY: Double?,
         coordinateSpace: CoordinateSpace,
         excludedBundleIDs: [String]
-    ) -> ToolExecutionResult {
+    ) async -> ToolExecutionResult {
         guard let shot = resolveShot(shotID) else {
             return ToolExecutionResult(
                 ok: false,
@@ -844,28 +888,29 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             }
         }
 
-        // Finding #4: Reject cropped-window pointer actions if the target window moved or resized since capture.
-        if !executor.dryRun, shot.cropped, let pid = shot.targetPID, let orig = shot.windowBoundsAtCapture {
-            guard let cur = Apps.activeWindowBounds(pid: pid) else {
-                return ToolExecutionResult(
-                    ok: false,
-                    errorCode: "stale_screenshot",
-                    detail: "Target window for shot '\(shot.id)' is no longer on screen; call look_at_screen again.",
-                    via: "none"
-                )
-            }
-            let drift = max(
-                abs(cur.x - Double(orig.origin.x)),
-                max(abs(cur.y - Double(orig.origin.y)),
-                    max(abs(cur.w - Double(orig.size.width)), abs(cur.h - Double(orig.size.height))))
+        // Deterministic stale-screenshot guard (app switches, nav/scroll epochs, window identity/bounds/title, scrollbar drift).
+        if shot.freshnessState.navEpoch != navEpoch {
+            let reason = ShotFreshnessGuard.evaluate(
+                captured: shot.freshnessState,
+                current: ShotScreenState(navEpoch: navEpoch),
+                shotID: shot.id,
+                lastNavReason: lastNavReason
+            ).staleReason ?? "Stale screenshot '\(shot.id)'."
+            return ToolExecutionResult(ok: false, errorCode: "stale_screenshot", detail: reason, via: "shot-freshness-guard")
+        }
+        if !executor.dryRun {
+            let liveState = captureFreshnessState(
+                targetPID: shot.targetPID,
+                targetAppName: shot.appName,
+                cropped: shot.cropped
             )
-            if drift > 4.0 {
-                return ToolExecutionResult(
-                    ok: false,
-                    errorCode: "stale_screenshot",
-                    detail: "Window moved or resized (\(Int(drift))pt) since shot '\(shot.id)'; call look_at_screen again before clicking.",
-                    via: "none"
-                )
+            if case .stale(let reason) = ShotFreshnessGuard.evaluate(
+                captured: shot.freshnessState,
+                current: liveState,
+                shotID: shot.id,
+                lastNavReason: lastNavReason
+            ) {
+                return ToolExecutionResult(ok: false, errorCode: "stale_screenshot", detail: reason, via: "shot-freshness-guard")
             }
         }
 
@@ -898,6 +943,29 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 detail: "Refused pointer action: window at target point belongs to Excluded App '\(app.localizedName ?? app.bundleIdentifier ?? "excluded")'.",
                 via: "none"
             )
+        }
+
+        // Lightweight (~20ms) visual luma-grid verification catches silent in-window layout shifts,
+        // newly streamed content, or modals even when app/window title/bounds did not change.
+        if !executor.dryRun, let beforeGrid = shot.lumaGrid {
+            let normStart: (x: Double, y: Double) = coordinateSpace == .norm1000
+                ? (x, y)
+                : (x / Double(max(1, shot.mapping.shotW)) * 1000.0, y / Double(max(1, shot.mapping.shotH)) * 1000.0)
+            let normDest: (x: Double, y: Double)? = (action.lowercased() == "drag" && toX != nil && toY != nil)
+                ? (coordinateSpace == .norm1000
+                    ? (toX!, toY!)
+                    : (toX! / Double(max(1, shot.mapping.shotW)) * 1000.0, toY! / Double(max(1, shot.mapping.shotH)) * 1000.0))
+                : nil
+            if let afterGrid = await capturer.captureLumaGrid(scope: shot.captureScope, excludedBundleIDs: excludedBundleIDs),
+               case .stale(let reason) = ShotFreshnessGuard.compareLumaGrids(
+                   before: beforeGrid,
+                   after: afterGrid,
+                   shotID: shot.id,
+                   normPoint: normStart,
+                   destNormPoint: normDest
+               ) {
+                return ToolExecutionResult(ok: false, errorCode: "stale_screenshot", detail: reason, via: "shot-visual-guard")
+            }
         }
 
         let guardPID: pid_t? = shot.cropped ? shot.targetPID : nil
@@ -1053,11 +1121,41 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
     }
 
     public func keyChord(_ combo: String, repeatCount: Int = 1) -> ToolExecutionResult {
-        executor.keyChord(combo, repeatCount: repeatCount)
+        let res = executor.keyChord(combo, repeatCount: repeatCount)
+        if res.ok {
+            let norm = combo.lowercased().replacingOccurrences(of: " ", with: "")
+            let navChords: Set<String> = [
+                "cmd+tab", "cmd+shift+tab", "cmd+`", "cmd+w", "cmd+t", "cmd+n",
+                "cmd+shift+]", "cmd+shift+[", "ctrl+tab", "ctrl+shift+tab",
+                "pageup", "pagedown",
+            ]
+            if navChords.contains(norm) {
+                bumpNavEpoch("key_chord(\(combo))")
+            }
+        }
+        return res
     }
     public func typeText(_ text: String) -> ToolExecutionResult { executor.typeText(text) }
-    public func openApp(_ name: String) -> ToolExecutionResult { executor.openApp(name) }
-    public func openURL(_ url: String) -> ToolExecutionResult { executor.openURL(url) }
+    public func openApp(_ name: String) -> ToolExecutionResult {
+        let beforePID = Apps.frontmost?.processIdentifier
+        let beforeName = Apps.frontmost?.localizedName?.lowercased()
+        let beforeBid = Apps.frontmost?.bundleIdentifier?.lowercased()
+        let res = executor.openApp(name)
+        if res.ok {
+            let afterPID = Apps.frontmost?.processIdentifier
+            let q = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let sameApp = (executor.dryRun && (beforeName == q || beforeBid == q)) || (!executor.dryRun && beforePID != nil && afterPID == beforePID)
+            if !sameApp {
+                bumpNavEpoch("switched app to \(name)")
+            }
+        }
+        return res
+    }
+    public func openURL(_ url: String) -> ToolExecutionResult {
+        let res = executor.openURL(url)
+        if res.ok { bumpNavEpoch("opened URL") }
+        return res
+    }
     public func queryApp(_ app: String) -> AppQueryResult { AppQuery.query(app: app) }
     public func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int) async -> CommandRunResult {
         await CommandRunner.run(command: command, cwd: cwd, timeoutSeconds: timeoutSeconds, dryRun: executor.dryRun)
@@ -1071,7 +1169,9 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         let display = Displays.containing(p) ?? Displays.main
         let mapping = Displays.mapping(for: display)
         let norm = mapping.globalToNorm1000(Double(p.x), Double(p.y)) ?? (500, 500)
-        return executor.scrollNorm1000(nx: Double(norm.x), ny: Double(norm.y), dxPx: 0, dyPx: dyPx, mapping: mapping)
+        let res = executor.scrollNorm1000(nx: Double(norm.x), ny: Double(norm.y), dxPx: 0, dyPx: dyPx, mapping: mapping)
+        if res.ok { bumpNavEpoch("scrolled viewport") }
+        return res
     }
 
     /// Responsively measures the active scrollable viewport height (`AXScrollArea`/`AXWebArea` under pointer,
@@ -1135,6 +1235,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             if !last.ok { return last }
             if i + 1 < repeatCount { usleep(25_000) }
         }
+        if last.ok { bumpNavEpoch("scrolled page") }
         return last
     }
 
@@ -1168,7 +1269,9 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
     }
 
     public func focusWindow(appName: String, titleContains: String) -> ToolExecutionResult {
-        WindowInspector.focusWindow(appName: appName, titleContains: titleContains, dryRun: executor.dryRun)
+        let res = WindowInspector.focusWindow(appName: appName, titleContains: titleContains, dryRun: executor.dryRun)
+        if res.ok { bumpNavEpoch("focused window '\(titleContains)' in \(appName)") }
+        return res
     }
 
     public func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?) -> BrowserActionResult {
@@ -1176,9 +1279,13 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         case "tabs":
             return BrowserInspector.listTabs(app: app)
         case "switch_tab":
-            return BrowserInspector.switchTab(app: app, tabIndex: tabIndex, titleContains: titleContains, dryRun: executor.dryRun)
+            let res = BrowserInspector.switchTab(app: app, tabIndex: tabIndex, titleContains: titleContains, dryRun: executor.dryRun)
+            if res.ok { bumpNavEpoch("switched browser tab") }
+            return res
         case "close_tab":
-            return BrowserInspector.closeTab(app: app, tabIndex: tabIndex, titleContains: titleContains, dryRun: executor.dryRun)
+            let res = BrowserInspector.closeTab(app: app, tabIndex: tabIndex, titleContains: titleContains, dryRun: executor.dryRun)
+            if res.ok { bumpNavEpoch("closed browser tab") }
+            return res
         case "read_page":
             return BrowserInspector.readPage(app: app, filter: filter)
         default:
@@ -1203,10 +1310,24 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
     }
 
     /// Refreshes LRU recency of a reused `shotID` so it is never evicted while still referenced by Zone 2.
-    /// Returns `false` if the shot was already evicted and a fresh capture must be attached instead.
+    /// When `refreshedFrom` names the just-captured duplicate shot whose frame matched `id`, copies its live
+    /// freshness metadata (navEpoch, frontmost app, window bounds/title/scroll, lumaGrid) onto `id` so
+    /// reusing a cached Zone 2 screenshot after returning to an app never falsely fails as stale.
     public func touchShot(id: String) -> Bool {
+        touchShot(id: id, refreshedFrom: nil)
+    }
+
+    public func touchShot(id: String, refreshedFrom freshID: String?) -> Bool {
         guard let idx = shots.lastIndex(where: { $0.id == id }) else { return false }
-        let entry = shots.remove(at: idx)
+        var entry = shots.remove(at: idx)
+        if let freshID, freshID != id, let fIdx = shots.lastIndex(where: { $0.id == freshID }) {
+            let fresh = shots.remove(at: fIdx)
+            entry.mapping = fresh.mapping
+            entry.captureScope = fresh.captureScope
+            entry.freshnessState = fresh.freshnessState
+            entry.lumaGrid = fresh.lumaGrid
+            entry.windowsAtCapture = fresh.windowsAtCapture
+        }
         shots.append(entry)
         return true
     }
@@ -3112,7 +3233,7 @@ public actor TurnCoordinator {
                     let sensitive = SafetyGate.isMessagingApp(appName: shot.appName, bundleID: shot.bundleID)
                     if !shot.frameHash.isEmpty,
                        let existingID = activeShotsByHash[shot.frameHash],
-                       await environment.touchShot(id: existingID) {
+                       await environment.touchShot(id: existingID, refreshedFrom: shot.shotID) {
                         let payload = encodeToolJSON([
                             "ok": .bool(true),
                             "shot_id": .string(existingID),
@@ -3205,7 +3326,7 @@ public actor TurnCoordinator {
                 if (action == "click" || action == "double_click"),
                    let kind = DestructiveActionGuard.classifyButton(inspectedTargetElement) {
                     let label = "pointer(\(action) '\(inspectedTargetElement?.displayName ?? "")')"
-                    return await runWithDestructiveVerification(
+                    let outcome = await runWithDestructiveVerification(
                         kind: kind,
                         actionLabel: label,
                         appName: nil,
@@ -3222,6 +3343,11 @@ public actor TurnCoordinator {
                             excludedBundleIDs: config.excludedBundleIDs
                         )
                     }
+                    if !outcome.ok && (outcome.json.contains("\"stale_screenshot\"") || outcome.json.contains("\"click_occluded\"")) {
+                        let code = outcome.json.contains("\"click_occluded\"") ? "click_occluded" : "stale_screenshot"
+                        return await handleStaleScreenshot(ToolExecutionResult(ok: false, errorCode: code, detail: outcome.detail, via: "shot-freshness-guard"))
+                    }
+                    return outcome
                 }
                 let res = await environment.pointerAction(
                     action: action,
@@ -3233,6 +3359,9 @@ public actor TurnCoordinator {
                     coordinateSpace: config.coordinateSpace,
                     excludedBundleIDs: config.excludedBundleIDs
                 )
+                if !res.ok && (res.errorCode == "stale_screenshot" || res.errorCode == "click_occluded") {
+                    return await handleStaleScreenshot(res)
+                }
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
 
             case "open_app":
@@ -4192,6 +4321,67 @@ public actor TurnCoordinator {
             )
         }
         return DispatchOutcome(ok: false, detail: res.detail, json: encodeToolJSON(obj))
+    }
+
+    /// Mirrors `handleStaleTarget` for `pointer`: refuses the stale/occluded click loudly AND
+    /// automatically attaches a fresh screenshot of the current frontmost window (when permitted and
+    /// not an Excluded App) so the model can immediately see the live screen and retry accurately.
+    private func handleStaleScreenshot(_ res: ToolExecutionResult) async -> DispatchOutcome {
+        let code = res.errorCode ?? "stale_screenshot"
+        var obj: [String: JSONValue] = [
+            "ok": .bool(false),
+            "error": .string(code),
+            "detail": .string(res.detail),
+        ]
+        guard !(await environment.isDryRun) else {
+            return DispatchOutcome(ok: false, detail: res.detail, json: encodeToolJSON(obj))
+        }
+        let recaptured = await environment.captureScreen(
+            scope: "window",
+            appName: nil,
+            maxEdge: config.maxScreenshotEdge,
+            jpegQuality: config.jpegQuality,
+            excludedBundleIDs: config.excludedBundleIDs
+        )
+        guard case .captured(let fresh) = recaptured else {
+            return DispatchOutcome(ok: false, detail: res.detail, json: encodeToolJSON(obj))
+        }
+        let coordSpace = config.coordinateSpace == .pixels ? "pixels" : "norm1000"
+        let sensitive = SafetyGate.isMessagingApp(appName: fresh.appName, bundleID: fresh.bundleID)
+        let appLabel = fresh.appName ?? "Frontmost"
+
+        if !fresh.frameHash.isEmpty,
+           let existingID = activeShotsByHash[fresh.frameHash],
+           await environment.touchShot(id: existingID, refreshedFrom: fresh.shotID) {
+            obj["refreshed_shot_id"] = .string(existingID)
+            obj["refreshed_app"] = .string(appLabel)
+            obj["coord_space"] = .string(coordSpace)
+            obj["note"] = .string("Pointer action was REFUSED because the screenshot was stale. Re-verified current window '\(appLabel)' matches cached shot \(existingID); retry pointer with shot_id=\"\(existingID)\" (or use ax_press/ax_set_value).")
+            return DispatchOutcome(
+                ok: false,
+                detail: res.detail,
+                json: encodeToolJSON(obj),
+                readSensitive: sensitive,
+                readUntrustedScreen: true,
+                reusedScreenshot: true
+            )
+        }
+
+        let caption = "[Refreshed Screenshot \(fresh.shotID) of \(appLabel) (\(fresh.width)x\(fresh.height), coords: \(coordSpace == "pixels" ? "pixels" : "norm1000 0..1000"), cropped=\(fresh.cropped), redacted_secure_fields=\(fresh.redactedFieldCount))]"
+        obj["refreshed_shot_id"] = .string(fresh.shotID)
+        obj["refreshed_app"] = .string(appLabel)
+        obj["refreshed_width"] = .int(fresh.width)
+        obj["refreshed_height"] = .int(fresh.height)
+        obj["coord_space"] = .string(coordSpace)
+        obj["note"] = .string("Pointer action was REFUSED because the screenshot was stale. Attached fresh screenshot \(fresh.shotID) of '\(appLabel)' — inspect \(fresh.shotID) and retry pointer with shot_id=\"\(fresh.shotID)\" (or use ax_press/ax_set_value).")
+        return DispatchOutcome(
+            ok: false,
+            detail: res.detail,
+            json: encodeToolJSON(obj),
+            readSensitive: sensitive,
+            readUntrustedScreen: true,
+            visionAttachment: (fresh.shotID, fresh.jpeg, caption, fresh.frameHash)
+        )
     }
 
     private func executeTier0(_ action: Tier0Action) async -> ToolExecutionResult {

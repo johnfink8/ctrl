@@ -332,6 +332,67 @@ public enum Apps {
         return all.first(where: { $0.w >= 64 && $0.h >= 64 }) ?? all.first
     }
 
+    /// Frontmost real normal window metadata (bounds, CGWindowNumber, and title) for a given PID.
+    /// Falls back to AX main/focused window title when `kCGWindowName` is empty (common in Electron apps).
+    public static func activeWindowMeta(pid: pid_t) -> (bounds: CGRect, windowNumber: Int, title: String?)? {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var firstAny: (bounds: CGRect, windowNumber: Int, title: String?)? = nil
+        var chosen: (bounds: CGRect, windowNumber: Int, title: String?)? = nil
+        for w in info {
+            guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (w[kCGWindowLayer as String] as? Int) == 0,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            let num = (w[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
+            let rawTitle = (w[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = (rawTitle?.isEmpty == false) ? rawTitle : nil
+            let entry = (bounds: rect, windowNumber: num, title: title)
+            if firstAny == nil { firstAny = entry }
+            if rect.width >= 64 && rect.height >= 64 {
+                chosen = entry
+                break
+            }
+        }
+        guard var result = chosen ?? firstAny else { return nil }
+        if result.title == nil, AXPermission.trusted {
+            let root = AXNode.application(pid: pid, timeout: 0.04)
+            let axTitle = (root.node(kAXFocusedWindowAttribute)?.title ?? root.node(kAXMainWindowAttribute)?.title ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !axTitle.isEmpty {
+                result.title = axTitle
+            }
+        }
+        return result
+    }
+
+    /// Lightweight, bounded snapshot of visible scrollbar values in the app's active window so
+    /// programmatic or user-driven scrolling deterministically invalidates stale pointer coordinates.
+    public static func scrollSignature(pid: pid_t, maxScrollBars: Int = 4, maxNodes: Int = 80) -> String? {
+        guard AXPermission.trusted else { return nil }
+        let root = AXNode.application(pid: pid, timeout: 0.04)
+        guard let win = root.node(kAXFocusedWindowAttribute) ?? root.node(kAXMainWindowAttribute) ?? root.windows.first else { return nil }
+        var queue: [AXNode] = [win]
+        var idx = 0
+        var values: [String] = []
+        while idx < queue.count && idx < maxNodes && values.count < maxScrollBars {
+            let node = queue[idx]
+            idx += 1
+            if node.role == "AXScrollBar" {
+                if let num = node.attr(kAXValueAttribute) as? NSNumber {
+                    values.append(String(format: "%.3f", num.doubleValue))
+                }
+                continue
+            }
+            for child in node.children {
+                if queue.count >= maxNodes { break }
+                queue.append(child)
+            }
+        }
+        return values.isEmpty ? nil : values.joined(separator: "|")
+    }
+
     /// Occluding on-screen windows front-to-back as `StackedWindow`s for click-safety checks.
     /// Excludes macOS system overlays (such as the Dock's invisible full-screen layer-20 window,
     /// Menubar, Control Center, and desktop widgets) while retaining normal windows, floating
