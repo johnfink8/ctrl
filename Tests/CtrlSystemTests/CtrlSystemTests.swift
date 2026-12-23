@@ -164,5 +164,11 @@ struct CtrlSystemTests {
             actual: "First Second part. leftover",
             expected: "Second part."
         ))
+
+        // Submit verification catches messages still sitting in the composer (even if Return added a newline)
+        #expect(DesktopExecutor.didComposerClearAfterSubmit(actual: "", writtenText: "Hello there"))
+        #expect(DesktopExecutor.didComposerClearAfterSubmit(actual: "\n", writtenText: "Hello there"))
+        #expect(!DesktopExecutor.didComposerClearAfterSubmit(actual: "Hello there", writtenText: "Hello there"))
+        #expect(!DesktopExecutor.didComposerClearAfterSubmit(actual: "Hello there\n\n", writtenText: "Hello there"))
     }
 }

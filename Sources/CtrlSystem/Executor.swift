@@ -280,9 +280,73 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
 
         if submit {
-            if !entry.ref.perform(kAXConfirmAction) {
-                let ret = EventPlanner.pressKeys(["return"])
-                try? postAll(ret, to: .system)
+            let isComposer = Self.isMultiLineComposer(role: entry.info.role, node: entry.ref)
+            let hadReadableValue = !via.hasSuffix("-unverified")
+            var submitted = false
+
+            // 1. Try AXConfirm only when supported, and verify it actually took effect (Chromium/Electron
+            //    often return kAXErrorSuccess on AXConfirm while doing nothing!).
+            if entry.ref.actions.contains(kAXConfirmAction), entry.ref.perform(kAXConfirmAction) {
+                if verifySubmitTookEffect(entry: entry, writtenText: text, isComposer: isComposer, hadReadableValue: hadReadableValue, attempts: 8) {
+                    submitted = true
+                }
+            }
+
+            // 2. Send Return directly (ensuring DOM/window focus first if we came from the non-HID path).
+            if !submitted {
+                do {
+                    if via == "ax-set-value", let center = entry.snapshot.center {
+                        try postAll(EventPlanner.clickGlobal(x: center.x, y: center.y), to: .system)
+                        usleep(35_000)
+                    }
+                    try postAll(EventPlanner.pressKeys(["return"], held: currentHeld), to: .system)
+                } catch {
+                    return ToolExecutionResult(
+                        ok: false,
+                        errorCode: "submit_post_failed",
+                        detail: "Set #\(entry.info.n ?? 0) to \"\(text.prefix(120))\" but failed to post Return: \(error)",
+                        via: via,
+                        data: entry.ref.summary
+                    )
+                }
+
+                if verifySubmitTookEffect(entry: entry, writtenText: text, isComposer: isComposer, hadReadableValue: hadReadableValue, attempts: 18) {
+                    submitted = true
+                } else if isComposer {
+                    // 3. Composer still holds the exact text: refocus (click + AXFocused) and retry Return once.
+                    _ = entry.ref.set(kAXFocusedAttribute, kCFBooleanTrue)
+                    do {
+                        if let center = AXSearch.snapshot(entry.ref)?.center ?? entry.snapshot.center {
+                            try postAll(EventPlanner.clickGlobal(x: center.x, y: center.y), to: .system)
+                            usleep(45_000)
+                        }
+                        try postAll(EventPlanner.pressKeys(["return"], held: currentHeld), to: .system)
+                    } catch {
+                        return ToolExecutionResult(
+                            ok: false,
+                            errorCode: "submit_post_failed",
+                            detail: "Set #\(entry.info.n ?? 0) to \"\(text.prefix(120))\" but refocus+Return retry failed: \(error)",
+                            via: via,
+                            data: entry.ref.summary
+                        )
+                    }
+                    if verifySubmitTookEffect(entry: entry, writtenText: text, isComposer: true, hadReadableValue: hadReadableValue, attempts: 18) {
+                        submitted = true
+                    }
+                } else {
+                    // Single-line search/URL fields legitimately keep their query text after Return.
+                    submitted = true
+                }
+            }
+
+            guard submitted else {
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "submit_unconfirmed",
+                    detail: "Set #\(entry.info.n ?? 0) to \"\(text.prefix(120))\" but Return did not clear/submit the input field (message is still sitting in the field; press the Send button or use cmd+return).",
+                    via: via,
+                    data: entry.ref.summary
+                )
             }
         }
         return ToolExecutionResult(
@@ -291,6 +355,54 @@ public final class DesktopExecutor: @unchecked Sendable {
             via: via,
             data: entry.ref.summary
         )
+    }
+
+    private static func isMultiLineComposer(role: String, node: AXNode) -> Bool {
+        if role == "AXTextArea" { return true }
+        if role == "AXTextField" || role == "AXSearchField" || role == "AXComboBox" { return false }
+        return node.isEditableWebControl
+    }
+
+    /// Confirms whether a submit action actually took effect:
+    /// - Element disappeared / navigated away (`AXSearch.snapshot == nil`), OR
+    /// - Field value cleared (`""`, `"\n"`, or child `AXStaticText` vanished after previously reading text).
+    /// Returns `false` if the element is still present with the exact same text (or appended newline only).
+    private func verifySubmitTookEffect(
+        entry: ElementEntry<AXNode>,
+        writtenText: String,
+        isComposer: Bool,
+        hadReadableValue: Bool,
+        attempts: Int
+    ) -> Bool {
+        for attempt in 0..<max(1, attempts) {
+            if AXSearch.snapshot(entry.ref) == nil {
+                return true
+            }
+            if let cur = Self.readFieldText(node: entry.ref) {
+                if Self.didComposerClearAfterSubmit(actual: cur, writtenText: writtenText) {
+                    return true
+                }
+            } else if attempt >= 2 {
+                // Either child static text vanished on clear (`hadReadableValue == true`) or the control
+                // doesn't expose AXValue at all (`!hadReadableValue`); either way don't stall.
+                return true
+            }
+            if attempt + 1 < attempts { usleep(15_000) }
+        }
+        return false
+    }
+
+    /// Returns `true` when `actual` shows the field cleared after submitting (not still holding `writtenText`).
+    public static func didComposerClearAfterSubmit(actual: String, writtenText: String) -> Bool {
+        let normActual = normalizeFieldText(actual).trimmingCharacters(in: .whitespacesAndNewlines)
+        if normActual.isEmpty { return true }
+        let normWritten = normalizeFieldText(writtenText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normWritten.isEmpty else { return true }
+        // If Return inserted a literal newline instead of sending, `normActual` still contains `normWritten`.
+        if normActual == normWritten || normActual.hasSuffix(normWritten) || normActual.contains(normWritten) {
+            return false
+        }
+        return true
     }
 
     private func selectAllAndClear() throws {
