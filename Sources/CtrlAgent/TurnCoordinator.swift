@@ -1666,10 +1666,11 @@ public actor TurnCoordinator {
         captureAX: Bool = true,
         inputSource: TurnInputSource = .commandBar,
         taintUntrustedContent: Bool = false,
+        watchEventDetail: String? = nil,
         onEvent: (@Sendable (TurnEvent) -> Void)? = nil
     ) async -> TurnResult {
         // Tier 0 `"stop"` / `"cancel"` preempts any running turn immediately without waiting in the queue!
-        if Tier0Matcher.match(userText) == .cancel {
+        if inputSource != .watch && Tier0Matcher.match(userText) == .cancel {
             await cancelCurrentTurn(reason: "Tier 0 stop command")
             let traceID = Self.newTraceID()
             recordTraceSafe(
@@ -1716,6 +1717,7 @@ public actor TurnCoordinator {
                 captureAX: captureAX,
                 inputSource: inputSource,
                 taintUntrustedContent: taintUntrustedContent,
+                watchEventDetail: watchEventDetail,
                 onEvent: onEvent
             )
         }
@@ -1767,14 +1769,15 @@ public actor TurnCoordinator {
         captureAX: Bool,
         inputSource: TurnInputSource,
         taintUntrustedContent: Bool,
+        watchEventDetail: String?,
         onEvent: (@Sendable (TurnEvent) -> Void)?
     ) async -> TurnResult {
         await environment.resetCancellation()
         let tStart = DispatchTime.now().uptimeNanoseconds
         let traceID = Self.newTraceID()
 
-        // 1. Tier 0 deterministic instant commands (0 ms, zero LLM call)
-        if let tier0 = Tier0Matcher.match(userText) {
+        // 1. Tier 0 deterministic instant commands (0 ms, zero LLM call) — never fire Tier 0 on background watch wakeups
+        if inputSource != .watch, let tier0 = Tier0Matcher.match(userText) {
             let outcome = await executeTier0(tier0)
             let totalMs = elapsedMs(since: tStart)
             let inv = RecordedToolInvocation(name: "tier0", rawArguments: userText, ok: outcome.ok, detail: outcome.detail)
@@ -1861,7 +1864,8 @@ public actor TurnCoordinator {
             matchingSkills: computeMatchingSkills(for: initialFront?.bundleID),
             pendingSkills: pendingSkillNames,
             skillNotices: skillNotices,
-            activeWatches: activeWatchSummaries
+            activeWatches: activeWatchSummaries,
+            watchEventDetail: watchEventDetail
         )
         if captureAX && !initialFrontExcluded {
             axContext = await environment.captureFrontmostAX(limit: ElementOrdering.defaultLimit)
@@ -1892,7 +1896,8 @@ public actor TurnCoordinator {
                     matchingSkills: computeMatchingSkills(for: ax.bundleID ?? initialFront?.bundleID),
                     pendingSkills: pendingSkillNames,
                     skillNotices: skillNotices,
-                    activeWatches: activeWatchSummaries
+                    activeWatches: activeWatchSummaries,
+                    watchEventDetail: watchEventDetail
                 )
             }
         }
@@ -2437,6 +2442,7 @@ public actor TurnCoordinator {
                 let dispatched = await dispatchTool(
                     call,
                     currentUserText: userText,
+                    inputSource: inputSource,
                     stagedPendingInThisTurn: &stagedPendingInThisTurn
                 )
                 if !dispatched.ok { lastStepHadFailure = true }
@@ -2635,6 +2641,7 @@ public actor TurnCoordinator {
     private func dispatchTool(
         _ call: ToolCall,
         currentUserText: String,
+        inputSource: TurnInputSource,
         stagedPendingInThisTurn: inout Set<String>
     ) async -> DispatchOutcome {
         do {
@@ -3048,7 +3055,8 @@ public actor TurnCoordinator {
                         timeoutSeconds: timeoutSeconds,
                         idleSeconds: idleSeconds,
                         wakeup: wakeup,
-                        onTrigger: onTrigger
+                        onTrigger: onTrigger,
+                        createdInUntrustedThread: threadObservedUntrustedContent
                     )
                     let resolvedBid: String? = (kind == .window && target != nil)
                         ? await environment.resolveBundleID(for: target!)
@@ -3094,6 +3102,7 @@ public actor TurnCoordinator {
                         if let t = summary.target { out["target"] = .string(t) }
                         if let p = summary.pattern { out["pattern"] = .string(p) }
                         if let trig = summary.onTrigger { out["on_trigger"] = .string(trig) }
+                        if let warn = summary.warning { out["warning"] = .string(warn) }
                         return DispatchOutcome(
                             ok: true,
                             detail: "Registered \(summary.kind.rawValue) watch \(summary.id): \(summary.label)",
@@ -3426,7 +3435,12 @@ public actor TurnCoordinator {
                     do {
                         let slug = try SkillStore.validateSlug(name)
                         // #1: Hard harness gate — cannot self-approve a skill drafted in the SAME turn,
-                        // and cannot approve unless the user's own utterance explicitly consents!
+                        // cannot approve from a background watch wakeup turn, and cannot approve unless
+                        // the user's own utterance explicitly consents!
+                        if inputSource == .watch {
+                            let msg = "Refused approval for pending skill '\(slug)': background watch wakeups cannot approve pending skills. Ask the user directly."
+                            return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("approval_required"), "detail": .string(msg)]))
+                        }
                         if stagedPendingInThisTurn.contains(slug) {
                             let msg = "Refused self-approval: skill '\(slug)' was just drafted in this turn. Present the draft to the user and wait for their explicit approval in the next turn."
                             return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("approval_required"), "detail": .string(msg)]))

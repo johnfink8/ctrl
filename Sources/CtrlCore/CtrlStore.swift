@@ -176,6 +176,46 @@ public struct TraceRecord: Codable, Equatable, Sendable {
     }
 }
 
+public struct StoredWatchRecord: Codable, Equatable, Sendable {
+    public var id: String
+    public var kind: String
+    public var condition: String
+    public var label: String
+    public var target: String?
+    public var pattern: String?
+    public var wakeup: String
+    public var onTrigger: String?
+    public var createdInUntrustedThread: Bool
+    public var createdAt: Double
+    public var expiresAt: Double
+
+    public init(
+        id: String,
+        kind: String,
+        condition: String,
+        label: String,
+        target: String? = nil,
+        pattern: String? = nil,
+        wakeup: String,
+        onTrigger: String? = nil,
+        createdInUntrustedThread: Bool = false,
+        createdAt: Double,
+        expiresAt: Double
+    ) {
+        self.id = id
+        self.kind = kind
+        self.condition = condition
+        self.label = label
+        self.target = target
+        self.pattern = pattern
+        self.wakeup = wakeup
+        self.onTrigger = onTrigger
+        self.createdInUntrustedThread = createdInUntrustedThread
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+    }
+}
+
 public enum StoreError: Error, CustomStringConvertible, Sendable {
     case openFailed(String)
     case sqlFailed(String)
@@ -225,7 +265,7 @@ public final class CtrlStore: @unchecked Sendable {
 
     // MARK: - Schema
 
-    public static let currentSchemaVersion: Int32 = 2
+    public static let currentSchemaVersion: Int32 = 3
 
     private func migrate() throws {
         // Set C-level busy_timeout immediately before any PRAGMA or DDL.
@@ -322,8 +362,13 @@ public final class CtrlStore: @unchecked Sendable {
                 }
                 if versionInTx < 2 {
                     try migrateV1ToV2()
-                    try exec("PRAGMA user_version = \(Self.currentSchemaVersion);")
+                    versionInTx = 2
                 }
+                if versionInTx < 3 {
+                    try migrateV2ToV3()
+                    versionInTx = 3
+                }
+                try exec("PRAGMA user_version = \(Self.currentSchemaVersion);")
                 try exec("COMMIT;")
             } catch {
                 _ = try? exec("ROLLBACK;")
@@ -365,6 +410,24 @@ public final class CtrlStore: @unchecked Sendable {
             updated_at,
             COALESCE((SELECT MAX(created_at) FROM traces WHERE traces.thread_id = threads.id), updated_at),
             COALESCE((SELECT MAX(created_at) FROM turns WHERE turns.thread_id = threads.id), updated_at)
+        );
+        """)
+    }
+
+    private func migrateV2ToV3() throws {
+        try exec("""
+        CREATE TABLE IF NOT EXISTS watches (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            condition TEXT NOT NULL,
+            label TEXT NOT NULL,
+            target TEXT,
+            pattern TEXT,
+            wakeup TEXT NOT NULL,
+            on_trigger TEXT,
+            created_in_untrusted_thread INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL
         );
         """)
     }
@@ -1247,6 +1310,86 @@ public final class CtrlStore: @unchecked Sendable {
             detailJSON: optionalText(stmt, 12),
             createdAt: sqlite3_column_double(stmt, 13)
         )
+    }
+
+    // MARK: - Persisted Background Watches
+
+    public func upsertWatch(_ record: StoredWatchRecord) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let stmt = try prepare("""
+        INSERT INTO watches (
+            id, kind, condition, label, target, pattern, wakeup, on_trigger,
+            created_in_untrusted_thread, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            condition = excluded.condition,
+            label = excluded.label,
+            target = excluded.target,
+            pattern = excluded.pattern,
+            wakeup = excluded.wakeup,
+            on_trigger = excluded.on_trigger,
+            created_in_untrusted_thread = excluded.created_in_untrusted_thread,
+            created_at = excluded.created_at,
+            expires_at = excluded.expires_at
+        """)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, record.id)
+        bindText(stmt, 2, record.kind)
+        bindText(stmt, 3, record.condition)
+        bindText(stmt, 4, record.label)
+        bindOptionalText(stmt, 5, record.target)
+        bindOptionalText(stmt, 6, record.pattern)
+        bindText(stmt, 7, record.wakeup)
+        bindOptionalText(stmt, 8, record.onTrigger)
+        sqlite3_bind_int(stmt, 9, record.createdInUntrustedThread ? 1 : 0)
+        sqlite3_bind_double(stmt, 10, record.createdAt)
+        sqlite3_bind_double(stmt, 11, record.expiresAt)
+        try stepDone(stmt)
+    }
+
+    public func deleteWatch(id: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let stmt = try prepare("DELETE FROM watches WHERE id = ?")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, id)
+        try stepDone(stmt)
+    }
+
+    public func listWatches() throws -> [StoredWatchRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        let stmt = try prepare("""
+        SELECT id, kind, condition, label, target, pattern, wakeup, on_trigger,
+               created_in_untrusted_thread, created_at, expires_at
+        FROM watches ORDER BY created_at ASC
+        """)
+        defer { sqlite3_finalize(stmt) }
+        var out: [StoredWatchRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            out.append(StoredWatchRecord(
+                id: requiredText(stmt, 0),
+                kind: requiredText(stmt, 1),
+                condition: requiredText(stmt, 2),
+                label: requiredText(stmt, 3),
+                target: optionalText(stmt, 4),
+                pattern: optionalText(stmt, 5),
+                wakeup: requiredText(stmt, 6),
+                onTrigger: optionalText(stmt, 7),
+                createdInUntrustedThread: sqlite3_column_int(stmt, 8) != 0,
+                createdAt: sqlite3_column_double(stmt, 9),
+                expiresAt: sqlite3_column_double(stmt, 10)
+            ))
+        }
+        return out
+    }
+
+    public func clearAllWatches() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try exec("DELETE FROM watches;")
     }
 
     // MARK: - Low-Level SQLite Helpers

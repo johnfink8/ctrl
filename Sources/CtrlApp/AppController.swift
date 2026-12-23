@@ -34,10 +34,22 @@ final class AppController {
     var answerDeck = AnswerDeck(capacity: 12)
     /// Coalesces rapid follow-up voice utterances that arrive while a turn is already active.
     var utteranceQueue = UtteranceQueue()
+    private struct PendingWatchWakeup {
+        let watchLabel: String
+        let eventDetail: String
+        let instruction: String
+        let taint: Bool
+        var attempts: Int = 0
+    }
+
     /// Tracks the strongest input source in `utteranceQueue` (explicit PTT/typed overrides `live-mic`).
     private var queuedTurnSource: TurnInputSource = .liveVoice
-    /// Background `wakeup="agent"` watch triggers queued while a turn, voice capture, or TTS is active.
-    private var queuedWatchWakeups: [(text: String, taint: Bool)] = []
+    /// Background `wakeup="agent"` watch triggers waiting for idle / retry.
+    private var queuedWatchWakeups: [PendingWatchWakeup] = []
+    private var watchWakeupTask: Task<Void, Never>?
+    private var watchWakeupTaskID = UUID()
+    private let watchWakeupIdleThresholdSeconds: Double = 2.0
+    private let maxWatchWakeupAttempts = 5
     /// Live snapshot of active background watches (for the `⌃` menu bar).
     var activeWatches: [WatchSummary] = []
     var isLiveListening: Bool = false
@@ -91,7 +103,7 @@ final class AppController {
     // Backing services
     let configStore = CtrlConfigStore()
     let skillStore = SkillStore()
-    let watchManager = WatchManager()
+    let watchManager: WatchManager
     let replyLog = ReplyLogWriter()
     let speaker = SpeechSpeaker()
     private(set) var store: CtrlStore?
@@ -144,9 +156,18 @@ final class AppController {
             pointerTolerance: initialConfig.pointerTolerance
         )
 
+        var openedStore: CtrlStore? = nil
         do {
             let db = try CtrlStore()
+            openedStore = db
             self.store = db
+        } catch {
+            self.serverStatusText = "DB error: \(error)"
+            CtrlLogger.shared.error("app", "Failed to open CtrlStore: \(error)")
+        }
+        self.watchManager = WatchManager(store: openedStore)
+
+        if let db = openedStore {
             if let builtInSkillsDir = PromptLoader.skillsDirectory() {
                 do {
                     let seeded = try skillStore.seedBuiltInSkills(from: builtInSkillsDir)
@@ -175,9 +196,6 @@ final class AppController {
                 CtrlLogger.shared.warn("skills", msg)
             }
             reloadMemorySnapshots()
-        } catch {
-            self.serverStatusText = "DB error: \(error)"
-            CtrlLogger.shared.error("app", "Failed to open CtrlStore: \(error)")
         }
 
         refreshPermissionsAndDevices()
@@ -248,13 +266,25 @@ final class AppController {
                     self?.handleWatchEvent(event)
                 }
             }
+            // Finding #10: Restore persisted timers, announce overdue timers, and report dropped non-timers.
+            let restored = await watchManager.restorePersistedWatches()
             self.refreshActiveWatches()
+            if !restored.droppedNonTimers.isEmpty {
+                let labels = restored.droppedNonTimers.map(\.label).joined(separator: ", ")
+                let msg = restored.droppedNonTimers.count == 1
+                    ? "Background watch was dropped when ctrl restarted: \(labels)."
+                    : "\(restored.droppedNonTimers.count) background watches were dropped when ctrl restarted: \(labels)."
+                self.announceDirectNotice(promptLabel: "Watches dropped on restart", message: msg)
+            }
             self.availableSTTLocaleOptions = await AppleDictationSTT.supportedLocales()
             // M10: Ensure macOS 26 Apple Dictation ANE assets are installed proactively.
             if config.sttBackend == .appleDictation {
                 await ensureSTTLocaleAssets(config.sttLocaleIdentifier)
             }
             await discoverAndWarmUp()
+            for overdue in restored.overdueTimerEvents {
+                self.handleWatchEvent(overdue)
+            }
             if config.liveVADEnabled {
                 startLiveListening()
             }
@@ -267,6 +297,8 @@ final class AppController {
         stopAnswerExpiryTimer()
         stopMicWatchdog()
         speaker.shutdown()
+        watchWakeupTask?.cancel()
+        watchWakeupTask = nil
         utteranceQueue.clear()
         queuedWatchWakeups.removeAll()
         voiceGeneration &+= 1
@@ -274,7 +306,8 @@ final class AppController {
         stopLiveListening(disablePersisted: false)
         cancelVoiceCapture()
         inputMonitor.stop()
-        Task { await watchManager.cancelAllWatches() }
+        // Finding #10: Stop in-memory tasks WITHOUT deleting persisted SQLite rows so timers survive restarts.
+        Task { await watchManager.stopAllForShutdown() }
         if let store {
             do {
                 _ = try store.indexUnindexedThreads(excludingThreadID: nil)
@@ -495,6 +528,8 @@ final class AppController {
         // Tier 0 `"stop"` / `"cancel"` / `"be quiet"` ALWAYS preempts immediately ahead of excluded-app checks!
         if Tier0Matcher.match(text) == .cancel {
             utteranceQueue.clear()
+            watchWakeupTask?.cancel()
+            watchWakeupTask = nil
             queuedWatchWakeups.removeAll()
             queuedTurnSource = .liveVoice
             speaker.stop()
@@ -549,56 +584,127 @@ final class AppController {
             return
         }
         if !queuedWatchWakeups.isEmpty {
-            let next = queuedWatchWakeups.removeFirst()
-            dispatchTurn(next.text, source: .commandBar, taintUntrustedContent: next.taint, coordinator: coord)
+            scheduleWatchWakeupFlush()
         }
     }
 
-    private func submitWatchWakeup(_ text: String, taintUntrustedContent: Bool) {
-        guard let coord = coordinator else { return }
-        if isTurnRunning || pttActive || liveSessionStarted || speaker.isSpeaking || speaker.hasPendingSpeech {
-            if queuedWatchWakeups.count < 8 {
-                queuedWatchWakeups.append((text: text, taint: taintUntrustedContent))
-            } else {
-                CtrlLogger.shared.warn("watch", "Dropped agent wakeup because wakeup queue is full (8): \(text.prefix(120))")
-            }
+    private func enqueueWatchWakeup(_ wakeup: PendingWatchWakeup) {
+        if queuedWatchWakeups.count >= 8 {
+            let msg = "Watch follow-up dropped (too many pending follow-ups): \(wakeup.watchLabel)."
+            CtrlLogger.shared.warn("watch", msg)
+            announceDirectNotice(promptLabel: "Watch follow-up dropped", message: msg)
             return
         }
-        dispatchTurn(text, source: .commandBar, taintUntrustedContent: taintUntrustedContent, coordinator: coord)
+        queuedWatchWakeups.append(wakeup)
+        scheduleWatchWakeupFlush()
+    }
+
+    /// Finding #3: Waits until the user is idle (>= 2s since last mouse/keyboard event), not capturing voice,
+    /// not speaking, and not focused on an Excluded App before launching a background `wakeup="agent"` turn.
+    private func scheduleWatchWakeupFlush() {
+        guard !queuedWatchWakeups.isEmpty else {
+            watchWakeupTask?.cancel()
+            watchWakeupTask = nil
+            return
+        }
+        guard watchWakeupTask == nil else { return }
+        let taskID = UUID()
+        watchWakeupTaskID = taskID
+        watchWakeupTask = Task { [weak self] in
+            defer {
+                if let self, self.watchWakeupTaskID == taskID {
+                    self.watchWakeupTask = nil
+                }
+            }
+            var missingCoordChecks = 0
+            while !Task.isCancelled {
+                guard let self, !self.queuedWatchWakeups.isEmpty else { return }
+                guard let coord = self.coordinator else {
+                    missingCoordChecks += 1
+                    if missingCoordChecks >= 20 {
+                        let dropped = self.queuedWatchWakeups.removeFirst()
+                        let msg = "Watch follow-up dropped (agent not initialized): \(dropped.watchLabel)."
+                        CtrlLogger.shared.error("watch", msg)
+                        self.announceDirectNotice(promptLabel: "Watch follow-up dropped", message: msg)
+                        missingCoordChecks = 0
+                    }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
+                missingCoordChecks = 0
+
+                let frontExcluded: Bool = {
+                    guard let frontBundle = Apps.frontmost?.bundleIdentifier else { return false }
+                    return SafetyGate.isExcluded(
+                        bundleID: frontBundle,
+                        appName: Apps.frontmost?.localizedName,
+                        excludedBundleIDs: self.config.excludedBundleIDs
+                    )
+                }()
+                let ready = !self.isTurnRunning
+                    && !self.pttActive
+                    && !self.liveSessionStarted
+                    && !self.speaker.isSpeaking
+                    && !self.speaker.hasPendingSpeech
+                    && self.utteranceQueue.isEmpty
+                    && !frontExcluded
+                    && self.inputMonitor.idleForSeconds >= self.watchWakeupIdleThresholdSeconds
+
+                if ready {
+                    let next = self.queuedWatchWakeups.removeFirst()
+                    self.dispatchTurn(
+                        next.instruction,
+                        source: .watch,
+                        taintUntrustedContent: next.taint,
+                        watchEventDetail: "[Background Watch Triggered: \(next.watchLabel)] \(next.eventDetail)",
+                        watchWakeup: next,
+                        coordinator: coord
+                    )
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    private func announceDirectNotice(promptLabel: String, message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            try replyLog.append(prompt: promptLabel, reply: trimmed)
+        } catch {
+            CtrlLogger.shared.error("replies", "Failed to append watch notification to reply log: \(error)")
+        }
+        let userTalkingNow = isCapturingVoice
+        let showPanel = !config.ttsEnabled || config.showAnswerPanelWithTTS || userTalkingNow
+        if showPanel {
+            answerDeck.finishTurn(turnID: UUID(), prompt: promptLabel, finalText: trimmed)
+            ensureAnswerExpiryTimer()
+            notifyHUDUpdated()
+        }
+        if config.ttsEnabled && !userTalkingNow {
+            let cleaned = SpeechTextSanitizer.cleanForSpeech(trimmed)
+            if !cleaned.isEmpty {
+                speaker.speakSentence(cleaned, config: config)
+            }
+        }
     }
 
     private func handleWatchEvent(_ event: WatchEvent) {
         refreshActiveWatches()
         if event.kind == .triggered && event.watch.wakeup == .agent {
             let instruction = event.watch.onTrigger?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let wakeupText = "[Background Watch Triggered: \(event.watch.label)] \(event.detail)\nRequested follow-up: \(instruction)"
-            submitWatchWakeup(wakeupText, taintUntrustedContent: event.carriesUntrustedContent)
+            enqueueWatchWakeup(PendingWatchWakeup(
+                watchLabel: event.watch.label,
+                eventDetail: event.detail,
+                instruction: instruction,
+                taint: event.carriesUntrustedContent
+            ))
             return
         }
 
         // Zero-LLM direct notification (`wakeup == .notify`, `.timedOut`, or `.failed`).
-        let message = event.detail.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !message.isEmpty else { return }
-        let promptLabel = "Watch: \(event.watch.label)"
-        do {
-            try replyLog.append(prompt: promptLabel, reply: message)
-        } catch {
-            CtrlLogger.shared.error("replies", "Failed to append watch notification to reply log: \(error)")
-        }
-
-        let userTalkingNow = isCapturingVoice
-        let showPanel = !config.ttsEnabled || config.showAnswerPanelWithTTS || userTalkingNow
-        if showPanel {
-            answerDeck.finishTurn(turnID: UUID(), prompt: promptLabel, finalText: message)
-            ensureAnswerExpiryTimer()
-            notifyHUDUpdated()
-        }
-        if config.ttsEnabled && !userTalkingNow {
-            let cleaned = SpeechTextSanitizer.cleanForSpeech(message)
-            if !cleaned.isEmpty {
-                speaker.speakSentence(cleaned, config: config)
-            }
-        }
+        announceDirectNotice(promptLabel: "Watch: \(event.watch.label)", message: event.detail)
     }
 
     func refreshActiveWatches() {
@@ -614,6 +720,8 @@ final class AppController {
             guard let self else { return }
             let count = await self.watchManager.cancelAllWatches()
             self.activeWatches = []
+            self.watchWakeupTask?.cancel()
+            self.watchWakeupTask = nil
             self.queuedWatchWakeups.removeAll()
             self.setHUD(.acting(status: count == 1 ? "Cancelled 1 watch" : "Cancelled \(count) watches"))
             self.scheduleAutoDismiss(after: 1.5)
@@ -624,11 +732,19 @@ final class AppController {
         _ text: String,
         source: TurnInputSource,
         taintUntrustedContent: Bool = false,
+        watchEventDetail: String? = nil,
+        watchWakeup: PendingWatchWakeup? = nil,
         coordinator coord: TurnCoordinator
     ) {
         // Respect excluded apps (e.g. password managers) before touching AX or posting input!
         if let frontBundle = Apps.frontmost?.bundleIdentifier,
            SafetyGate.isExcluded(bundleID: frontBundle, appName: Apps.frontmost?.localizedName, excludedBundleIDs: config.excludedBundleIDs) {
+            if let wakeup = watchWakeup {
+                // Finding #3: Never silently drop a watch follow-up when an Excluded App is momentarily focused.
+                queuedWatchWakeups.insert(wakeup, at: 0)
+                scheduleWatchWakeupFlush()
+                return
+            }
             setHUD(.error("Paused: \(Apps.frontmost?.localizedName ?? frontBundle) is in Excluded Apps."))
             scheduleAutoDismiss(after: 2.5)
             return
@@ -640,7 +756,7 @@ final class AppController {
         activeTurnCount += 1
         let turnID = UUID()
         onStatusGlyphAccentChanged?(true)
-        setHUD(.acting(status: text))
+        setHUD(.acting(status: watchWakeup.map { "Watch: \($0.watchLabel)" } ?? text))
 
         Task {
             defer {
@@ -654,6 +770,7 @@ final class AppController {
                 captureAX: true,
                 inputSource: source,
                 taintUntrustedContent: taintUntrustedContent,
+                watchEventDetail: watchEventDetail,
                 onEvent: { [weak self] event in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -752,9 +869,24 @@ final class AppController {
                 self.speaker.stop()
                 self.answerDeck.stopStreaming(turnID: turnID)
                 self.ensureAnswerExpiryTimer()
-                self.utteranceQueue.clear()
-                self.setHUD(.acting(status: "Stopped"))
-                self.scheduleAutoDismiss(after: 1.0)
+                if var interruptedWakeup = watchWakeup, result.error == "user takeover" {
+                    // Finding #3: User touched mouse/keyboard during a background watch follow-up — re-queue for next idle!
+                    interruptedWakeup.attempts += 1
+                    if interruptedWakeup.attempts < self.maxWatchWakeupAttempts {
+                        self.queuedWatchWakeups.insert(interruptedWakeup, at: 0)
+                        self.setHUD(.acting(status: "Paused watch follow-up — will retry when idle"))
+                        self.scheduleAutoDismiss(after: 1.8)
+                    } else {
+                        self.announceDirectNotice(
+                            promptLabel: "Watch follow-up interrupted",
+                            message: "Watch follow-up '\(interruptedWakeup.watchLabel)' was interrupted \(interruptedWakeup.attempts) times and was dropped."
+                        )
+                    }
+                } else {
+                    self.utteranceQueue.clear()
+                    self.setHUD(.acting(status: "Stopped"))
+                    self.scheduleAutoDismiss(after: 1.0)
+                }
             case .failed, .limitReached, .stuckAborted:
                 self.answerDeck.stopStreaming(turnID: turnID)
                 self.ensureAnswerExpiryTimer()
@@ -1561,6 +1693,8 @@ final class AppController {
     /// Cancels the active task and clears queued follow-ups without turning off Live Listening.
     func stopCurrentTask() {
         utteranceQueue.clear()
+        watchWakeupTask?.cancel()
+        watchWakeupTask = nil
         queuedWatchWakeups.removeAll()
         queuedTurnSource = .liveVoice
         speaker.stop()
@@ -1719,16 +1853,24 @@ final class AppController {
                 // B3: Bump generation, cancel finalizing speech, stop Live, and flush ALL queued turns!
                 self.cancelIdleCompaction()
                 self.speaker.stop()
+                self.watchWakeupTask?.cancel()
+                self.watchWakeupTask = nil
                 self.utteranceQueue.clear()
                 self.queuedWatchWakeups.removeAll()
                 self.voiceGeneration &+= 1
                 self.cancelAllPendingFinalizations()
                 self.stopLiveListening(disablePersisted: true)
                 self.cancelVoiceCapture()
+                // Finding #12: Kill switch cancels autonomous `wakeup="agent"` watches while keeping plain `notify` reminders!
+                let cancelledAgentWatches = await self.watchManager.cancelWatches(wakeup: .agent)
+                self.refreshActiveWatches()
                 if let coord = self.coordinator {
                     await coord.cancelAllTurns(reason: "Esc Esc kill switch")
                 }
-                self.setHUD(.acting(status: wasLive ? "Live listening off (Esc Esc)" : "Stopped (Esc Esc)"))
+                let watchSuffix = cancelledAgentWatches.isEmpty
+                    ? ""
+                    : " & cancelled \(cancelledAgentWatches.count) agent watch\(cancelledAgentWatches.count == 1 ? "" : "es")"
+                self.setHUD(.acting(status: wasLive ? "Live listening off\(watchSuffix) (Esc Esc)" : "Stopped\(watchSuffix) (Esc Esc)"))
                 self.scheduleAutoDismiss(after: 1.2)
             }
         }

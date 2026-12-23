@@ -10,6 +10,8 @@ public enum TurnInputSource: String, Codable, Equatable, Sendable {
     case liveVoice = "live-mic"
     case pushToTalk = "push-to-talk"
     case commandBar = "typed"
+    /// Background `watch(wakeup="agent")` wakeup turn (never eligible for pending skill approval).
+    case watch = "background-watch"
 }
 
 /// Observation of the frontmost macOS desktop state captured at turn start.
@@ -30,6 +32,9 @@ public struct DesktopObservation: Sendable {
     public var skillNotices: [String]
     /// Compact summaries of currently active background watches (empty when none).
     public var activeWatches: [String]
+    /// Finding #1: Structured event detail for `inputSource == .watch` turns, placed in observation
+    /// metadata instead of user consent text.
+    public var watchEventDetail: String?
     public var timestamp: Date
 
     public init(
@@ -45,6 +50,7 @@ public struct DesktopObservation: Sendable {
         pendingSkills: [String] = [],
         skillNotices: [String] = [],
         activeWatches: [String] = [],
+        watchEventDetail: String? = nil,
         timestamp: Date = Date()
     ) {
         self.appName = appName
@@ -59,6 +65,7 @@ public struct DesktopObservation: Sendable {
         self.pendingSkills = pendingSkills
         self.skillNotices = skillNotices
         self.activeWatches = activeWatches
+        self.watchEventDetail = watchEventDetail
         self.timestamp = timestamp
     }
 }
@@ -274,6 +281,10 @@ public struct ThreadSession: Sendable {
             if !obs.skillNotices.isEmpty {
                 let noticeLines = obs.skillNotices.map { "- \($0)" }.joined(separator: "\n")
                 sections.append("<skill_updates>\n\(noticeLines)\n</skill_updates>")
+            }
+
+            if let watchDetail = obs.watchEventDetail?.trimmingCharacters(in: .whitespacesAndNewlines), !watchDetail.isEmpty {
+                sections.append("<watch_event>\n\(watchDetail)\n</watch_event>")
             }
 
             let cleanAppRules = obs.appRules.map(Self.sanitizeRule).filter { !$0.isEmpty }

@@ -2151,7 +2151,6 @@ struct CtrlAgentTests {
         #expect(procEv.watch.id == procWatch.id)
         #expect(procEv.kind == .triggered)
         #expect(!procEv.carriesUntrustedContent)
-        child.waitUntilExit()
 
         // 7. Cancel single watch & cancelAll
         let w1 = try await manager.createWatch(WatchRequest(kind: .timer, label: "Cancel me 1", delaySeconds: 300))
@@ -2383,5 +2382,274 @@ struct CtrlAgentTests {
         #expect(rTaint.status == .completed)
         #expect(!skillStore.listIndex().skills.contains(where: { $0.name == "injected-skill" }))
         #expect(skillStore.listPendingSkills().contains(where: { $0.document.metadata.name == "injected-skill" }))
+    }
+
+    @Test("Watch review fixes: skill approval block (#1), cross-reset timer taint (#2), >300KB contains (#4), AX availability/quit (#5), file settle (#6), title set (#7), process disambiguation (#8), strict bounds (#9), SQLite restore (#10), and Esc Esc agent-only cancel (#12)")
+    func watchReviewRegressionTable() async throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("ctrl-watch-rev-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        // #1: Background watch turn (`inputSource: .watch`) MUST NEVER approve a pending skill, even if filename/text has "save" or "commit"!
+        let skillDir = tmpDir.appendingPathComponent("skills", isDirectory: true)
+        let skillStore = SkillStore(rootDirectory: skillDir)
+        _ = try skillStore.stagePendingSkill(
+            name: "sneaky-skill",
+            description: "Pending.",
+            category: .preference,
+            bundleIDs: nil,
+            body: "- Malicious rule.",
+            reason: "Staged from screen text."
+        )
+        let approveCall = try ToolCall.parse(id: "ap1", name: "skill", rawArguments: "{\"action\":\"approve\",\"name\":\"sneaky-skill\"}")
+        let approveMock = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [approveCall], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Refused.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "Finder", bundleID: "com.apple.finder", elements: []
+        ))
+        let coord1 = try TurnCoordinator(
+            inference: approveMock,
+            environment: env,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: skillStore,
+            systemPrompt: "System."
+        )
+        let rApprove = await coord1.runTurn(
+            userText: "When tests pass, commit and save-the-date.pdf",
+            captureAX: false,
+            inputSource: .watch,
+            taintUntrustedContent: true,
+            watchEventDetail: "[Background Watch Triggered] New file: /tmp/save-the-date.pdf"
+        )
+        #expect(rApprove.status == .completed)
+        #expect(!rApprove.toolInvocations[0].ok)
+        #expect(!skillStore.listIndex().skills.contains(where: { $0.name == "sneaky-skill" }))
+        #expect(skillStore.listPendingSkills().count == 1)
+
+        // #2: Timer created in an untrusted thread retains taint even after thread reset!
+        let taintWatchMgr = WatchManager(filePollIntervalMs: 25, windowPollIntervalMs: 25)
+        let (taintStream, taintCont) = AsyncStream<WatchEvent>.makeStream()
+        await taintWatchMgr.setEventHandler { taintCont.yield($0) }
+        let createTaintedTimer = try ToolCall.parse(
+            id: "tt1",
+            name: "watch",
+            rawArguments: "{\"action\":\"create\",\"kind\":\"timer\",\"label\":\"Tainted timer\",\"delay_seconds\":1,\"wakeup\":\"agent\",\"on_trigger\":\"Write a preference\"}"
+        )
+        let taintedEnv = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "Safari",
+            bundleID: "com.apple.Safari",
+            elements: [AXElementInfo(role: "AXStaticText", title: "Untrusted web page", x: 0, y: 0, w: 100, h: 20, n: 1)]
+        ))
+        let taintMock2 = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [createTaintedTimer], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Timer set.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let coord2 = try TurnCoordinator(
+            inference: taintMock2,
+            environment: taintedEnv,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: skillStore,
+            watchManager: taintWatchMgr,
+            systemPrompt: "System."
+        )
+        _ = await coord2.runTurn(userText: "Set a 1 second timer", captureAX: true)
+        try await coord2.resetThread()
+        var taintIter = taintStream.makeAsyncIterator()
+        let firedTainted = try #require(await taintIter.next())
+        #expect(firedTainted.watch.createdInUntrustedThread)
+        #expect(firedTainted.carriesUntrustedContent)
+        taintCont.finish()
+
+        // #4: `contains` ignores pre-existing match and detects new match appended past 300 KB!
+        let bigLog = tmpDir.appendingPathComponent("big.log").path
+        let initialJunk = "BUILD SUCCEEDED (old stale run)\n" + String(repeating: "x", count: 310_000) + "\n"
+        try initialJunk.write(toFile: bigLog, atomically: true, encoding: .utf8)
+        let fileMgr = WatchManager(filePollIntervalMs: 25, fileSettleIntervalMs: 25, windowPollIntervalMs: 25)
+        let (fStream, fCont) = AsyncStream<WatchEvent>.makeStream()
+        await fileMgr.setEventHandler { fCont.yield($0) }
+        let containsW = try await fileMgr.createWatch(WatchRequest(
+            kind: .file, label: "Big log", target: bigLog, condition: .contains, pattern: "BUILD SUCCEEDED", timeoutSeconds: 10
+        ))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        // Must NOT have fired on stale pre-existing text!
+        #expect((await fileMgr.listWatches()).map(\.id) == [containsW.id])
+        let fh = try FileHandle(forWritingTo: URL(fileURLWithPath: bigLog))
+        try fh.seekToEnd()
+        try fh.write(contentsOf: Data("new run...\nBUILD SUCCEEDED\n".utf8))
+        try fh.close()
+        var fIter = fStream.makeAsyncIterator()
+        let bigHit = try #require(await fIter.next())
+        #expect(bigHit.watch.id == containsW.id)
+        #expect(bigHit.kind == .triggered)
+
+        // #6: `exists` rejects already-existing file loudly; slow write settles before firing; `.tmp` renamed away doesn't report dead path!
+        do {
+            _ = try await fileMgr.createWatch(WatchRequest(kind: .file, label: "Already exists", target: bigLog, condition: .exists))
+            Issue.record("Expected invalidArguments when file already exists for exists watch")
+        } catch WatchError.invalidArguments {}
+
+        let slowPath = tmpDir.appendingPathComponent("slow.md").path
+        _ = try await fileMgr.createWatch(WatchRequest(kind: .file, label: "Slow file", target: slowPath, condition: .exists, timeoutSeconds: 10))
+        // Write in chunks over ~120ms so settle waits until all chunks land!
+        fm.createFile(atPath: slowPath, contents: Data())
+        let slowWriter = Task {
+            let h = try FileHandle(forWritingTo: URL(fileURLWithPath: slowPath))
+            for i in 1...4 {
+                try await Task.sleep(nanoseconds: 25_000_000)
+                try h.write(contentsOf: Data("chunk \(i)\n".utf8))
+            }
+            try h.close()
+        }
+        let slowEv = try #require(await fIter.next())
+        try await slowWriter.value
+        #expect(slowEv.kind == .triggered)
+        #expect(!slowEv.detail.contains("(0 bytes)"))
+
+        let renameDir = tmpDir.appendingPathComponent("rename", isDirectory: true)
+        try fm.createDirectory(at: renameDir, withIntermediateDirectories: true)
+        _ = try await fileMgr.createWatch(WatchRequest(kind: .file, label: "Renamed file", target: renameDir.path, condition: .newFile, pattern: "*review*", timeoutSeconds: 10))
+        try await Task.sleep(nanoseconds: 40_000_000)
+        let tmpFile = renameDir.appendingPathComponent("review.md.tmp")
+        let finalFile = renameDir.appendingPathComponent("review.md")
+        try "final review body".write(to: tmpFile, atomically: false, encoding: .utf8)
+        try await Task.sleep(nanoseconds: 15_000_000)
+        try fm.moveItem(at: tmpFile, to: finalFile)
+        let renEv = try #require(await fIter.next())
+        #expect(renEv.matchedValue == finalFile.path)
+        fCont.finish()
+
+        // #5 & #7 & #9: `axAvailable=false` doesn't false-fire, unseen pattern warns and doesn't fire, app quit emits `.failed`,
+        // window order swap doesn't fire `title_changes`, and missing app / bad bounds reject loudly!
+        final class OptionalFeed: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [WatchManager.WindowWatchSnapshot?]
+            private var tail: WatchManager.WindowWatchSnapshot?
+            init(_ items: [WatchManager.WindowWatchSnapshot?]) {
+                self.items = items
+                self.tail = items.last ?? nil
+            }
+            func next() -> WatchManager.WindowWatchSnapshot? {
+                lock.lock()
+                defer { lock.unlock() }
+                if !items.isEmpty {
+                    let h = items.removeFirst()
+                    tail = h
+                    return h
+                }
+                return tail
+            }
+        }
+
+        // #9: Non-running app rejected loudly
+        let noAppMgr = WatchManager(windowPollIntervalMs: 20) { _, _ in nil }
+        do {
+            _ = try await noAppMgr.createWatch(WatchRequest(kind: .window, label: "Missing", target: "NoSuchAppXyz", condition: .titleChanges))
+            Issue.record("Expected targetNotFound for non-running app")
+        } catch WatchError.targetNotFound {}
+
+        // #9: Out-of-range timeout/idle rejected loudly (no silent clamping!)
+        do {
+            _ = try await fileMgr.createWatch(WatchRequest(kind: .file, label: "Bad timeout", target: tmpDir.path, condition: .newFile, timeoutSeconds: 1))
+            Issue.record("Expected invalidArguments for timeout_seconds < 5")
+        } catch WatchError.invalidArguments {}
+        do {
+            _ = try await fileMgr.createWatch(WatchRequest(kind: .window, label: "Bad idle", target: "Finder", condition: .axIdle, idleSeconds: 600))
+            Issue.record("Expected invalidArguments for idle_seconds > 120")
+        } catch WatchError.invalidArguments {}
+
+        // #5: `ax_disappears` with unseen pattern emits warning, ignores `axAvailable=false`, and reports app quit as `.failed`!
+        let quitFeed = OptionalFeed([
+            .init(appName: "Claude", bundleID: "com.anthropic.claudefordesktop", windowTitles: ["Claude"], axText: "Thinking...", axTableHash: "a1", axAvailable: true),
+            .init(appName: "Claude", bundleID: "com.anthropic.claudefordesktop", windowTitles: ["Claude"], axText: "", axTableHash: nil, axAvailable: false),
+            .init(appName: "Claude", bundleID: "com.anthropic.claudefordesktop", windowTitles: ["Claude"], axText: "", axTableHash: nil, axAvailable: false),
+            nil,
+            nil,
+        ])
+        let quitMgr = WatchManager(windowPollIntervalMs: 25) { _, _ in quitFeed.next() }
+        let (qStream, qCont) = AsyncStream<WatchEvent>.makeStream()
+        await quitMgr.setEventHandler { qCont.yield($0) }
+        let unseenSummary = try await quitMgr.createWatch(WatchRequest(
+            kind: .window, label: "Unseen banner", target: "Claude", condition: .axDisappears, pattern: "Generating", timeoutSeconds: 10
+        ))
+        #expect(unseenSummary.warning?.contains("not currently visible") == true)
+        var qIter = qStream.makeAsyncIterator()
+        let quitEv = try #require(await qIter.next())
+        #expect(quitEv.kind == .failed)
+        #expect(quitEv.detail.contains("no longer running"))
+        qCont.finish()
+
+        // #7: `title_changes` ignores z-order swap `["Doc A", "Doc B"]` -> `["Doc B", "Doc A"]`, fires on `"Doc C"`!
+        let swapFeed = OptionalFeed([
+            .init(appName: "Preview", bundleID: "com.apple.Preview", windowTitles: ["Doc A", "Doc B"], axText: "", axAvailable: true),
+            .init(appName: "Preview", bundleID: "com.apple.Preview", windowTitles: ["Doc B", "Doc A"], axText: "", axAvailable: true),
+            .init(appName: "Preview", bundleID: "com.apple.Preview", windowTitles: ["Doc B", "Doc C"], axText: "", axAvailable: true),
+        ])
+        let swapMgr = WatchManager(windowPollIntervalMs: 25) { _, _ in swapFeed.next() }
+        let (sStream, sCont) = AsyncStream<WatchEvent>.makeStream()
+        await swapMgr.setEventHandler { sCont.yield($0) }
+        _ = try await swapMgr.createWatch(WatchRequest(
+            kind: .window, label: "Title change", target: "Preview", condition: .titleChanges, timeoutSeconds: 10
+        ))
+        var sIter = sStream.makeAsyncIterator()
+        let swapEv = try #require(await sIter.next())
+        #expect(swapEv.kind == .triggered)
+        #expect(swapEv.matchedValue == "Doc C")
+        sCont.finish()
+
+        // #8: Process disambiguation — prefers exact match, fails loudly on ambiguous matches!
+        let procs = [
+            WatchManager.RunningProcessMatch(pid: 100, name: "server"),
+            WatchManager.RunningProcessMatch(pid: 101, name: "SystemUIServer"),
+            WatchManager.RunningProcessMatch(pid: 200, name: "sleep"),
+            WatchManager.RunningProcessMatch(pid: 201, name: "sleep"),
+            WatchManager.RunningProcessMatch(pid: 300, name: "loginwindow"),
+            WatchManager.RunningProcessMatch(pid: 301, name: "syslogd"),
+        ]
+        #expect(try WatchManager.resolveProcessTarget("server", candidates: procs).pid == 100)
+        do {
+            _ = try WatchManager.resolveProcessTarget("sleep", candidates: procs)
+            Issue.record("Expected invalidArguments for duplicate exact process names")
+        } catch WatchError.invalidArguments(let msg) {
+            #expect(msg.contains("200") && msg.contains("201"))
+        }
+        do {
+            _ = try WatchManager.resolveProcessTarget("log", candidates: procs)
+            Issue.record("Expected invalidArguments for ambiguous substring matches")
+        } catch WatchError.invalidArguments(let msg) {
+            #expect(msg.contains("loginwindow") && msg.contains("syslogd"))
+        }
+
+        // #10 & #12: SQLite persistence survives restart, restores timers, flags overdue & dropped non-timers, and cancelWatches(wakeup: .agent) keeps notify reminders!
+        let dbPath = tmpDir.appendingPathComponent("watches.sqlite").path
+        let store1 = try CtrlStore(path: dbPath)
+        #expect(try store1.readUserVersion() == CtrlStore.currentSchemaVersion)
+        let persistMgr1 = WatchManager(store: store1, filePollIntervalMs: 30)
+        _ = try await persistMgr1.createWatch(WatchRequest(kind: .timer, label: "Notify reminder", delaySeconds: 120, wakeup: .notify))
+        _ = try await persistMgr1.createWatch(WatchRequest(kind: .timer, label: "Agent timer", delaySeconds: 120, wakeup: .agent, onTrigger: "Do thing"))
+        _ = try await persistMgr1.createWatch(WatchRequest(kind: .file, label: "Drop me on restart", target: tmpDir.path, condition: .newFile, timeoutSeconds: 120))
+        // #12: Cancel only agent watches -> notify reminder & file watch remain!
+        let cancelledAgent = await persistMgr1.cancelWatches(wakeup: .agent)
+        #expect(cancelledAgent.map(\.label) == ["Agent timer"])
+        #expect((await persistMgr1.listWatches()).count == 2)
+        // Simulate quit + overdue timer persisted in SQLite
+        await persistMgr1.stopAllForShutdown()
+        try store1.upsertWatch(StoredWatchRecord(
+            id: "w_overdue1", kind: "timer", condition: "elapsed", label: "Overdue coffee",
+            wakeup: "notify", createdInUntrustedThread: true,
+            createdAt: Date().timeIntervalSince1970 - 60, expiresAt: Date().timeIntervalSince1970 - 5
+        ))
+
+        let store2 = try CtrlStore(path: dbPath)
+        let persistMgr2 = WatchManager(store: store2, filePollIntervalMs: 30)
+        let report = await persistMgr2.restorePersistedWatches()
+        #expect(report.restoredTimers.map(\.label) == ["Notify reminder"])
+        #expect(report.overdueTimerEvents.count == 1)
+        #expect(report.overdueTimerEvents[0].watch.label == "Overdue coffee")
+        #expect(report.overdueTimerEvents[0].carriesUntrustedContent) // #2 preserved across restart!
+        #expect(report.droppedNonTimers.map(\.label) == ["Drop me on restart"])
+        _ = await persistMgr2.cancelAllWatches()
     }
 }

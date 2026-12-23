@@ -267,6 +267,9 @@ struct CtrlCLI {
         let client = SfnxClient(baseURL: config.serverBaseURL)
         let env = LiveDesktopEnvironment(dryRun: dryRun)
         let skillStore = SkillStore()
+        // Finding #9: Leave `watch` out of one-shot `ctrl ask --live` since the CLI exits after one turn
+        // with no background event loop; keep it in `--dry-run` so developers can still smoke-test prompts.
+        let cliTools = live ? ToolRegistry.tier1Tools.filter { $0.name != "watch" } : ToolRegistry.tier1Tools
         let coordinator = try TurnCoordinator(
             inference: client,
             environment: env,
@@ -274,7 +277,8 @@ struct CtrlCLI {
             skillStore: skillStore,
             config: config,
             systemPrompt: systemPrompt,
-            inventory: SystemInventory.capture()
+            inventory: SystemInventory.capture(),
+            tools: cliTools
         )
 
         // Wire Esc Esc killswitch in live mode (listen-only tap when Accessibility/Input Monitoring granted).

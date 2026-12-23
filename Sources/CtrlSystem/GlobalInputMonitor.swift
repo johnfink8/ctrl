@@ -22,6 +22,18 @@ public final class GlobalInputMonitor: @unchecked Sendable {
     public private(set) var error: String?
     public private(set) var isRunning = false
 
+    /// Finding #3: Seconds elapsed since the last observed user keyboard/mouse/scroll input.
+    /// Combines `InputArbiter.idleFor(now:)` with macOS `CGEventSource.secondsSinceLastEventType`
+    /// so we never treat an actively typing/mousing user as idle even right after launch.
+    public var idleForSeconds: Double {
+        lock.lock()
+        let arbiterIdle = arbiter.idleFor(now: clock.now())
+        lock.unlock()
+        let anyEvent = CGEventType(rawValue: ~0) ?? .keyDown
+        let cgIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
+        return min(arbiterIdle, cgIdle)
+    }
+
     private let lock = NSLock()
     private let clock: SessionClock
     private var ptt: PushToTalkStateMachine
