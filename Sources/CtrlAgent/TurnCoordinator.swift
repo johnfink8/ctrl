@@ -1028,6 +1028,7 @@ public actor TurnCoordinator {
     public let environment: DesktopEnvironment
     public let store: CtrlStore
     public let skillStore: SkillStore
+    public let watchManager: WatchManager
     public let tools: [ToolDefinition]
     public let limits: AgentLimits
 
@@ -1066,6 +1067,7 @@ public actor TurnCoordinator {
         environment: DesktopEnvironment,
         store: CtrlStore,
         skillStore: SkillStore = SkillStore(),
+        watchManager: WatchManager = WatchManager(),
         config: CtrlConfig = CtrlConfig(),
         systemPrompt: String,
         compactionPrompt: String? = nil,
@@ -1077,6 +1079,7 @@ public actor TurnCoordinator {
         self.environment = environment
         self.store = store
         self.skillStore = skillStore
+        self.watchManager = watchManager
         self.config = config
         self.systemPrompt = systemPrompt
         self.compactionPrompt = compactionPrompt
@@ -1662,6 +1665,7 @@ public actor TurnCoordinator {
         userText: String,
         captureAX: Bool = true,
         inputSource: TurnInputSource = .commandBar,
+        taintUntrustedContent: Bool = false,
         onEvent: (@Sendable (TurnEvent) -> Void)? = nil
     ) async -> TurnResult {
         // Tier 0 `"stop"` / `"cancel"` preempts any running turn immediately without waiting in the queue!
@@ -1711,6 +1715,7 @@ public actor TurnCoordinator {
                 userText: userText,
                 captureAX: captureAX,
                 inputSource: inputSource,
+                taintUntrustedContent: taintUntrustedContent,
                 onEvent: onEvent
             )
         }
@@ -1761,6 +1766,7 @@ public actor TurnCoordinator {
         userText: String,
         captureAX: Bool,
         inputSource: TurnInputSource,
+        taintUntrustedContent: Bool,
         onEvent: (@Sendable (TurnEvent) -> Void)?
     ) async -> TurnResult {
         await environment.resetCancellation()
@@ -1846,6 +1852,7 @@ public actor TurnCoordinator {
         if let bid = initialFront?.bundleID, !bid.isEmpty {
             touchedBundleIDsInThread.insert(bid.lowercased())
         }
+        let activeWatchSummaries = await watchManager.listWatches().map { "\($0.id): \($0.label)" }
         var observation = DesktopObservation(
             appName: initialFront?.name,
             bundleID: initialFront?.bundleID,
@@ -1853,7 +1860,8 @@ public actor TurnCoordinator {
             runningApps: runningApps,
             matchingSkills: computeMatchingSkills(for: initialFront?.bundleID),
             pendingSkills: pendingSkillNames,
-            skillNotices: skillNotices
+            skillNotices: skillNotices,
+            activeWatches: activeWatchSummaries
         )
         if captureAX && !initialFrontExcluded {
             axContext = await environment.captureFrontmostAX(limit: ElementOrdering.defaultLimit)
@@ -1883,7 +1891,8 @@ public actor TurnCoordinator {
                     appRules: appRules,
                     matchingSkills: computeMatchingSkills(for: ax.bundleID ?? initialFront?.bundleID),
                     pendingSkills: pendingSkillNames,
-                    skillNotices: skillNotices
+                    skillNotices: skillNotices,
+                    activeWatches: activeWatchSummaries
                 )
             }
         }
@@ -1966,8 +1975,9 @@ public actor TurnCoordinator {
         for slug in deletedLoadedSlugs {
             loadedSkillFingerprints.removeValue(forKey: slug)
         }
-        // #1: Mark untrusted content observed if this turn captured AX elements or an auto-screenshot.
-        if (axContext != nil && !(axContext?.elements.isEmpty ?? true)) || initialScreenshot != nil {
+        // #1: Mark untrusted content observed if this turn captured AX elements, an auto-screenshot,
+        // or was triggered by a background watch carrying external file/window/AX text.
+        if taintUntrustedContent || (axContext != nil && !(axContext?.elements.isEmpty ?? true)) || initialScreenshot != nil {
             threadObservedUntrustedContent = true
         }
         var stagedPendingInThisTurn = Set<String>()
@@ -2384,6 +2394,11 @@ public actor TurnCoordinator {
                 if resolvedTargetBundleID == nil,
                    let explicitApp = try? call.arguments.optionalString("app"), !explicitApp.isEmpty {
                     resolvedTargetBundleID = await environment.resolveBundleID(for: explicitApp)
+                }
+                if resolvedTargetBundleID == nil, call.name == "watch",
+                   let kind = (try? call.arguments.optionalString("kind"))?.lowercased(), kind == "window",
+                   let targetApp = try? call.arguments.optionalString("target"), !targetApp.isEmpty {
+                    resolvedTargetBundleID = await environment.resolveBundleID(for: targetApp)
                 }
 
                 let excludedNames = (call.name == "run_command" && !config.excludedBundleIDs.isEmpty)
@@ -2944,6 +2959,155 @@ public actor TurnCoordinator {
                 let text = try call.arguments.requireString("text")
                 let res = await environment.typeText(text)
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
+
+            case "watch":
+                let action = (try call.arguments.requireString("action")).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                switch action {
+                case "list":
+                    let watches = await watchManager.listWatches()
+                    let now = Date().timeIntervalSince1970
+                    let items: [JSONValue] = watches.map { w in
+                        var entry: [String: JSONValue] = [
+                            "watch_id": .string(w.id),
+                            "kind": .string(w.kind.rawValue),
+                            "condition": .string(w.condition.rawValue),
+                            "label": .string(w.label),
+                            "wakeup": .string(w.wakeup.rawValue),
+                            "expires_in_seconds": .int(max(0, Int((w.expiresAt - now).rounded()))),
+                        ]
+                        if let t = w.target { entry["target"] = .string(t) }
+                        if let p = w.pattern { entry["pattern"] = .string(p) }
+                        if let trig = w.onTrigger { entry["on_trigger"] = .string(trig) }
+                        return .object(entry)
+                    }
+                    return DispatchOutcome(
+                        ok: true,
+                        detail: "Listed \(watches.count) active watch(es)",
+                        json: encodeToolJSON(["ok": .bool(true), "count": .int(watches.count), "watches": .array(items)])
+                    )
+
+                case "cancel":
+                    let watchID = (try call.arguments.requireString("watch_id")).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !watchID.isEmpty else {
+                        let msg = "watch(action=\"cancel\") requires watch_id (or \"all\")."
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
+                    }
+                    if await environment.isDryRun {
+                        let msg = "Dry-run: would cancel watch '\(watchID)'."
+                        return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "via": .string("dry-run"), "watch_id": .string(watchID), "detail": .string(msg)]))
+                    }
+                    if watchID.lowercased() == "all" {
+                        let count = await watchManager.cancelAllWatches()
+                        let msg = "Cancelled \(count) active watch(es)."
+                        return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "cancelled_count": .int(count), "detail": .string(msg)]))
+                    }
+                    do {
+                        let cancelled = try await watchManager.cancelWatch(id: watchID)
+                        let msg = "Cancelled watch \(cancelled.id) (\(cancelled.label))."
+                        return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "watch_id": .string(cancelled.id), "label": .string(cancelled.label), "detail": .string(msg)]))
+                    } catch let err as WatchError {
+                        let msg = "\(err)"
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("watch_error"), "detail": .string(msg)]))
+                    }
+
+                case "create":
+                    let rawKind = (try call.arguments.requireString("kind")).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard let kind = WatchKind(rawValue: rawKind) else {
+                        let msg = "Invalid watch kind '\(rawKind)'; expected timer, file, process, or window."
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
+                    }
+                    let label = try call.arguments.requireString("label")
+                    let target = try call.arguments.optionalString("target")
+                    let rawCondition = try call.arguments.optionalString("condition")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    var parsedCondition: WatchCondition? = nil
+                    if let rawCondition, !rawCondition.isEmpty {
+                        guard let cond = WatchCondition(rawValue: rawCondition) else {
+                            let msg = "Invalid watch condition '\(rawCondition)'."
+                            return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
+                        }
+                        parsedCondition = cond
+                    }
+                    let pattern = try call.arguments.optionalString("pattern")
+                    let delaySeconds = try call.arguments.optionalInt("delay_seconds")
+                    let timeoutSeconds = try call.arguments.optionalInt("timeout_seconds")
+                    let idleSeconds = try call.arguments.optionalInt("idle_seconds")
+                    let rawWakeup = ((try call.arguments.optionalString("wakeup")) ?? "notify").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard let wakeup = WatchWakeup(rawValue: rawWakeup) else {
+                        let msg = "Invalid watch wakeup '\(rawWakeup)'; expected notify or agent."
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
+                    }
+                    let onTrigger = try call.arguments.optionalString("on_trigger")
+
+                    let req = WatchRequest(
+                        kind: kind,
+                        label: label,
+                        target: target,
+                        condition: parsedCondition,
+                        pattern: pattern,
+                        delaySeconds: delaySeconds,
+                        timeoutSeconds: timeoutSeconds,
+                        idleSeconds: idleSeconds,
+                        wakeup: wakeup,
+                        onTrigger: onTrigger
+                    )
+                    let resolvedBid: String? = (kind == .window && target != nil)
+                        ? await environment.resolveBundleID(for: target!)
+                        : nil
+
+                    do {
+                        let effectiveCondition = try WatchManager.validateSchema(
+                            req,
+                            excludedBundleIDs: config.excludedBundleIDs,
+                            resolvedTargetBundleID: resolvedBid
+                        )
+                        if await environment.isDryRun {
+                            var out: [String: JSONValue] = [
+                                "ok": .bool(true),
+                                "via": .string("dry-run"),
+                                "watch_id": .string("w_dryrun"),
+                                "kind": .string(kind.rawValue),
+                                "condition": .string(effectiveCondition.rawValue),
+                                "label": .string(label.trimmingCharacters(in: .whitespacesAndNewlines)),
+                                "wakeup": .string(wakeup.rawValue),
+                            ]
+                            if let t = target { out["target"] = .string(t) }
+                            if let p = pattern { out["pattern"] = .string(p) }
+                            if let trig = onTrigger { out["on_trigger"] = .string(trig) }
+                            return DispatchOutcome(ok: true, detail: "Dry-run: would register \(kind.rawValue) watch '\(label)'", json: encodeToolJSON(out))
+                        }
+
+                        let summary = try await watchManager.createWatch(
+                            req,
+                            excludedBundleIDs: config.excludedBundleIDs,
+                            resolvedTargetBundleID: resolvedBid
+                        )
+                        let now = Date().timeIntervalSince1970
+                        var out: [String: JSONValue] = [
+                            "ok": .bool(true),
+                            "watch_id": .string(summary.id),
+                            "kind": .string(summary.kind.rawValue),
+                            "condition": .string(summary.condition.rawValue),
+                            "label": .string(summary.label),
+                            "wakeup": .string(summary.wakeup.rawValue),
+                            "expires_in_seconds": .int(max(0, Int((summary.expiresAt - now).rounded()))),
+                        ]
+                        if let t = summary.target { out["target"] = .string(t) }
+                        if let p = summary.pattern { out["pattern"] = .string(p) }
+                        if let trig = summary.onTrigger { out["on_trigger"] = .string(trig) }
+                        return DispatchOutcome(
+                            ok: true,
+                            detail: "Registered \(summary.kind.rawValue) watch \(summary.id): \(summary.label)",
+                            json: encodeToolJSON(out)
+                        )
+                    } catch let err as WatchError {
+                        let msg = "\(err)"
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("watch_error"), "detail": .string(msg)]))
+                    }
+
+                default:
+                    let msg = "Invalid watch action '\(action)'; expected create, list, or cancel."
+                    return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
+                }
 
             case "clipboard":
                 let action = ((try? call.arguments.optionalString("action")) ?? "read").lowercased()

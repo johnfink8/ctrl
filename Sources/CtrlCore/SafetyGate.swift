@@ -182,6 +182,15 @@ public enum SafetyGate {
                     reason: "Target app '\(explicitAppArg ?? ctx.targetBundleID ?? "excluded")' is in Excluded Apps (never read or controlled)."
                 )
             }
+            if ctx.toolName == "watch",
+               let kind = (try? ctx.arguments.optionalString("kind"))?.lowercased(), kind == "window",
+               let targetArg = (try? ctx.arguments.optionalString("target")), !targetArg.isEmpty,
+               isExcluded(bundleID: ctx.targetBundleID ?? targetArg, appName: targetArg, excludedBundleIDs: ctx.excludedBundleIDs) {
+                return .hardDeny(
+                    risk: .excludedApp,
+                    reason: "Watch target app '\(targetArg)' is in Excluded Apps (never read or controlled)."
+                )
+            }
             if isExcluded(bundleID: ctx.secondaryTargetBundleID, appName: ctx.secondaryTargetAppName, excludedBundleIDs: ctx.excludedBundleIDs) {
                 return .hardDeny(
                     risk: .excludedApp,

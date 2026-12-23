@@ -36,6 +36,10 @@ final class AppController {
     var utteranceQueue = UtteranceQueue()
     /// Tracks the strongest input source in `utteranceQueue` (explicit PTT/typed overrides `live-mic`).
     private var queuedTurnSource: TurnInputSource = .liveVoice
+    /// Background `wakeup="agent"` watch triggers queued while a turn, voice capture, or TTS is active.
+    private var queuedWatchWakeups: [(text: String, taint: Bool)] = []
+    /// Live snapshot of active background watches (for the `⌃` menu bar).
+    var activeWatches: [WatchSummary] = []
     var isLiveListening: Bool = false
     /// True when Live Mode is paused via `"pause control"` (ignores all speech except `"resume control"` / `"mute control"`).
     var isLivePaused: Bool = false
@@ -87,6 +91,7 @@ final class AppController {
     // Backing services
     let configStore = CtrlConfigStore()
     let skillStore = SkillStore()
+    let watchManager = WatchManager()
     let replyLog = ReplyLogWriter()
     let speaker = SpeechSpeaker()
     private(set) var store: CtrlStore?
@@ -238,6 +243,12 @@ final class AppController {
         hotkeysError = inputMonitor.error
         speaker.prepareBackend(for: config)
         Task {
+            await watchManager.setEventHandler { [weak self] event in
+                Task { @MainActor [weak self] in
+                    self?.handleWatchEvent(event)
+                }
+            }
+            self.refreshActiveWatches()
             self.availableSTTLocaleOptions = await AppleDictationSTT.supportedLocales()
             // M10: Ensure macOS 26 Apple Dictation ANE assets are installed proactively.
             if config.sttBackend == .appleDictation {
@@ -257,11 +268,13 @@ final class AppController {
         stopMicWatchdog()
         speaker.shutdown()
         utteranceQueue.clear()
+        queuedWatchWakeups.removeAll()
         voiceGeneration &+= 1
         cancelAllPendingFinalizations()
         stopLiveListening(disablePersisted: false)
         cancelVoiceCapture()
         inputMonitor.stop()
+        Task { await watchManager.cancelAllWatches() }
         if let store {
             do {
                 _ = try store.indexUnindexedThreads(excludingThreadID: nil)
@@ -482,6 +495,7 @@ final class AppController {
         // Tier 0 `"stop"` / `"cancel"` / `"be quiet"` ALWAYS preempts immediately ahead of excluded-app checks!
         if Tier0Matcher.match(text) == .cancel {
             utteranceQueue.clear()
+            queuedWatchWakeups.removeAll()
             queuedTurnSource = .liveVoice
             speaker.stop()
             if let coord = coordinator {
@@ -527,14 +541,91 @@ final class AppController {
         guard !isTurnRunning, !pttActive, !liveSessionStarted,
               !speaker.isSpeaking, !speaker.hasPendingSpeech,
               let coord = coordinator else { return }
-        guard let merged = utteranceQueue.drainMerged() else { return }
-        let source = queuedTurnSource
-        queuedTurnSource = .liveVoice
-        notifyHUDUpdated()
-        dispatchTurn(merged, source: source, coordinator: coord)
+        if let merged = utteranceQueue.drainMerged() {
+            let source = queuedTurnSource
+            queuedTurnSource = .liveVoice
+            notifyHUDUpdated()
+            dispatchTurn(merged, source: source, coordinator: coord)
+            return
+        }
+        if !queuedWatchWakeups.isEmpty {
+            let next = queuedWatchWakeups.removeFirst()
+            dispatchTurn(next.text, source: .commandBar, taintUntrustedContent: next.taint, coordinator: coord)
+        }
     }
 
-    private func dispatchTurn(_ text: String, source: TurnInputSource, coordinator coord: TurnCoordinator) {
+    private func submitWatchWakeup(_ text: String, taintUntrustedContent: Bool) {
+        guard let coord = coordinator else { return }
+        if isTurnRunning || pttActive || liveSessionStarted || speaker.isSpeaking || speaker.hasPendingSpeech {
+            if queuedWatchWakeups.count < 8 {
+                queuedWatchWakeups.append((text: text, taint: taintUntrustedContent))
+            } else {
+                CtrlLogger.shared.warn("watch", "Dropped agent wakeup because wakeup queue is full (8): \(text.prefix(120))")
+            }
+            return
+        }
+        dispatchTurn(text, source: .commandBar, taintUntrustedContent: taintUntrustedContent, coordinator: coord)
+    }
+
+    private func handleWatchEvent(_ event: WatchEvent) {
+        refreshActiveWatches()
+        if event.kind == .triggered && event.watch.wakeup == .agent {
+            let instruction = event.watch.onTrigger?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let wakeupText = "[Background Watch Triggered: \(event.watch.label)] \(event.detail)\nRequested follow-up: \(instruction)"
+            submitWatchWakeup(wakeupText, taintUntrustedContent: event.carriesUntrustedContent)
+            return
+        }
+
+        // Zero-LLM direct notification (`wakeup == .notify`, `.timedOut`, or `.failed`).
+        let message = event.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty else { return }
+        let promptLabel = "Watch: \(event.watch.label)"
+        do {
+            try replyLog.append(prompt: promptLabel, reply: message)
+        } catch {
+            CtrlLogger.shared.error("replies", "Failed to append watch notification to reply log: \(error)")
+        }
+
+        let userTalkingNow = isCapturingVoice
+        let showPanel = !config.ttsEnabled || config.showAnswerPanelWithTTS || userTalkingNow
+        if showPanel {
+            answerDeck.finishTurn(turnID: UUID(), prompt: promptLabel, finalText: message)
+            ensureAnswerExpiryTimer()
+            notifyHUDUpdated()
+        }
+        if config.ttsEnabled && !userTalkingNow {
+            let cleaned = SpeechTextSanitizer.cleanForSpeech(message)
+            if !cleaned.isEmpty {
+                speaker.speakSentence(cleaned, config: config)
+            }
+        }
+    }
+
+    func refreshActiveWatches() {
+        Task { [weak self] in
+            guard let self else { return }
+            let list = await self.watchManager.listWatches()
+            self.activeWatches = list
+        }
+    }
+
+    func cancelAllWatches() {
+        Task { [weak self] in
+            guard let self else { return }
+            let count = await self.watchManager.cancelAllWatches()
+            self.activeWatches = []
+            self.queuedWatchWakeups.removeAll()
+            self.setHUD(.acting(status: count == 1 ? "Cancelled 1 watch" : "Cancelled \(count) watches"))
+            self.scheduleAutoDismiss(after: 1.5)
+        }
+    }
+
+    private func dispatchTurn(
+        _ text: String,
+        source: TurnInputSource,
+        taintUntrustedContent: Bool = false,
+        coordinator coord: TurnCoordinator
+    ) {
         // Respect excluded apps (e.g. password managers) before touching AX or posting input!
         if let frontBundle = Apps.frontmost?.bundleIdentifier,
            SafetyGate.isExcluded(bundleID: frontBundle, appName: Apps.frontmost?.localizedName, excludedBundleIDs: config.excludedBundleIDs) {
@@ -562,6 +653,7 @@ final class AppController {
                 userText: text,
                 captureAX: true,
                 inputSource: source,
+                taintUntrustedContent: taintUntrustedContent,
                 onEvent: { [weak self] event in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -585,6 +677,7 @@ final class AppController {
 
             self.reloadTraces()
             self.reloadSkills()
+            self.refreshActiveWatches()
             self.scheduleIdleCompaction()
 
             switch result.status {
@@ -1468,6 +1561,7 @@ final class AppController {
     /// Cancels the active task and clears queued follow-ups without turning off Live Listening.
     func stopCurrentTask() {
         utteranceQueue.clear()
+        queuedWatchWakeups.removeAll()
         queuedTurnSource = .liveVoice
         speaker.stop()
         if let coord = coordinator {
@@ -1574,6 +1668,7 @@ final class AppController {
                 environment: env,
                 store: store,
                 skillStore: skillStore,
+                watchManager: watchManager,
                 config: config,
                 systemPrompt: systemPrompt,
                 inventory: inventory
@@ -1625,6 +1720,7 @@ final class AppController {
                 self.cancelIdleCompaction()
                 self.speaker.stop()
                 self.utteranceQueue.clear()
+                self.queuedWatchWakeups.removeAll()
                 self.voiceGeneration &+= 1
                 self.cancelAllPendingFinalizations()
                 self.stopLiveListening(disablePersisted: true)
@@ -1692,6 +1788,7 @@ final class AppController {
         case "set_clipboard": return "Copying to clipboard…"
         case "search_history": return "Searching history…"
         case "skill": return "Using skills…"
+        case "watch": return "Setting up watch…"
         default: return "Running \(name)…"
         }
     }

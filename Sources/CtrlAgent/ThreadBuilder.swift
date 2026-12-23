@@ -28,6 +28,8 @@ public struct DesktopObservation: Sendable {
     public var pendingSkills: [String]
     /// Notices about previously loaded skills that changed or were deleted on disk mid-session.
     public var skillNotices: [String]
+    /// Compact summaries of currently active background watches (empty when none).
+    public var activeWatches: [String]
     public var timestamp: Date
 
     public init(
@@ -42,6 +44,7 @@ public struct DesktopObservation: Sendable {
         matchingSkills: [String] = [],
         pendingSkills: [String] = [],
         skillNotices: [String] = [],
+        activeWatches: [String] = [],
         timestamp: Date = Date()
     ) {
         self.appName = appName
@@ -55,6 +58,7 @@ public struct DesktopObservation: Sendable {
         self.matchingSkills = matchingSkills
         self.pendingSkills = pendingSkills
         self.skillNotices = skillNotices
+        self.activeWatches = activeWatches
         self.timestamp = timestamp
     }
 }
@@ -261,6 +265,9 @@ public struct ThreadSession: Sendable {
             }
             if !obs.pendingSkills.isEmpty {
                 header += " | Pending skill approval: \(obs.pendingSkills.joined(separator: ", "))"
+            }
+            if !obs.activeWatches.isEmpty {
+                header += " | Active watches: \(obs.activeWatches.joined(separator: "; "))"
             }
             sections.append(header)
 

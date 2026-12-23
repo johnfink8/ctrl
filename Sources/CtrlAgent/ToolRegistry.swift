@@ -382,6 +382,68 @@ public enum ToolRegistry {
             ]
         ),
         ToolDefinition(
+            name: "watch",
+            description: "Manage lightweight, zero-LLM event-driven background watchers (`action=\"create\"`, `\"list\"`, or `\"cancel\"`). Use whenever the user says \"let me know when X finishes\", \"remind me in N minutes\", or \"when Claude writes the review file, send it to Antigravity\". Supports `kind=\"timer\"` (`delay_seconds`), `kind=\"file\"` (`target` path + `condition=\"exists\"|\"changed\"|\"new_file\"|\"contains\"`, optional `pattern`), `kind=\"process\"` (`target` PID or name, `condition=\"exits\"`), and `kind=\"window\"` (`target` app + `condition=\"title_contains\"|\"title_changes\"|\"ax_contains\"|\"ax_disappears\"|\"ax_idle\"`). Set `wakeup=\"notify\"` (default) to alert the user directly with zero LLM calls, or `wakeup=\"agent\"` with `on_trigger` to wake ctrl to perform a follow-up action when it fires. Never `sleep`-poll in `run_command` — set a `watch` in one turn and return immediately.",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["create", "list", "cancel"],
+                        "description": "Create a watch, list active watches, or cancel one/all.",
+                    ],
+                    "kind": [
+                        "type": "string",
+                        "enum": ["timer", "file", "process", "window"],
+                        "description": "For action=\"create\": watcher kind.",
+                    ],
+                    "label": [
+                        "type": "string",
+                        "description": "For action=\"create\": short human-readable description (e.g. \"Claude review file in /tmp\").",
+                    ],
+                    "target": [
+                        "type": "string",
+                        "description": "For action=\"create\": file/directory path (`file`), PID or process name (`process`), or app name/bundle ID (`window`).",
+                    ],
+                    "condition": [
+                        "type": "string",
+                        "enum": ["elapsed", "exists", "changed", "new_file", "contains", "exits", "title_contains", "title_changes", "ax_contains", "ax_disappears", "ax_idle"],
+                        "description": "For action=\"create\": trigger condition matching the watch kind.",
+                    ],
+                    "pattern": [
+                        "type": "string",
+                        "description": "Optional substring or simple `*` wildcard filter (e.g. \"*review*.md\" for new_file, or \"Generating\" for ax_disappears).",
+                    ],
+                    "delay_seconds": [
+                        "type": "integer",
+                        "description": "For kind=\"timer\": countdown seconds (1..86400).",
+                    ],
+                    "timeout_seconds": [
+                        "type": "integer",
+                        "description": "Optional max watch duration in seconds for file/process/window watches (5..86400, default 1800).",
+                    ],
+                    "idle_seconds": [
+                        "type": "integer",
+                        "description": "For condition=\"ax_idle\": how many seconds the app's UI must stay unchanged before firing (2..120, default 6).",
+                    ],
+                    "wakeup": [
+                        "type": "string",
+                        "enum": ["notify", "agent"],
+                        "description": "What happens on trigger: \"notify\" (default, announces directly with zero LLM tokens) or \"agent\" (wakes ctrl with `on_trigger`).",
+                    ],
+                    "on_trigger": [
+                        "type": "string",
+                        "description": "Required when wakeup=\"agent\": concise follow-up task for ctrl to run when the watch fires.",
+                    ],
+                    "watch_id": [
+                        "type": "string",
+                        "description": "For action=\"cancel\": specific watch ID (e.g. \"w_a1b2c3d4\") or \"all\" to cancel every active watch.",
+                    ],
+                ],
+                "required": ["action"],
+            ]
+        ),
+        ToolDefinition(
             name: "windows",
             description: "List open window titles across running apps and macOS Spaces (`action=\"list\"`), or switch to a specific window (`action=\"focus\"` with `app` and `title_contains`).",
             parameters: [
