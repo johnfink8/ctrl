@@ -157,11 +157,13 @@ public protocol DesktopEnvironment: Sendable {
     func resetCancellation() async
     func releaseHeldInput() async
     func resolveBundleID(for appName: String) async -> String?
+    func resolveAppNames(forBundleIDs bundleIDs: [String]) async -> [String]
 }
 
 public extension DesktopEnvironment {
     var hasScreenCapturePermission: Bool { false }
     func resolveBundleID(for appName: String) async -> String? { nil }
+    func resolveAppNames(forBundleIDs bundleIDs: [String]) async -> [String] { [] }
     func touchShot(id: String) async -> Bool { true }
     func resetCancellation() async {}
     func captureAppAX(appName: String?, limit: Int, filter: String?) async -> CapturedAXContext? {
@@ -272,6 +274,28 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             }
         }
         return nil
+    }
+
+    public func resolveAppNames(forBundleIDs bundleIDs: [String]) -> [String] {
+        var names = Set<String>()
+        for bid in bundleIDs {
+            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first,
+               let name = running.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                names.insert(name)
+            }
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+                let stem = url.deletingPathExtension().lastPathComponent
+                if !stem.isEmpty { names.insert(stem) }
+                if let bundle = Bundle(url: url) {
+                    for key in ["CFBundleDisplayName", "CFBundleName"] {
+                        if let val = bundle.object(forInfoDictionaryKey: key) as? String, !val.isEmpty {
+                            names.insert(val)
+                        }
+                    }
+                }
+            }
+        }
+        return names.sorted()
     }
 
     public func captureFrontmostAX(limit: Int) -> CapturedAXContext? {
@@ -2362,6 +2386,9 @@ public actor TurnCoordinator {
                     resolvedTargetBundleID = await environment.resolveBundleID(for: explicitApp)
                 }
 
+                let excludedNames = (call.name == "run_command" && !config.excludedBundleIDs.isEmpty)
+                    ? await environment.resolveAppNames(forBundleIDs: config.excludedBundleIDs)
+                    : []
                 let safetyCtx = SafetyContext(
                     toolName: call.name,
                     arguments: call.arguments,
@@ -2372,6 +2399,8 @@ public actor TurnCoordinator {
                     recentSensitiveRead: recentSensitiveRead,
                     recentObservedURLs: recentObservedURLs,
                     excludedBundleIDs: config.excludedBundleIDs,
+                    excludedAppNames: excludedNames,
+                    commandDefaultCwd: CommandRunner.defaultScratchDirectoryURL.path,
                     targetBundleID: resolvedTargetBundleID,
                     secondaryTargetElement: secondaryEl,
                     secondaryTargetBundleID: secondaryBundleID,
@@ -2724,6 +2753,11 @@ public actor TurnCoordinator {
                 ]
                 if res.stdoutTruncated { obj["stdout_truncated"] = .bool(true) }
                 if res.stderrTruncated { obj["stderr_truncated"] = .bool(true) }
+                if let sig = res.terminatedBySignal { obj["terminated_by_signal"] = .int(sig) }
+                if res.backgroundProcessesRunning {
+                    obj["background_processes_running"] = .bool(true)
+                    obj["note"] = .string("Shell exited while background process(es) remained running; stdout/stderr capture closed.")
+                }
                 if res.timedOut { obj["timed_out"] = .bool(true) }
                 if res.cancelled { obj["cancelled"] = .bool(true) }
                 if let err = res.error { obj["error"] = .string(err) }

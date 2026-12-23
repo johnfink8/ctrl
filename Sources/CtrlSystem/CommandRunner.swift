@@ -5,10 +5,12 @@ import Foundation
 public struct CommandRunResult: Codable, Equatable, Sendable {
     public var ok: Bool
     public var exitCode: Int
+    public var terminatedBySignal: Int?
     public var stdout: String
     public var stderr: String
     public var stdoutTruncated: Bool
     public var stderrTruncated: Bool
+    public var backgroundProcessesRunning: Bool
     public var timedOut: Bool
     public var cancelled: Bool
     public var durationMs: Double
@@ -18,10 +20,12 @@ public struct CommandRunResult: Codable, Equatable, Sendable {
     public init(
         ok: Bool,
         exitCode: Int,
+        terminatedBySignal: Int? = nil,
         stdout: String = "",
         stderr: String = "",
         stdoutTruncated: Bool = false,
         stderrTruncated: Bool = false,
+        backgroundProcessesRunning: Bool = false,
         timedOut: Bool = false,
         cancelled: Bool = false,
         durationMs: Double = 0,
@@ -30,10 +34,12 @@ public struct CommandRunResult: Codable, Equatable, Sendable {
     ) {
         self.ok = ok
         self.exitCode = exitCode
+        self.terminatedBySignal = terminatedBySignal
         self.stdout = stdout
         self.stderr = stderr
         self.stdoutTruncated = stdoutTruncated
         self.stderrTruncated = stderrTruncated
+        self.backgroundProcessesRunning = backgroundProcessesRunning
         self.timedOut = timedOut
         self.cancelled = cancelled
         self.durationMs = durationMs
@@ -42,23 +48,42 @@ public struct CommandRunResult: Codable, Equatable, Sendable {
     }
 }
 
-/// Executes local macOS shell commands cleanly via `/bin/zsh -c` with:
+/// Executes local macOS shell commands via `/usr/bin/sandbox-exec` + `/bin/zsh -c` with:
+/// - Allow-default Seatbelt write protection on ctrl's own state (`~/.ctrl`, `~/Library/Application Support/ctrl`,
+///   `~/Library/Preferences/com.ctrl.app.plist`) so shell commands can never plant skills or tamper with settings
+/// - Default empty scratch working directory (`/tmp/ctrl-scratch`) instead of `$HOME` to prevent accidental `rm -rf *` wipes
 /// - Enriched PATH (so GUI-launched `Ctrl.app` finds `/opt/homebrew/bin`, `~/.local/bin`, etc.)
-/// - Bounded head+tail stdout/stderr capture (never deadlocks pipes or blows LLM context)
-/// - Wall-clock timeout + Swift Task cancellation tearing down the entire child process tree via `proc_listchildpids`
-/// - Explicit failure on missing/non-directory `cwd` (never silently falls back)
+/// - Bounded head+tail stdout/stderr capture with binary-output suppression (never deadlocks pipes or balloons JSON)
+/// - Process-group (`killpg`) timeout + non-blocking Swift Task cancellation handling backgrounded children cleanly
+/// - Signal crash reporting (`terminationReason == .uncaughtSignal`)
 public enum CommandRunner {
     public static let defaultTimeoutSeconds = 30
     public static let minTimeoutSeconds = 1
     public static let maxTimeoutSeconds = 120
     public static let headBytesCap = 8_000
     public static let tailBytesCap = 4_000
+    /// Grace period to wait for stdout/stderr EOF after the shell itself exits cleanly
+    /// (prevents `foo &` background children from blocking the turn indefinitely).
+    public static let postExitPipeGraceMs = 350
+
+    public static var defaultScratchDirectoryURL: URL {
+        URL(fileURLWithPath: "/tmp/ctrl-scratch", isDirectory: true)
+    }
+
+    public static func defaultProtectedWritePaths() -> (subpaths: [String], prefixes: [String]) {
+        let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL
+        let ctrlDir = home.appendingPathComponent(".ctrl", isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
+        let appSupportDir = home.appendingPathComponent("Library/Application Support/ctrl", isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
+        let prefsPrefix = home.appendingPathComponent("Library/Preferences/com.ctrl.app.plist").resolvingSymlinksInPath().standardizedFileURL.path
+        return (subpaths: [ctrlDir, appSupportDir], prefixes: [prefsPrefix])
+    }
 
     public static func run(
         command rawCommand: String,
         cwd rawCwd: String? = nil,
         timeoutSeconds rawTimeout: Int = defaultTimeoutSeconds,
-        dryRun: Bool = false
+        dryRun: Bool = false,
+        extraProtectedSubpaths: [String] = []
     ) async -> CommandRunResult {
         let startNanos = DispatchTime.now().uptimeNanoseconds
         let command = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -81,7 +106,18 @@ public enum CommandRunner {
             }
             resolvedCwd = url.path
         } else {
-            resolvedCwd = FileManager.default.homeDirectoryForCurrentUser.path
+            let scratch = defaultScratchDirectoryURL
+            do {
+                try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+            } catch {
+                return CommandRunResult(
+                    ok: false,
+                    exitCode: -1,
+                    cwd: scratch.path,
+                    error: "Failed to prepare default scratch directory '\(scratch.path)': \(error.localizedDescription)"
+                )
+            }
+            resolvedCwd = scratch.path
         }
 
         let timeout = min(max(rawTimeout, minTimeoutSeconds), maxTimeoutSeconds)
@@ -96,9 +132,21 @@ public enum CommandRunner {
             )
         }
 
+        let sandboxExecPath = "/usr/bin/sandbox-exec"
+        guard FileManager.default.isExecutableFile(atPath: sandboxExecPath) else {
+            return CommandRunResult(
+                ok: false,
+                exitCode: -1,
+                durationMs: elapsedMs(since: startNanos),
+                cwd: resolvedCwd,
+                error: "Required macOS sandbox helper not found at \(sandboxExecPath)."
+            )
+        }
+
+        let profile = buildSeatbeltProfile(extraProtectedSubpaths: extraProtectedSubpaths)
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        proc.arguments = ["-c", command]
+        proc.executableURL = URL(fileURLWithPath: sandboxExecPath)
+        proc.arguments = ["-p", profile, "/bin/zsh", "-c", command]
         proc.currentDirectoryURL = URL(fileURLWithPath: resolvedCwd)
         proc.standardInput = FileHandle.nullDevice
         proc.environment = enrichedEnvironment()
@@ -139,11 +187,19 @@ public enum CommandRunner {
                 exitCode: -1,
                 durationMs: elapsedMs(since: startNanos),
                 cwd: resolvedCwd,
-                error: "Failed to launch /bin/zsh: \(error.localizedDescription)"
+                error: "Failed to launch sandboxed /bin/zsh: \(error.localizedDescription)"
             )
         }
 
-        // Close parent's write ends immediately so EOF arrives cleanly when child exits.
+        // Capture PID & child process group immediately while `proc` is running so `killpg` works
+        // even after the top-level shell exits while a backgrounded child is still alive (#2).
+        let childPID = proc.processIdentifier
+        let rawPGID = getpgid(childPID)
+        let ownPGID = getpgrp()
+        let isolatedPGID: pid_t? = (rawPGID > 0 && rawPGID != ownPGID) ? rawPGID : nil
+        state.recordStarted(pid: childPID, isolatedPGID: isolatedPGID)
+
+        // Close parent's write ends immediately so EOF arrives cleanly when child(ren) exit.
         try? outPipe.fileHandleForWriting.close()
         try? errPipe.fileHandleForWriting.close()
 
@@ -155,24 +211,30 @@ public enum CommandRunner {
 
         await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                state.attachContinuation(cont, ioGroup: ioGroup)
                 proc.terminationHandler = { _ in
-                    state.resumeOnce(ioGroup: ioGroup, cont: cont)
+                    state.handleProcessTerminated()
                 }
                 if !proc.isRunning {
-                    state.resumeOnce(ioGroup: ioGroup, cont: cont)
+                    state.handleProcessTerminated()
                 }
             }
         } onCancel: {
+            // Non-blocking: sends SIGTERM immediately and schedules SIGKILL off-thread so
+            // `cancelAllTurns` / `releaseHeldInput` is never stalled by 350ms (#9).
             state.markCancelledAndTerminate()
         }
 
         timeoutTask.cancel()
+        state.markRunFinished()
 
         let outRes = outBuf.render()
         let errRes = errBuf.render()
         let timedOut = state.wasTimedOut
         let cancelled = state.wasCancelled
+        let bgRunning = state.hasBackgroundProcessesRunning
         let exitCode = Int(proc.terminationStatus)
+        let crashedSignal: Int? = (proc.terminationReason == .uncaughtSignal) ? exitCode : nil
         let duration = elapsedMs(since: startNanos)
 
         let errorMsg: String?
@@ -180,6 +242,8 @@ public enum CommandRunner {
             errorMsg = "Command cancelled."
         } else if timedOut {
             errorMsg = "Command timed out after \(timeout)s."
+        } else if let sig = crashedSignal {
+            errorMsg = "Command terminated by signal \(sig)."
         } else if exitCode != 0 {
             errorMsg = "Command exited with status \(exitCode)."
         } else {
@@ -187,18 +251,70 @@ public enum CommandRunner {
         }
 
         return CommandRunResult(
-            ok: exitCode == 0 && !timedOut && !cancelled,
+            ok: exitCode == 0 && crashedSignal == nil && !timedOut && !cancelled,
             exitCode: exitCode,
+            terminatedBySignal: crashedSignal,
             stdout: outRes.text,
             stderr: errRes.text,
             stdoutTruncated: outRes.truncated,
             stderrTruncated: errRes.truncated,
+            backgroundProcessesRunning: bgRunning,
             timedOut: timedOut,
             cancelled: cancelled,
             durationMs: duration,
             cwd: resolvedCwd,
             error: errorMsg
         )
+    }
+
+    /// Builds an allow-default Seatbelt profile denying writes to ctrl's own config, skills, and DB paths.
+    public static func buildSeatbeltProfile(extraProtectedSubpaths: [String] = []) -> String {
+        let defaults = defaultProtectedWritePaths()
+        var clauses: [String] = []
+        var seenSubpaths = Set<String>()
+        for raw in defaults.subpaths + extraProtectedSubpaths {
+            let resolved = resolveKernelPath(raw)
+            guard !resolved.isEmpty, seenSubpaths.insert(resolved).inserted else { continue }
+            clauses.append("(subpath \"\(escapeSBPL(resolved))\")")
+        }
+        for rawPrefix in defaults.prefixes {
+            let resolved = resolveKernelPath(rawPrefix)
+            guard !resolved.isEmpty else { continue }
+            clauses.append("(prefix \"\(escapeSBPL(resolved))\")")
+        }
+        return "(version 1)\n(allow default)\n(deny file-write* \(clauses.joined(separator: " ")))"
+    }
+
+    /// Resolves the TRUE kernel path using Darwin `realpath` (unlike `URL.resolvingSymlinksInPath()`,
+    /// which strips `/private` back off `/private/var` and `/private/tmp` and breaks macOS Seatbelt rules).
+    /// For paths that don't exist yet, resolves the nearest existing ancestor and re-appends the tail.
+    private static func resolveKernelPath(_ raw: String) -> String {
+        let std = URL(fileURLWithPath: raw).standardizedFileURL
+        if let cPath = Darwin.realpath(std.path, nil) {
+            defer { Darwin.free(cPath) }
+            return String(cString: cPath)
+        }
+        var probe = std
+        var tail: [String] = []
+        while probe.path != "/" {
+            tail.append(probe.lastPathComponent)
+            probe = probe.deletingLastPathComponent()
+            if let cPath = Darwin.realpath(probe.path, nil) {
+                defer { Darwin.free(cPath) }
+                var base = URL(fileURLWithPath: String(cString: cPath))
+                for comp in tail.reversed() {
+                    base.appendPathComponent(comp)
+                }
+                return base.path
+            }
+        }
+        return std.path
+    }
+
+    private static func escapeSBPL(_ path: String) -> String {
+        path
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
     /// Builds an environment inheriting the current process env with standard Homebrew/user CLI paths ensured.
@@ -244,12 +360,46 @@ public enum CommandRunner {
         try? handle.close()
     }
 
-    /// Recursively terminates a subprocess and all its descendants via `proc_listchildpids`.
-    /// Note: on macOS Darwin, `proc_listchildpids` returns the NUMBER of PIDs (NOT bytes!).
-    fileprivate static func terminateProcessTree(rootPID: pid_t) {
+    /// Non-blocking termination of the child process group (via `killpg`) plus any descendants via `proc_listchildpids`.
+    /// Sends `SIGTERM` immediately on the caller thread and runs the 0.35 s grace + `SIGKILL` escalation
+    /// asynchronously on a background queue so `onCancel` never stalls `cancelAllTurns` (#2, #9).
+    fileprivate static func terminateProcessGroupAsync(rootPID: pid_t, isolatedPGID: pid_t?) {
         guard rootPID > 0 else { return }
+        let descendants = collectDescendants(of: rootPID)
+        let targets = descendants + [rootPID]
+
+        if let pgid = isolatedPGID, pgid > 0 {
+            _ = Darwin.killpg(pgid, SIGTERM)
+        }
+        for pid in targets {
+            _ = Darwin.kill(pid, SIGTERM)
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let deadline = Date().addingTimeInterval(0.35)
+            while Date() < deadline {
+                let pgidAlive = isolatedPGID.map { Darwin.killpg($0, 0) == 0 } ?? false
+                let anyTargetAlive = targets.contains { Darwin.kill($0, 0) == 0 }
+                if !pgidAlive && !anyTargetAlive {
+                    return
+                }
+                usleep(20_000)
+            }
+            if let pgid = isolatedPGID, pgid > 0 {
+                _ = Darwin.killpg(pgid, SIGKILL)
+            }
+            // Re-walk once in case a child spawned another process before SIGTERM landed.
+            let finalTargets = Set(targets + collectDescendants(of: rootPID))
+            for pid in finalTargets where Darwin.kill(pid, 0) == 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    /// Note: on macOS Darwin, `proc_listchildpids` returns the NUMBER of PIDs (NOT bytes!).
+    private static func collectDescendants(of rootPID: pid_t) -> [pid_t] {
         var visited = Set<pid_t>()
-        func collectDescendants(of pid: pid_t) -> [pid_t] {
+        func walk(_ pid: pid_t) -> [pid_t] {
             guard visited.insert(pid).inserted else { return [] }
             var buf = [pid_t](repeating: 0, count: 128)
             let returned = proc_listchildpids(pid, &buf, Int32(buf.count * MemoryLayout<pid_t>.size))
@@ -257,26 +407,12 @@ public enum CommandRunner {
             let count = min(Int(returned), buf.count)
             var all: [pid_t] = []
             for child in buf.prefix(count) where child > 0 && child != pid {
-                all.append(contentsOf: collectDescendants(of: child))
+                all.append(contentsOf: walk(child))
                 all.append(child)
             }
             return all
         }
-        // Kill deepest descendants FIRST so children cannot be reparented to launchd before signaling.
-        let targets = collectDescendants(of: rootPID) + [rootPID]
-        for pid in targets {
-            _ = Darwin.kill(pid, SIGTERM)
-        }
-        let deadline = Date().addingTimeInterval(0.35)
-        while Date() < deadline {
-            if targets.allSatisfy({ Darwin.kill($0, 0) != 0 }) {
-                return
-            }
-            usleep(20_000)
-        }
-        for pid in targets where Darwin.kill(pid, 0) == 0 {
-            _ = Darwin.kill(pid, SIGKILL)
-        }
+        return walk(rootPID)
     }
 
     private static func elapsedMs(since startNanos: UInt64) -> Double {
@@ -287,9 +423,16 @@ public enum CommandRunner {
 private final class ProcessRunState: @unchecked Sendable {
     private let lock = NSLock()
     private let process: Process
+    private var rootPID: pid_t = 0
+    private var isolatedPGID: pid_t? = nil
     private var timedOut = false
     private var cancelled = false
+    private var runFinished = false
+    private var processExited = false
+    private var backgroundProcessesRunning = false
     private var resumed = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var ioGroup: DispatchGroup?
 
     init(process: Process) {
         self.process = process
@@ -307,58 +450,129 @@ private final class ProcessRunState: @unchecked Sendable {
         return cancelled
     }
 
+    var hasBackgroundProcessesRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return backgroundProcessesRunning
+    }
+
+    func recordStarted(pid: pid_t, isolatedPGID: pid_t?) {
+        lock.lock()
+        self.rootPID = pid
+        self.isolatedPGID = isolatedPGID
+        lock.unlock()
+    }
+
+    func attachContinuation(_ cont: CheckedContinuation<Void, Never>, ioGroup: DispatchGroup) {
+        lock.lock()
+        self.continuation = cont
+        self.ioGroup = ioGroup
+        let alreadyExited = processExited
+        lock.unlock()
+        if alreadyExited {
+            beginPostExitDrain()
+        }
+    }
+
+    func markRunFinished() {
+        lock.lock()
+        runFinished = true
+        lock.unlock()
+    }
+
+    func handleProcessTerminated() {
+        lock.lock()
+        if processExited {
+            lock.unlock()
+            return
+        }
+        processExited = true
+        let hasCont = continuation != nil
+        lock.unlock()
+        if hasCont {
+            beginPostExitDrain()
+        }
+    }
+
     func markTimedOutAndTerminate() {
         let pid: pid_t
+        let pgid: pid_t?
         lock.lock()
-        if !process.isRunning {
+        if runFinished || resumed {
             lock.unlock()
             return
         }
         timedOut = true
-        pid = process.processIdentifier
+        pid = rootPID
+        pgid = isolatedPGID
         lock.unlock()
-        CommandRunner.terminateProcessTree(rootPID: pid)
+        CommandRunner.terminateProcessGroupAsync(rootPID: pid, isolatedPGID: pgid)
+        scheduleAbortFallbackResume()
     }
 
     func markCancelledAndTerminate() {
         let pid: pid_t
+        let pgid: pid_t?
         lock.lock()
-        if !process.isRunning {
+        if runFinished || resumed {
             lock.unlock()
             return
         }
         cancelled = true
-        pid = process.processIdentifier
+        pid = rootPID
+        pgid = isolatedPGID
         lock.unlock()
-        CommandRunner.terminateProcessTree(rootPID: pid)
+        CommandRunner.terminateProcessGroupAsync(rootPID: pid, isolatedPGID: pgid)
+        scheduleAbortFallbackResume()
     }
 
-    func resumeOnce(ioGroup: DispatchGroup, cont: CheckedContinuation<Void, Never>) {
+    private func beginPostExitDrain() {
         lock.lock()
-        guard !resumed else {
+        guard let group = ioGroup else {
+            lock.unlock()
+            return
+        }
+        let wasAborted = timedOut || cancelled
+        lock.unlock()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let waitMs = wasAborted ? 500 : CommandRunner.postExitPipeGraceMs
+            let waitRes = group.wait(timeout: .now() + .milliseconds(waitMs))
+            guard let self else { return }
+            if waitRes == .timedOut && !wasAborted {
+                self.lock.lock()
+                if !self.timedOut && !self.cancelled {
+                    self.backgroundProcessesRunning = true
+                }
+                self.lock.unlock()
+            }
+            self.resumeContinuationOnce()
+        }
+    }
+
+    private func scheduleAbortFallbackResume() {
+        // Even if the shell exited earlier and a background child held stdout open, guarantee
+        // timeout/cancel resumes within 0.55 s once killpg has fired (#2).
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(550)) { [weak self] in
+            self?.resumeContinuationOnce()
+        }
+    }
+
+    private func resumeContinuationOnce() {
+        lock.lock()
+        guard !resumed, let cont = continuation else {
             lock.unlock()
             return
         }
         resumed = true
-        let wasAborted = timedOut || cancelled
+        continuation = nil
         lock.unlock()
-
-        if wasAborted {
-            // Bound pipe drain to 0.5 s after forced kill so a detached grandchild holding an fd open can never wedge cancellation.
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = ioGroup.wait(timeout: .now() + .milliseconds(500))
-                cont.resume()
-            }
-        } else {
-            ioGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-                cont.resume()
-            }
-        }
+        cont.resume()
     }
 }
 
-/// Bounded head + tail byte collector so giant stdout/stderr streams never blow memory or context,
-/// while preserving both the opening lines and the final error lines.
+/// Bounded head + tail byte collector with binary-output suppression so giant or binary stdout/stderr
+/// streams never blow memory, deadlock pipes, or balloon JSON output (#9).
 private final class BoundedStreamCollector: @unchecked Sendable {
     private let lock = NSLock()
     private let headCap: Int
@@ -405,6 +619,12 @@ private final class BoundedStreamCollector: @unchecked Sendable {
     func render() -> (text: String, truncated: Bool) {
         lock.lock()
         defer { lock.unlock() }
+        guard totalBytes > 0 else { return ("", false) }
+
+        if Self.looksBinary(head) || Self.looksBinary(tail) {
+            return ("[Binary output suppressed: \(totalBytes) bytes]", true)
+        }
+
         if totalBytes <= headCap + tailCap {
             var combined = head
             combined.append(tail)
@@ -414,5 +634,20 @@ private final class BoundedStreamCollector: @unchecked Sendable {
         let headStr = String(decoding: head, as: UTF8.self)
         let tailStr = String(decoding: tail, as: UTF8.self)
         return ("\(headStr)\n...[truncated \(omitted) bytes]...\n\(tailStr)", true)
+    }
+
+    /// Detects NUL bytes or high ratio (>20%) of non-printable control bytes so binary output
+    /// never expands 6x into `\u0000` JSON escapes.
+    private static func looksBinary(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        let sample = data.prefix(4096)
+        var controlCount = 0
+        for b in sample {
+            if b == 0 { return true }
+            if b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D && b != 0x1B {
+                controlCount += 1
+            }
+        }
+        return Double(controlCount) / Double(sample.count) > 0.20
     }
 }

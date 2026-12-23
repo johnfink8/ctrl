@@ -41,6 +41,8 @@ final class AppController {
     var isLivePaused: Bool = false
     /// H8: Ref-counted active turns so overlapping/queued turns never drop takeover protection early.
     private var activeTurnCount: Int = 0
+    /// Currently executing tool name (so non-GUI `run_command` isn't killed by ordinary mouse/keyboard use).
+    private var activeToolName: String? = nil
     var isTurnRunning: Bool { activeTurnCount > 0 }
     var isCapturingVoice: Bool { pttActive || liveSessionStarted }
     var hotkeysActive: Bool = false
@@ -551,6 +553,7 @@ final class AppController {
 
         Task {
             defer {
+                self.activeToolName = nil
                 self.activeTurnCount = max(0, self.activeTurnCount - 1)
                 self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening || self.speaker.isSpeaking)
                 self.flushQueuedUtterancesIfReady()
@@ -567,9 +570,10 @@ final class AppController {
                             // Final output is structured JSON validated before display/speech; never render raw deltas.
                             break
                         case .toolStarted(let name, _):
+                            self.activeToolName = name
                             self.setHUD(.acting(status: Self.friendlyToolStatus(name)))
                         case .toolFinished(_, _, _):
-                            break
+                            self.activeToolName = nil
                         case .status(let s):
                             self.setHUD(.acting(status: s))
                         case .reasoning(let s):
@@ -1583,7 +1587,9 @@ final class AppController {
     private func wireInputMonitor() {
         inputMonitor.agentBusy = { [weak self] in
             guard let self else { return false }
-            return MainActor.assumeIsolated { self.isTurnRunning }
+            // #8: Ordinary mouse/keyboard activity shouldn't kill a non-GUI `run_command` execution;
+            // Esc Esc, voice "stop", and Stop Current Task still cancel immediately.
+            return MainActor.assumeIsolated { self.isTurnRunning && self.activeToolName != "run_command" }
         }
         inputMonitor.onPTTBeginPreCapture = { [weak self] in
             Task { @MainActor [weak self] in self?.handlePTTBeginPreCapture() }

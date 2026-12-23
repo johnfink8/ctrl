@@ -250,7 +250,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "run_command",
-            description: "Execute a quick local macOS shell command directly via `/bin/zsh -c` (e.g. `git status`, `git log`, `ls`, `rg`, `swift test`, scripts, or CLI tools) and return its exit code, stdout, and stderr. Prefer `run_command` over typing into Terminal/Ghostty whenever you need CLI execution or output. NEVER use `run_command` to launch/focus macOS apps (`open -a ...`) or open web links (`open https://...`) — ALWAYS use `open_app` and `open_url`. NEVER use `sleep` inside `run_command` to poll or wait for another app, review, or long-running task — check once immediately and report if it is still running.",
+            description: "Execute a quick, lightweight local macOS shell check via `/bin/zsh -c` (e.g. `git status`, checking if a file exists, listing a directory) or a specific command the user explicitly asked to run, returning its exit code, stdout, and stderr. You are a macOS desktop operator — NOT a general-purpose AI coding tool — so do NOT run general-purpose dev/build/test/code-editing commands on your own. Always pass `cwd` when targeting a repo (defaults to an empty scratch dir `/tmp/ctrl-scratch`). NEVER use `run_command` to launch apps (`open -a`), open URLs (`open http...`), or `sleep`-poll waiting for another app or review.",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -260,7 +260,7 @@ public enum ToolRegistry {
                     ],
                     "cwd": [
                         "type": "string",
-                        "description": "Optional working directory (supports `~`, e.g. \"~/projects/ctrl\"). Defaults to home directory.",
+                        "description": "Optional working directory (supports `~`, e.g. \"~/projects/ctrl\"). Defaults to an empty scratch folder `/tmp/ctrl-scratch`.",
                     ],
                     "timeout_seconds": [
                         "type": "integer",
