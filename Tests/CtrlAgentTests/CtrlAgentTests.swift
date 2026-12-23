@@ -118,7 +118,7 @@ struct CtrlAgentTests {
         let initial = store.load()
         #expect(initial.pushToTalkTrigger == .controlKey)
         #expect(initial.coordinateSpace == .norm1000)
-        #expect(initial.thinkingMode == .escalate)
+        #expect(initial.thinkingMode == .on)
 
         try store.update { $0.pushToTalkTrigger = .rightControl; $0.liveVADEnabled = true }
         let reloaded = store.load()
@@ -492,7 +492,7 @@ struct CtrlAgentTests {
             ChatResponse(content: "Ghostty is already open.", finishReason: "stop"),
         ])
         let env1 = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Finder", bundleID: "com.apple.finder", elements: []))
-        let coord1 = try TurnCoordinator(inference: mockRecover, environment: env1, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        let coord1 = try TurnCoordinator(inference: mockRecover, environment: env1, store: try CtrlStore(path: ":memory:"), config: CtrlConfig(thinkingMode: .off), systemPrompt: "System.")
         let recovered = await coord1.runTurn(userText: "Open Ghostty")
         #expect(recovered.status == .completed)
         #expect(recovered.answerText == "Ghostty is already open.")
@@ -505,7 +505,7 @@ struct CtrlAgentTests {
             Array(repeating: ChatResponse(content: "", toolCalls: [repeatCall], finishReason: "tool_calls"), count: 6)
         )
         let env2 = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Finder", bundleID: "com.apple.finder", elements: []))
-        let coord2 = try TurnCoordinator(inference: mockStillStuck, environment: env2, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        let coord2 = try TurnCoordinator(inference: mockStillStuck, environment: env2, store: try CtrlStore(path: ":memory:"), config: CtrlConfig(thinkingMode: .off), systemPrompt: "System.")
         let aborted = await coord2.runTurn(userText: "Open Ghostty")
         #expect(aborted.status == .stuckAborted)
         #expect(aborted.error?.contains("stuck loop") == true)

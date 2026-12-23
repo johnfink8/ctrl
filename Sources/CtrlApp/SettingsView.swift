@@ -136,9 +136,9 @@ private struct ServerSettingsPane: View {
                     get: { controller.config.thinkingMode },
                     set: { m in controller.applyConfig { $0.thinkingMode = m } }
                 )) {
-                    Text("Escalate on complex / stuck (Recommended)").tag(ThinkingMode.escalate)
+                    Text("Always On (Recommended)").tag(ThinkingMode.on)
+                    Text("Escalate on complex / stuck").tag(ThinkingMode.escalate)
                     Text("Off (Fastest)").tag(ThinkingMode.off)
-                    Text("Always On").tag(ThinkingMode.on)
                 }
 
                 Picker("Visual Coordinates", selection: Binding(
