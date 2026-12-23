@@ -1,4 +1,4 @@
-Compact and reflect on the conversation above. Return ONLY a single valid JSON object (no markdown fences, no commentary) matching this exact schema:
+Compact and reflect on the conversation above. Override the normal `speak`/`print` output schema for this reflection turn and return ONLY a single valid JSON object (no markdown fences, no commentary) matching this exact schema:
 
 {
   "thread_summary": "Concise continuity summary of active goals, key facts, decisions, and open items to preserve across turns.",

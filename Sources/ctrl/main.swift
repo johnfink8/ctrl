@@ -108,11 +108,15 @@ struct CtrlCLI {
         - Primary repo: ~/projects/ctrl
         - Inference server: infer (192.168.1.31:8080/v1) running sfnx with qwen4-35b-a3b
         """
-        let sysMsg = ChatMessage.system(systemPrompt + "\n\n" + sessionProfile)
+        let sysMsg = ThreadSession(
+            systemPrompt: systemPrompt,
+            profileText: sessionProfile,
+            ttsEnabled: config.ttsEnabled
+        ).systemMessage
         let opts = ChatRequestOptions(model: modelID, enableThinking: thinking, maxTokens: 64, temperature: 0.0, timeoutSeconds: 20)
 
         print("\n=== Live Prefix KV-Cache Probe (model=\(modelID), enable_thinking=\(thinking)) ===")
-        let turn1Messages: [ChatMessage] = [sysMsg, .userText(ThreadSession.warmupPrompt)]
+        let turn1Messages: [ChatMessage] = [sysMsg, .userText(ThreadSession.warmupPrompt(ttsEnabled: config.ttsEnabled))]
         let r1 = try await client.chat(messages: turn1Messages, tools: probeTools, options: opts)
         printTurn("Turn 1 (cold root)", r1)
 

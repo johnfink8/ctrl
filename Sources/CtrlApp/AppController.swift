@@ -102,7 +102,6 @@ final class AppController {
     private var pttActive = false
     private var liveSessionStarted = false
     private var liveHasTranscript = false
-    private var turnSpeechState: [UUID: (buffer: SentenceStreamBuffer, spokeAny: Bool)] = [:]
 
     // Panel visibility hooks wired by CtrlAppDelegate
     var onHUDStateChanged: ((HUDState) -> Void)?
@@ -199,6 +198,7 @@ final class AppController {
         let oldMic = config.microphoneDeviceID
         let oldTrigger = config.pushToTalkTrigger
         let oldLocale = config.sttLocaleIdentifier
+        let oldTTSEnabled = config.ttsEnabled
         mutate(&config)
         do {
             try configStore.save(config)
@@ -240,9 +240,12 @@ final class AppController {
             Task { await discoverAndWarmUp() }
         } else if let coord = coordinator {
             let latest = config
-            Task { await coord.updateConfig(latest) }
-            if oldModel != config.modelID {
-                Task { await resetThreadAndWarmUp() }
+            let needsThreadReset = (oldModel != config.modelID) || (oldTTSEnabled != config.ttsEnabled)
+            Task {
+                await coord.updateConfig(latest)
+                if needsThreadReset {
+                    await resetThreadAndWarmUp()
+                }
             }
         }
 
@@ -409,9 +412,7 @@ final class AppController {
         setHUD(.acting(status: text))
 
         Task {
-            self.turnSpeechState[turnID] = (SentenceStreamBuffer(), false)
             defer {
-                self.turnSpeechState.removeValue(forKey: turnID)
                 self.activeTurnCount = max(0, self.activeTurnCount - 1)
                 self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening || self.speaker.isSpeaking)
                 self.flushQueuedUtterancesIfReady()
@@ -423,30 +424,9 @@ final class AppController {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         switch event {
-                        case .textDelta(let delta):
-                            let showPanel = !self.config.ttsEnabled || self.config.showAnswerPanelWithTTS
-                            if showPanel {
-                                self.answerDeck.appendStreamDelta(turnID: turnID, prompt: text, delta: delta)
-                            }
-                            if self.config.ttsEnabled, var st = self.turnSpeechState[turnID] {
-                                let sentences = st.buffer.append(delta)
-                                for sentence in sentences {
-                                    st.spokeAny = true
-                                    self.speaker.speakSentence(sentence, config: self.config)
-                                }
-                                self.turnSpeechState[turnID] = st
-                            }
-                            // Clear "Reasoning…" / "Acting…" as soon as real reply text starts streaming
-                            // so the inline status strip doesn't steal height and jump when the turn finishes.
-                            if self.answerDeck.isVisible || self.config.ttsEnabled {
-                                switch self.hudState {
-                                case .thinking, .acting:
-                                    self.hudState = .idle
-                                default:
-                                    break
-                                }
-                            }
-                            self.notifyHUDUpdated()
+                        case .textDelta:
+                            // Final output is structured JSON validated before display/speech; never render raw deltas.
+                            break
                         case .toolStarted(let name, _):
                             self.setHUD(.acting(status: Self.friendlyToolStatus(name)))
                         case .toolFinished(_, _, _):
@@ -465,37 +445,44 @@ final class AppController {
 
             switch result.status {
             case .completed:
-                if !result.answerText.isEmpty {
-                    let showPanel = !self.config.ttsEnabled || self.config.showAnswerPanelWithTTS
-                    if showPanel {
-                        self.answerDeck.finishTurn(turnID: turnID, prompt: text, finalText: result.answerText)
-                        self.ensureAnswerExpiryTimer()
-                    }
-                    if self.config.ttsEnabled {
-                        var st = self.turnSpeechState[turnID] ?? (SentenceStreamBuffer(), false)
-                        let tail = st.buffer.flushRemaining()
-                        if !tail.isEmpty {
-                            for sentence in tail {
-                                st.spokeAny = true
-                                self.speaker.speakSentence(sentence, config: self.config)
-                            }
-                        } else if !st.spokeAny {
-                            let cleaned = SpeechTextSanitizer.cleanForSpeech(result.answerText)
-                            if !cleaned.isEmpty {
-                                self.speaker.speakSentence(cleaned, config: self.config)
-                            }
+                let showPanel = !self.config.ttsEnabled || self.config.showAnswerPanelWithTTS
+                let willPrint = showPanel && !result.printText.isEmpty
+                let willSpeak = self.config.ttsEnabled && !result.speakText.isEmpty
+
+                if willPrint {
+                    self.answerDeck.finishTurn(turnID: turnID, prompt: text, finalText: result.printText)
+                    self.ensureAnswerExpiryTimer()
+                } else {
+                    self.answerDeck.stopStreaming(turnID: turnID)
+                    self.ensureAnswerExpiryTimer()
+                }
+
+                if willSpeak {
+                    var sentenceBuf = SentenceStreamBuffer()
+                    var sentences = sentenceBuf.append(result.speakText)
+                    sentences.append(contentsOf: sentenceBuf.flushRemaining())
+                    if sentences.isEmpty {
+                        let cleaned = SpeechTextSanitizer.cleanForSpeech(result.speakText)
+                        if !cleaned.isEmpty {
+                            sentences = [cleaned]
                         }
-                        self.turnSpeechState[turnID] = st
                     }
+                    for sentence in sentences {
+                        self.speaker.speakSentence(sentence, config: self.config)
+                    }
+                }
+
+                if !result.answerText.isEmpty {
                     do {
                         try self.replyLog.append(prompt: text, reply: result.answerText)
                     } catch {
                         CtrlLogger.shared.error("replies", "Failed to append reply log: \(error)")
                     }
+                }
+
+                if willPrint || willSpeak {
                     self.setHUD(.idle)
                 } else {
-                    self.answerDeck.stopStreaming(turnID: turnID)
-                    self.ensureAnswerExpiryTimer()
                     self.setHUD(.acting(status: "Done"))
                     self.scheduleAutoDismiss(after: 1.0)
                 }

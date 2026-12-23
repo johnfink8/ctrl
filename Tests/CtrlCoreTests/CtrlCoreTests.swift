@@ -786,4 +786,93 @@ struct CtrlCoreTests {
         let flushed = buf.flushRemaining()
         #expect(flushed == ["Next sentence"])
     }
+
+    // MARK: - StructuredReply JSON Contract
+
+    @Test("StructuredReply parses valid speak/print JSON when TTS is on and print-only JSON when TTS is off")
+    func structuredReplyValidCases() throws {
+        let onBoth = try StructuredReply.parse("{\"speak\": \"Done, sent it.\", \"print\": \"1. First\\n2. Second\"}", ttsEnabled: true)
+        #expect(onBoth.speak == "Done, sent it.")
+        #expect(onBoth.print == "1. First\n2. Second")
+        #expect(onBoth.combinedDisplayText == "Done, sent it.\n\n1. First\n2. Second")
+
+        let onSpeakOnly = try StructuredReply.parse("{\"speak\":\"All set.\",\"print\":\"\"}", ttsEnabled: true)
+        #expect(onSpeakOnly.speak == "All set.")
+        #expect(onSpeakOnly.print == "")
+        #expect(onSpeakOnly.combinedDisplayText == "All set.")
+
+        let onSilent = try StructuredReply.parse("{\"speak\":\"\",\"print\":\"\"}", ttsEnabled: true)
+        #expect(onSilent.speak == "")
+        #expect(onSilent.print == "")
+        #expect(onSilent.combinedDisplayText == "")
+
+        let offPrint = try StructuredReply.parse("{\"print\": \"Found 3 matches.\"}", ttsEnabled: false)
+        #expect(offPrint.speak == "")
+        #expect(offPrint.print == "Found 3 matches.")
+        #expect(offPrint.combinedDisplayText == "Found 3 matches.")
+
+        let offSilent = try StructuredReply.parse("{\"print\":\"\"}", ttsEnabled: false)
+        #expect(offSilent.speak == "")
+        #expect(offSilent.print == "")
+    }
+
+    @Test("StructuredReply refuses speak when TTS is off, plus fences, plain text, missing keys, extra keys, and bad types")
+    func structuredReplyRejections() {
+        // Speech OFF forbids ANY "speak" key (even empty)
+        #expect(throws: StructuredReplyError.speakForbiddenWhenSpeechOff) {
+            _ = try StructuredReply.parse("{\"speak\": \"Hello\", \"print\": \"Hello\"}", ttsEnabled: false)
+        }
+        #expect(throws: StructuredReplyError.speakForbiddenWhenSpeechOff) {
+            _ = try StructuredReply.parse("{\"speak\": \"\", \"print\": \"Hello\"}", ttsEnabled: false)
+        }
+        let offMsg = StructuredReplyError.speakForbiddenWhenSpeechOff.correctionPrompt(ttsEnabled: false)
+        #expect(offMsg.contains("speech output is currently OFF"))
+        #expect(offMsg.contains("{\"print\": \"...\"}"))
+
+        // Markdown fences refused
+        #expect(throws: StructuredReplyError.markdownFenced) {
+            _ = try StructuredReply.parse("```json\n{\"speak\":\"Hi\",\"print\":\"\"}\n```", ttsEnabled: true)
+        }
+
+        // Plain text / non-object refused
+        #expect(throws: StructuredReplyError.self) {
+            _ = try StructuredReply.parse("Done.", ttsEnabled: true)
+        }
+        #expect(throws: StructuredReplyError.self) {
+            _ = try StructuredReply.parse("Here you go: {\"speak\":\"Hi\",\"print\":\"\"}", ttsEnabled: true)
+        }
+        #expect(throws: StructuredReplyError.self) {
+            _ = try StructuredReply.parse("[\"speak\", \"print\"]", ttsEnabled: true)
+        }
+        #expect(throws: StructuredReplyError.self) {
+            _ = try StructuredReply.parse("   ", ttsEnabled: false)
+        }
+
+        // Missing required keys
+        #expect(throws: StructuredReplyError.missingRequiredField("speak")) {
+            _ = try StructuredReply.parse("{\"print\": \"Hello\"}", ttsEnabled: true)
+        }
+        #expect(throws: StructuredReplyError.missingRequiredField("print")) {
+            _ = try StructuredReply.parse("{\"speak\": \"Hello\"}", ttsEnabled: true)
+        }
+        #expect(throws: StructuredReplyError.missingRequiredField("print")) {
+            _ = try StructuredReply.parse("{}", ttsEnabled: false)
+        }
+
+        // Unknown keys
+        #expect(throws: StructuredReplyError.unknownKeys(["extra"])) {
+            _ = try StructuredReply.parse("{\"speak\":\"\",\"print\":\"\",\"extra\":\"nope\"}", ttsEnabled: true)
+        }
+
+        // Invalid field types (null, number, bool, array)
+        #expect(throws: StructuredReplyError.invalidFieldType(key: "speak")) {
+            _ = try StructuredReply.parse("{\"speak\": null, \"print\": \"\"}", ttsEnabled: true)
+        }
+        #expect(throws: StructuredReplyError.invalidFieldType(key: "print")) {
+            _ = try StructuredReply.parse("{\"print\": 42}", ttsEnabled: false)
+        }
+        #expect(throws: StructuredReplyError.invalidFieldType(key: "print")) {
+            _ = try StructuredReply.parse("{\"print\": [\"a\"]}", ttsEnabled: false)
+        }
+    }
 }

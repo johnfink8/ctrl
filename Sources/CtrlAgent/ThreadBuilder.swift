@@ -48,7 +48,9 @@ public struct DesktopObservation: Sendable {
 /// 4. Remembered user rules are sanitized (single-line, stripped headings/newlines) and delimited.
 public struct ThreadSession: Sendable {
     public let id: String
-    /// Frozen Zone 0 (system.md) + Zone 1 (profile, system inventory, global rules).
+    /// Whether spoken output (TTS) is enabled for this frozen Zone 1 session.
+    public let ttsEnabled: Bool
+    /// Frozen Zone 0 (system.md) + Zone 1 (output mode, profile, system inventory, global rules).
     public let systemMessage: ChatMessage
     /// Strictly append-only Zone 2 messages (starts with optional real-root warm-up exchange).
     public private(set) var messages: [ChatMessage] = []
@@ -65,10 +67,12 @@ public struct ThreadSession: Sendable {
         systemPrompt: String,
         profileText: String = "",
         inventory: SystemInventory? = nil,
-        globalRules: [String] = []
+        globalRules: [String] = [],
+        ttsEnabled: Bool = true
     ) {
         self.id = id
-        var zone1Parts: [String] = [systemPrompt]
+        self.ttsEnabled = ttsEnabled
+        var zone1Parts: [String] = [systemPrompt, Self.outputModePromptBlock(ttsEnabled: ttsEnabled)]
 
         let trimmedProfile = profileText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedProfile.isEmpty {
@@ -108,21 +112,58 @@ public struct ThreadSession: Sendable {
         [systemMessage] + messages
     }
 
+    public static func outputModePromptBlock(ttsEnabled: Bool) -> String {
+        if ttsEnabled {
+            return """
+            ## Output Mode
+            - Speech output is **ON**.
+            - Every final non-tool reply MUST be a single raw JSON object with **both** string keys: `{"speak": "...", "print": "..."}`.
+            - No markdown code fences, no prose before or after the JSON object, and no extra keys.
+            - `speak`: spoken aloud via TTS. Keep it brief, natural, and conversational (1–2 short sentences). Never put markdown, code, URLs, file paths, or bullet lists in `speak`. Use `""` when nothing needs to be spoken.
+            - `print`: shown in the floating visual panel. Use `print` only for visual details that are easier to read than hear (lists, code, exact paths, URLs, tables, multi-line summaries). Leave `print` as `""` when `speak` alone is sufficient so you do not clutter the screen.
+            - After completing a routine UI action that needs no confirmation, return `{"speak": "", "print": ""}`.
+            """
+        } else {
+            return """
+            ## Output Mode
+            - Speech output is **OFF** (text-only floating panel).
+            - Every final non-tool reply MUST be a single raw JSON object with ONLY the `"print"` string key: `{"print": "..."}`.
+            - **Do NOT include a `"speak"` key** (not even `""`) — any `"speak"` key will be refused.
+            - No markdown code fences, no prose before or after the JSON object, and no extra keys.
+            - `print`: concise reply shown in the floating panel. After completing a routine UI action, return `{"print": ""}` unless answering a question, summarizing requested info, or reporting a blocker.
+            """
+        }
+    }
+
+    public static func silentSeedReply(ttsEnabled: Bool) -> String {
+        ttsEnabled ? "{\"speak\":\"\",\"print\":\"\"}" : "{\"print\":\"\"}"
+    }
+
+    public static func warmupPrompt(ttsEnabled: Bool) -> String {
+        "Session started. Reply with \(silentSeedReply(ttsEnabled: ttsEnabled))."
+    }
+
+    public var warmupPrompt: String {
+        Self.warmupPrompt(ttsEnabled: ttsEnabled)
+    }
+
+    public var silentSeedReply: String {
+        Self.silentSeedReply(ttsEnabled: ttsEnabled)
+    }
+
     public mutating func appendWarmupExchange(replyText: String) {
-        messages.append(.userText(Self.warmupPrompt))
+        messages.append(.userText(warmupPrompt))
         messages.append(.assistant(content: replyText, toolCalls: []))
     }
 
     public mutating func appendCompactionSeed(summary: String, replyText: String) {
         let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         let seedPrompt = trimmed.isEmpty
-            ? Self.warmupPrompt
-            : "Context compacted. Continuity summary from earlier in this session:\n\(trimmed)\n\nReply with OK."
+            ? warmupPrompt
+            : "Context compacted. Continuity summary from earlier in this session:\n\(trimmed)\n\nReply with \(silentSeedReply)."
         messages.append(.userText(seedPrompt))
         messages.append(.assistant(content: replyText, toolCalls: []))
     }
-
-    public static let warmupPrompt = "Session started. Reply with OK."
 
     public var screenshotCount: Int {
         attachedShots.count
@@ -233,6 +274,14 @@ public struct ThreadSession: Sendable {
     public mutating func appendVisionObservation(shotID: String, jpeg: Data, caption: String) -> ChatMessage {
         let msg = ChatMessage.user([.text(caption), .imageJPEG(jpeg)])
         attachedShots.append((messages.count, shotID))
+        messages.append(msg)
+        return msg
+    }
+
+    /// Appends a harness refusal / format-correction message as a user turn so Zone 2 stays append-only.
+    @discardableResult
+    public mutating func appendUserFeedback(_ text: String) -> ChatMessage {
+        let msg = ChatMessage.userText(text)
         messages.append(msg)
         return msg
     }

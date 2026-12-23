@@ -865,6 +865,8 @@ public struct TurnResult: Sendable {
     public var traceID: String
     public var status: TurnStatus
     public var answerText: String
+    public var speakText: String
+    public var printText: String
     public var toolInvocations: [RecordedToolInvocation]
     public var steps: Int
     public var promptTokens: Int
@@ -874,6 +876,38 @@ public struct TurnResult: Sendable {
     public var totalMs: Double
     public var error: String?
     public var hadPreToolNarration: Bool
+
+    public init(
+        traceID: String,
+        status: TurnStatus,
+        answerText: String,
+        speakText: String = "",
+        printText: String = "",
+        toolInvocations: [RecordedToolInvocation],
+        steps: Int,
+        promptTokens: Int,
+        cachedTokens: Int,
+        completionTokens: Int,
+        firstTTFTMs: Double?,
+        totalMs: Double,
+        error: String?,
+        hadPreToolNarration: Bool
+    ) {
+        self.traceID = traceID
+        self.status = status
+        self.answerText = answerText
+        self.speakText = speakText
+        self.printText = printText
+        self.toolInvocations = toolInvocations
+        self.steps = steps
+        self.promptTokens = promptTokens
+        self.cachedTokens = cachedTokens
+        self.completionTokens = completionTokens
+        self.firstTTFTMs = firstTTFTMs
+        self.totalMs = totalMs
+        self.error = error
+        self.hadPreToolNarration = hadPreToolNarration
+    }
 }
 
 public enum CompactionError: Error, CustomStringConvertible, Sendable {
@@ -972,7 +1006,8 @@ public actor TurnCoordinator {
             systemPrompt: systemPrompt,
             profileText: profile,
             inventory: inventory,
-            globalRules: globalRules
+            globalRules: globalRules,
+            ttsEnabled: config.ttsEnabled
         )
         self.thread = session
         self.activeShotsByHash.removeAll()
@@ -1025,7 +1060,8 @@ public actor TurnCoordinator {
             systemPrompt: systemPrompt,
             profileText: profile,
             inventory: inventory,
-            globalRules: globalRules
+            globalRules: globalRules,
+            ttsEnabled: config.ttsEnabled
         )
         self.thread = session
         self.activeShotsByHash.removeAll()
@@ -1121,7 +1157,8 @@ public actor TurnCoordinator {
             systemPrompt: systemPrompt,
             profileText: profile,
             inventory: inventory,
-            globalRules: combinedGlobalRules
+            globalRules: combinedGlobalRules,
+            ttsEnabled: config.ttsEnabled
         )
 
         // Run optional warm-up BEFORE committing to SQLite or swapping `thread`, so cancellation
@@ -1130,26 +1167,29 @@ public actor TurnCoordinator {
             let seedMessages = newSession.fullMessages + [
                 .userText(
                     cleanSummary.isEmpty
-                        ? ThreadSession.warmupPrompt
-                        : "Context compacted. Continuity summary from earlier in this session:\n\(cleanSummary)\n\nReply with OK."
+                        ? newSession.warmupPrompt
+                        : "Context compacted. Continuity summary from earlier in this session:\n\(cleanSummary)\n\nReply with \(newSession.silentSeedReply)."
                 ),
             ]
             let warmThink = (config.thinkingMode == .on)
             let warmOpts = ChatRequestOptions(
                 model: config.modelID,
                 enableThinking: warmThink,
-                maxTokens: warmThink ? 64 : 4,
+                maxTokens: warmThink ? 96 : 32,
                 temperature: 0.0,
                 timeoutSeconds: config.actionTimeoutSeconds
             )
             let warmResp = try await collectStream(messages: seedMessages, options: warmOpts, onEvent: nil)
             try Task.checkCancellation()
+            let seedReply = (try? StructuredReply.parse(warmResp.content, ttsEnabled: config.ttsEnabled)) != nil
+                ? warmResp.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                : newSession.silentSeedReply
             newSession.appendCompactionSeed(
                 summary: cleanSummary,
-                replyText: warmResp.content.isEmpty ? "OK" : warmResp.content
+                replyText: seedReply
             )
         } else if !cleanSummary.isEmpty {
-            newSession.appendCompactionSeed(summary: cleanSummary, replyText: "OK")
+            newSession.appendCompactionSeed(summary: cleanSummary, replyText: newSession.silentSeedReply)
         }
 
         var learnedHotwords = 0
@@ -1217,17 +1257,20 @@ public actor TurnCoordinator {
     public func warmUpThread() async throws -> ChatResponse {
         guard await acquireTurnSlot() else { throw CancellationError() }
         defer { releaseTurnSlot() }
-        let seedMessages = thread.fullMessages + [.userText(ThreadSession.warmupPrompt)]
+        let seedMessages = thread.fullMessages + [.userText(thread.warmupPrompt)]
         let warmThink = (config.thinkingMode == .on)
         let opts = ChatRequestOptions(
             model: config.modelID,
             enableThinking: warmThink,
-            maxTokens: warmThink ? 64 : 4,
+            maxTokens: warmThink ? 96 : 32,
             temperature: 0.0,
             timeoutSeconds: config.actionTimeoutSeconds
         )
         let resp = try await collectStream(messages: seedMessages, options: opts, onEvent: nil)
-        thread.appendWarmupExchange(replyText: resp.content.isEmpty ? "OK" : resp.content)
+        let seedReply = (try? StructuredReply.parse(resp.content, ttsEnabled: config.ttsEnabled)) != nil
+            ? resp.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            : thread.silentSeedReply
+        thread.appendWarmupExchange(replyText: seedReply)
         return resp
     }
 
@@ -1471,6 +1514,8 @@ public actor TurnCoordinator {
         var unchangedAXStreak = 0
         var unchangedVisionStreak = 0
         var stuckRecoveryAttempts = 0
+        var invalidOutputAttempts = 0
+        let maxInvalidOutputRetries = 2
         var forceThinkingNextStep = false
         var lastStepHadFailure = false
 
@@ -1557,17 +1602,55 @@ public actor TurnCoordinator {
 
             // Append assistant message (automatically strips pre-tool narration before storing in Zone 2)
             thread.appendAssistant(content: response.content, toolCalls: response.toolCalls)
-            persistTurnSafe(role: "assistant", content: response.toolCalls.isEmpty ? response.content : nil)
 
             if response.toolCalls.isEmpty {
-                finalAnswer = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                return finishTurn(
-                    traceID: traceID, status: .completed, userText: userText, frontApp: initialFront?.name,
-                    answer: finalAnswer, invocations: invocations, steps: step,
-                    prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                    ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration
-                )
+                do {
+                    let parsed = try StructuredReply.parse(response.content, ttsEnabled: config.ttsEnabled)
+                    finalAnswer = parsed.combinedDisplayText
+                    persistTurnSafe(role: "assistant", content: finalAnswer.isEmpty ? nil : finalAnswer)
+                    return finishTurn(
+                        traceID: traceID, status: .completed, userText: userText, frontApp: initialFront?.name,
+                        answer: finalAnswer, speakText: parsed.speak, printText: parsed.print,
+                        invocations: invocations, steps: step,
+                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
+                        ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration
+                    )
+                } catch let replyErr as StructuredReplyError {
+                    invalidOutputAttempts += 1
+                    CtrlLogger.shared.warn(
+                        "agent",
+                        "Refused invalid final output (attempt \(invalidOutputAttempts)/\(maxInvalidOutputRetries + 1)): \(replyErr)"
+                    )
+                    if invalidOutputAttempts <= maxInvalidOutputRetries && step < limits.maxSteps {
+                        let correction = replyErr.correctionPrompt(ttsEnabled: config.ttsEnabled)
+                        thread.appendUserFeedback(correction)
+                        lastStepHadFailure = true
+                        onEvent?(.status("Refining output format…"))
+                        continue
+                    }
+                    return finishTurn(
+                        traceID: traceID, status: .failed, userText: userText, frontApp: initialFront?.name,
+                        answer: "", speakText: "", printText: "",
+                        invocations: invocations, steps: step,
+                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
+                        ttft: firstTTFT, startNanos: tStart,
+                        error: "invalid final output after \(maxInvalidOutputRetries) retries: \(replyErr)",
+                        hadNarration: hadPreToolNarration
+                    )
+                } catch {
+                    return finishTurn(
+                        traceID: traceID, status: .failed, userText: userText, frontApp: initialFront?.name,
+                        answer: "", speakText: "", printText: "",
+                        invocations: invocations, steps: step,
+                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
+                        ttft: firstTTFT, startNanos: tStart,
+                        error: "failed to validate final output: \(error)",
+                        hadNarration: hadPreToolNarration
+                    )
+                }
             }
+
+            persistTurnSafe(role: "assistant", content: nil)
 
             // Execute each tool call; EVERY early exit balances all remaining tool calls in history!
             var pendingVisionAttachments: [(shotID: String, jpeg: Data, caption: String, frameHash: String)] = []
@@ -2407,6 +2490,7 @@ public actor TurnCoordinator {
         messages: [ChatMessage],
         tools overrideTools: [ToolDefinition]? = nil,
         options: ChatRequestOptions,
+        emitTextDeltas: Bool = false,
         onEvent: (@Sendable (TurnEvent) -> Void)?
     ) async throws -> ChatResponse {
         var final: ChatResponse?
@@ -2414,7 +2498,9 @@ public actor TurnCoordinator {
             try Task.checkCancellation()
             switch event {
             case .textDelta(let delta):
-                onEvent?(.textDelta(delta))
+                if emitTextDeltas {
+                    onEvent?(.textDelta(delta))
+                }
             case .reasoningDelta:
                 break
             case .completed(let resp):
@@ -2473,6 +2559,8 @@ public actor TurnCoordinator {
         userText: String,
         frontApp: String?,
         answer: String,
+        speakText: String = "",
+        printText: String = "",
         invocations: [RecordedToolInvocation],
         steps: Int,
         prompt: Int,
@@ -2496,6 +2584,7 @@ public actor TurnCoordinator {
         )
         return TurnResult(
             traceID: traceID, status: status, answerText: answer,
+            speakText: speakText, printText: printText,
             toolInvocations: invocations, steps: steps,
             promptTokens: prompt, cachedTokens: cached, completionTokens: completion,
             firstTTFTMs: ttft, totalMs: totalMs, error: error, hadPreToolNarration: hadNarration
