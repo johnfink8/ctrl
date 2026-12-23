@@ -136,6 +136,25 @@ public enum ToolRegistry {
             ]
         ),
         ToolDefinition(
+            name: "look_at_screen",
+            description: "Capture a visual screenshot on demand when Accessibility/browser tools aren't enough (e.g. images, charts, canvas, visual layout, or unreadable UI). Defaults to cropping the frontmost window (`scope=\"window\"`). Returns a `shot_id` and coordinate system (`norm1000` 0..1000 by default) for `pointer`. Unchanged frames reuse the cached screenshot.",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "scope": [
+                        "type": "string",
+                        "enum": ["window", "display"],
+                        "description": "Capture the active/named app window (default \"window\") or the full display (\"display\").",
+                    ],
+                    "app": [
+                        "type": "string",
+                        "description": "Optional running application name or bundle ID to crop to.",
+                    ],
+                ],
+                "required": [],
+            ]
+        ),
+        ToolDefinition(
             name: "menu_bar",
             description: "Inspect (`action=\"list\"`) an app's native macOS menu bar commands and shortcuts, or invoke (`action=\"click\"`) a menu item by breadcrumb path (e.g. \"File > New Window\"). Use instead of guessing keyboard shortcuts.",
             parameters: [
@@ -188,6 +207,41 @@ public enum ToolRegistry {
                     ],
                 ],
                 "required": ["url"],
+            ]
+        ),
+        ToolDefinition(
+            name: "pointer",
+            description: "Visual fallback pointer action (`click`, `double_click`, `right_click`, or `drag`) using coordinates from the latest `look_at_screen` shot (`norm1000` 0..1000 by default). Use ONLY when `ax_press`/`ax_set_value`/`browser`/`menu_bar` cannot reach the target.",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["click", "double_click", "right_click", "drag"],
+                        "description": "Pointer action to perform.",
+                    ],
+                    "shot_id": [
+                        "type": "string",
+                        "description": "Screenshot ID from look_at_screen (e.g. \"s1\"). Defaults to the most recent screenshot.",
+                    ],
+                    "x": [
+                        "type": "number",
+                        "description": "X coordinate in the screenshot's coordinate space (0..1000 for norm1000).",
+                    ],
+                    "y": [
+                        "type": "number",
+                        "description": "Y coordinate in the screenshot's coordinate space (0..1000 for norm1000).",
+                    ],
+                    "to_x": [
+                        "type": "number",
+                        "description": "For action=\"drag\": destination X coordinate.",
+                    ],
+                    "to_y": [
+                        "type": "number",
+                        "description": "For action=\"drag\": destination Y coordinate.",
+                    ],
+                ],
+                "required": ["action", "x", "y"],
             ]
         ),
         ToolDefinition(

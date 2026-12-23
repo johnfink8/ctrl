@@ -56,6 +56,9 @@ public struct ThreadSession: Sendable {
     private var lastAXAppKey: String?
     private var lastAXTableID: String?
     private var lastAXElements: [AXElementInfo] = []
+    /// Tracks message indices and shotIDs for attached `.imageJPEG` parts so between-turn
+    /// vision compaction can replace stale screenshots cleanly without touching Zone 0/1.
+    private var attachedShots: [(messageIndex: Int, shotID: String)] = []
 
     public init(
         id: String = "thr_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased(),
@@ -112,8 +115,45 @@ public struct ThreadSession: Sendable {
 
     public static let warmupPrompt = "Session started. Reply with OK."
 
+    public var screenshotCount: Int {
+        attachedShots.count
+    }
+
+    /// Replaces older `.imageJPEG` parts in Zone 2 with a compact text placeholder between turns
+    /// (keeping the newest `keepRecent` screenshot(s)) so vision turns never blow context.
+    /// Returns the `shotID`s that were compacted so callers can clear reuse hashes for them.
     @discardableResult
-    public mutating func appendUserTurn(userText: String, observation: DesktopObservation?) -> ChatMessage {
+    public mutating func compactOldScreenshots(keepRecent: Int = 1) -> [String] {
+        let keep = max(0, keepRecent)
+        guard attachedShots.count > keep else { return [] }
+        let toCompactCount = attachedShots.count - keep
+        let toCompact = Array(attachedShots.prefix(toCompactCount))
+        attachedShots = Array(attachedShots.dropFirst(toCompactCount))
+
+        var compactedIDs: [String] = []
+        for entry in toCompact {
+            compactedIDs.append(entry.shotID)
+            guard entry.messageIndex < messages.count,
+                  case .user(let parts) = messages[entry.messageIndex] else { continue }
+            let replaced: [ContentPart] = parts.map { part in
+                switch part {
+                case .text:
+                    return part
+                case .imageJPEG:
+                    return .text("[Screenshot \(entry.shotID) compacted to save context; call look_at_screen for a fresh image.]")
+                }
+            }
+            messages[entry.messageIndex] = .user(replaced)
+        }
+        return compactedIDs
+    }
+
+    @discardableResult
+    public mutating func appendUserTurn(
+        userText: String,
+        observation: DesktopObservation?,
+        screenshot: (shotID: String, jpeg: Data, caption: String)? = nil
+    ) -> ChatMessage {
         var sections: [String] = []
 
         if let obs = observation {
@@ -162,8 +202,28 @@ public struct ThreadSession: Sendable {
             }
         }
 
+        if let screenshot {
+            sections.append(screenshot.caption)
+        }
         sections.append("User: \(userText)")
-        let msg = ChatMessage.userText(sections.joined(separator: "\n\n"))
+        let textBody = sections.joined(separator: "\n\n")
+        let msg: ChatMessage
+        if let screenshot {
+            msg = .user([.text(textBody), .imageJPEG(screenshot.jpeg)])
+            attachedShots.append((messages.count, screenshot.shotID))
+        } else {
+            msg = .userText(textBody)
+        }
+        messages.append(msg)
+        return msg
+    }
+
+    /// Appends a screenshot captured via `look_at_screen` as a multimodal user observation right after
+    /// the tool-result batch (OpenAI/sfnx Chat Completions requires `image_url` inside `role: "user"`).
+    @discardableResult
+    public mutating func appendVisionObservation(shotID: String, jpeg: Data, caption: String) -> ChatMessage {
+        let msg = ChatMessage.user([.text(caption), .imageJPEG(jpeg)])
+        attachedShots.append((messages.count, shotID))
         messages.append(msg)
         return msg
     }

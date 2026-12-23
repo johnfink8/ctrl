@@ -519,6 +519,30 @@ struct CtrlCoreTests {
             excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs
         )
         #expect(SafetyGate.evaluate(allowedBrowserRead) == .allow)
+
+        // Phase 3: pointer targeting an Excluded App or Send button is blocked/gated
+        let excludedPointer = SafetyContext(
+            toolName: "pointer",
+            arguments: ToolArguments(["action": .string("click"), "x": .int(500), "y": .int(500)]),
+            frontmostAppName: "Safari",
+            frontmostBundleID: "com.apple.Safari",
+            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs,
+            targetBundleID: "com.1password.1password"
+        )
+        if case .hardDeny(let risk, _) = SafetyGate.evaluate(excludedPointer) {
+            #expect(risk == .excludedApp)
+        } else {
+            Issue.record("Expected pointer click over 1Password to be hard-denied")
+        }
+
+        // CaptureGeometry.offTarget catches an occluding window covering the target click
+        let clickEvs = EventPlanner.clickGlobal(x: 200, y: 200)
+        let occludedStack = [
+            StackedWindow(x: 100, y: 100, w: 300, h: 300, isTarget: false, owner: "1Password"),
+            StackedWindow(x: 0, y: 0, w: 800, h: 600, isTarget: true, owner: "Safari"),
+        ]
+        let off = CaptureGeometry.offTarget(clickEvs, stack: occludedStack, pointer: (200, 200))
+        #expect(off?.blocker?.owner == "1Password")
     }
 
     @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events and splits newlines into Return")

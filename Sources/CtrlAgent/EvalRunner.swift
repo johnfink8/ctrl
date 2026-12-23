@@ -31,6 +31,11 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
     public private(set) var heldReleaseCount = 0
     public var clipboardText: String = ""
     public var dryRunMode: Bool
+    public var screenPermissionGranted: Bool = false
+    public var nextFrameHash: String = "hash_default"
+    public var nextJPEG: Data = Data([0xFF, 0xD8, 0xFF, 0xD9])
+    public var nextPointInspection: PointInspection? = nil
+    private var shotCounter = 0
 
     public init(initial: ScreenState, dryRun: Bool = false) {
         self.currentScreen = initial
@@ -39,6 +44,17 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
     }
 
     public var isDryRun: Bool { dryRunMode }
+    public var hasScreenCapturePermission: Bool { screenPermissionGranted }
+
+    public func setMockVision(permission: Bool, frameHash: String, jpeg: Data = Data([0xFF, 0xD8, 0xFF, 0xD9])) {
+        self.screenPermissionGranted = permission
+        self.nextFrameHash = frameHash
+        self.nextJPEG = jpeg
+    }
+
+    public func setNextPointInspection(_ inspection: PointInspection?) {
+        self.nextPointInspection = inspection
+    }
 
     public func frontmostApp() -> FrontmostAppInfo? {
         frontApp
@@ -154,6 +170,57 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
     public func scrollAtPointer(dyPx: Int) -> ToolExecutionResult {
         executedActions.append("scroll:\(dyPx)")
         return ToolExecutionResult(ok: true, detail: "Scrolled \(dyPx)px", via: "fixture")
+    }
+
+    public func captureScreen(
+        scope: String,
+        appName: String?,
+        maxEdge: Int,
+        jpegQuality: Double,
+        excludedBundleIDs: [String]
+    ) -> ScreenCaptureOutcome {
+        guard screenPermissionGranted else {
+            return .failed("Screen Recording permission not granted.")
+        }
+        shotCounter += 1
+        let sid = "s\(shotCounter)"
+        executedActions.append("look_at_screen:\(scope):\(sid)")
+        return .captured(CapturedScreenContext(
+            shotID: sid,
+            jpeg: nextJPEG,
+            width: 1280,
+            height: 800,
+            frameHash: nextFrameHash,
+            appName: appName ?? currentScreen.appName,
+            bundleID: currentScreen.bundleID,
+            pid: currentScreen.pid,
+            cropped: scope != "display",
+            redactedFieldCount: 0,
+            captureMs: 12.0
+        ))
+    }
+
+    public func inspectPoint(
+        shotID: String?,
+        x: Double,
+        y: Double,
+        coordinateSpace: CoordinateSpace
+    ) -> PointInspection? {
+        nextPointInspection
+    }
+
+    public func pointerAction(
+        action: String,
+        shotID: String?,
+        x: Double,
+        y: Double,
+        toX: Double?,
+        toY: Double?,
+        coordinateSpace: CoordinateSpace,
+        excludedBundleIDs: [String]
+    ) -> ToolExecutionResult {
+        executedActions.append("pointer:\(action):\(shotID ?? "latest"):(\(Int(x)),\(Int(y)))")
+        return ToolExecutionResult(ok: true, detail: "Pointer \(action) at (\(Int(x)),\(Int(y)))", via: "fixture")
     }
 
     public func releaseHeldInput() {

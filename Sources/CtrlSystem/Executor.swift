@@ -242,11 +242,50 @@ public final class DesktopExecutor: @unchecked Sendable {
         ny: Double,
         button: MouseButton = .left,
         count: Int = 1,
-        mapping: Mapping
+        mapping: Mapping,
+        targetPID: pid_t? = nil
     ) -> ToolExecutionResult {
         let pt = mapping.norm1000ToGlobal(nx, ny)
-        let events = EventPlanner.clickGlobal(x: pt.x, y: pt.y, button: button, count: count, held: currentHeld)
-        return runEvents(events, label: "click(\(Int(nx)),\(Int(ny)) -> \(pt.x),\(pt.y))")
+        return clickGlobal(gx: pt.x, gy: pt.y, button: button, count: count, targetPID: targetPID, coordLabel: "(\(Int(nx)),\(Int(ny)))")
+    }
+
+    public func clickPixel(
+        px: Double,
+        py: Double,
+        button: MouseButton = .left,
+        count: Int = 1,
+        mapping: Mapping,
+        targetPID: pid_t? = nil
+    ) -> ToolExecutionResult {
+        let pt = mapping.toGlobal(px, py)
+        return clickGlobal(gx: pt.x, gy: pt.y, button: button, count: count, targetPID: targetPID, coordLabel: "(\(Int(px))px,\(Int(py))px)")
+    }
+
+    public func clickGlobal(
+        gx: Double,
+        gy: Double,
+        button: MouseButton = .left,
+        count: Int = 1,
+        targetPID: pid_t? = nil,
+        coordLabel: String? = nil
+    ) -> ToolExecutionResult {
+        let events = EventPlanner.clickGlobal(x: gx, y: gy, button: button, count: count, held: currentHeld)
+        if !dryRun, let pid = targetPID {
+            let stack = Apps.windowStack(targetPID: pid)
+            let ptr = Displays.pointer
+            if let off = CaptureGeometry.offTarget(events, stack: stack, pointer: (Double(ptr.x), Double(ptr.y))) {
+                let blocker = off.blocker?.owner ?? "another window or desktop"
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "click_occluded",
+                    detail: "Refused click at (\(Int(gx)),\(Int(gy))): target window is covered by \(blocker).",
+                    via: "window-stack-guard",
+                    planned: events
+                )
+            }
+        }
+        let label = "click(\(coordLabel ?? "\(gx),\(gy)") -> \(gx),\(gy))"
+        return runEvents(events, label: label)
     }
 
     public func scrollNorm1000(
@@ -264,12 +303,47 @@ public final class DesktopExecutor: @unchecked Sendable {
     public func dragNorm1000(
         from: (nx: Double, ny: Double),
         to: (nx: Double, ny: Double),
-        mapping: Mapping
+        mapping: Mapping,
+        targetPID: pid_t? = nil
     ) -> ToolExecutionResult {
         let a = mapping.norm1000ToGlobal(from.nx, from.ny)
         let b = mapping.norm1000ToGlobal(to.nx, to.ny)
+        return dragGlobal(from: a, to: b, targetPID: targetPID, coordLabel: "(\(Int(from.nx)),\(Int(from.ny)) -> \(Int(to.nx)),\(Int(to.ny)))")
+    }
+
+    public func dragPixel(
+        from: (px: Double, py: Double),
+        to: (px: Double, py: Double),
+        mapping: Mapping,
+        targetPID: pid_t? = nil
+    ) -> ToolExecutionResult {
+        let a = mapping.toGlobal(from.px, from.py)
+        let b = mapping.toGlobal(to.px, to.py)
+        return dragGlobal(from: a, to: b, targetPID: targetPID, coordLabel: "(\(Int(from.px))px,\(Int(from.py))px -> \(Int(to.px))px,\(Int(to.py))px)")
+    }
+
+    public func dragGlobal(
+        from a: (x: Double, y: Double),
+        to b: (x: Double, y: Double),
+        targetPID: pid_t? = nil,
+        coordLabel: String? = nil
+    ) -> ToolExecutionResult {
         let events = EventPlanner.dragGlobal(from: a, to: b, held: currentHeld)
-        return runEvents(events, label: "drag(\(Int(from.nx)),\(Int(from.ny)) -> \(Int(to.nx)),\(Int(to.ny)))")
+        if !dryRun, let pid = targetPID {
+            let stack = Apps.windowStack(targetPID: pid)
+            let ptr = Displays.pointer
+            if let off = CaptureGeometry.offTarget(events, stack: stack, pointer: (Double(ptr.x), Double(ptr.y))) {
+                let blocker = off.blocker?.owner ?? "another window or desktop"
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "click_occluded",
+                    detail: "Refused drag: target window is covered by \(blocker).",
+                    via: "window-stack-guard",
+                    planned: events
+                )
+            }
+        }
+        return runEvents(events, label: "drag(\(coordLabel ?? "\(a.x),\(a.y) -> \(b.x),\(b.y)"))")
     }
 
     // MARK: - Keyboard Actions

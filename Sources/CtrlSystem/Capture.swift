@@ -78,7 +78,8 @@ public final class ScreenCapturer: @unchecked Sendable {
         scope: CaptureScope = .frontmostWindow,
         maxEdge: Int = 1280,
         jpegQuality: Double = 0.78,
-        redactSecureFields: Bool = true
+        redactSecureFields: Bool = true,
+        excludedBundleIDs: [String] = []
     ) async throws -> ScreenCaptureResult {
         guard Self.hasPermission else { throw CaptureError.noPermission }
         let start = DispatchTime.now().uptimeNanoseconds
@@ -125,8 +126,15 @@ public final class ScreenCapturer: @unchecked Sendable {
             }
         }
 
-        let ownApps = content.applications.filter { $0.processID == ownPID }
-        let filter = SCContentFilter(display: scDisplay, excludingApplications: ownApps, exceptingWindows: [])
+        let excludedApps = content.applications.filter { app in
+            if app.processID == ownPID { return true }
+            return SafetyGate.isExcluded(
+                bundleID: app.bundleIdentifier,
+                appName: app.applicationName,
+                excludedBundleIDs: excludedBundleIDs
+            )
+        }
+        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
 
         let cfg = SCStreamConfiguration()
         let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: maxEdge)

@@ -690,4 +690,102 @@ struct CtrlAgentTests {
         #expect(res.error?.contains("AX tree unchanged") == true)
         #expect(mock.recordedOptions.contains(where: { $0.enableThinking == true }))
     }
+
+    @Test("Phase 3: ThreadSession compacts stale Zone 2 screenshots while keeping the latest image intact")
+    func visionZone2Compaction() {
+        var session = ThreadSession(systemPrompt: "System.")
+        let img = Data([0xFF, 0xD8, 0x01, 0xFF, 0xD9])
+        session.appendVisionObservation(shotID: "s1", jpeg: img, caption: "[Shot s1]")
+        session.appendVisionObservation(shotID: "s2", jpeg: img, caption: "[Shot s2]")
+        session.appendVisionObservation(shotID: "s3", jpeg: img, caption: "[Shot s3]")
+        #expect(session.screenshotCount == 3)
+
+        let compacted = session.compactOldScreenshots(keepRecent: 1)
+        #expect(compacted == ["s1", "s2"])
+        #expect(session.screenshotCount == 1)
+
+        // s1 and s2 have no JPEG payload left; s3 still has its JPEG!
+        func hasImage(_ msg: ChatMessage) -> Bool {
+            if case .user(let parts) = msg {
+                return parts.contains { if case .imageJPEG = $0 { return true } else { return false } }
+            }
+            return false
+        }
+        #expect(!hasImage(session.messages[0]))
+        #expect(!hasImage(session.messages[1]))
+        #expect(hasImage(session.messages[2]))
+    }
+
+    @Test("Phase 3: look_at_screen reuses unchanged frame hashes and attaches new JPEGs after tool batch")
+    func lookAtScreenHashReuseAndOrdering() async throws {
+        let look1 = try ToolCall.parse(id: "l1", name: "look_at_screen", rawArguments: "{\"scope\":\"window\"}")
+        let look2 = try ToolCall.parse(id: "l2", name: "look_at_screen", rawArguments: "{\"scope\":\"window\"}")
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [look1], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [look2], finishReason: "tool_calls"),
+            ChatResponse(content: "It shows a blue chart.", finishReason: "stop"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "Preview", bundleID: "com.apple.Preview",
+            elements: (1...6).map { AXElementInfo(role: "AXButton", title: "B\($0)", x: 10, y: $0 * 20, w: 40, h: 18, n: $0) }
+        ))
+        await env.setMockVision(permission: true, frameHash: "same_luma_hash")
+        let coord = try TurnCoordinator(
+            inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
+            systemPrompt: "System."
+        )
+        let res = await coord.runTurn(userText: "What is in this chart?", captureAX: true)
+        #expect(res.status == .completed)
+        #expect(res.toolInvocations.count == 2)
+        #expect(res.toolInvocations[0].detail.contains("Captured screenshot s1"))
+        #expect(res.toolInvocations[1].detail.contains("Reused unchanged screenshot s1"))
+
+        // Only 1 JPEG was ever attached to Zone 2 despite 2 look_at_screen calls!
+        let thread = await coord.thread
+        #expect(thread.screenshotCount == 1)
+    }
+
+    @Test("Phase 3: Sparse AX (<=3 elements) triggers automatic active-window screenshot")
+    func sparseAXAutoVisionTrigger() async throws {
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "That's a blank canvas.", finishReason: "stop"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "CanvasApp", bundleID: "com.example.canvas",
+            elements: [AXElementInfo(role: "AXGroup", title: "Canvas", x: 0, y: 0, w: 800, h: 600, n: 1)]
+        ))
+        await env.setMockVision(permission: true, frameHash: "canvas_hash_1")
+        let coord = try TurnCoordinator(
+            inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
+            systemPrompt: "System."
+        )
+        let res = await coord.runTurn(userText: "What's on screen?", captureAX: true)
+        #expect(res.status == .completed)
+        let thread = await coord.thread
+        #expect(thread.screenshotCount == 1)
+    }
+
+    @Test("Phase 3: pointer click inspects element under point and gates Send/Excluded Apps")
+    func pointerClickSafetyGating() async throws {
+        let clickSend = try ToolCall.parse(id: "p1", name: "pointer", rawArguments: "{\"action\":\"click\",\"shot_id\":\"s1\",\"x\":500,\"y\":500}")
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [clickSend], finishReason: "tool_calls"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "Mail", bundleID: "com.apple.mail", elements: []
+        ))
+        await env.setNextPointInspection(PointInspection(
+            appName: "Mail",
+            bundleID: "com.apple.mail",
+            element: AXElementInfo(role: "AXButton", title: "Send", x: 500, y: 500, w: 60, h: 24)
+        ))
+        let coord = try TurnCoordinator(
+            inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
+            systemPrompt: "System."
+        )
+        let res = await coord.runTurn(userText: "Click there", captureAX: false, confirmationHandler: { _, _, _ in .deferred })
+        #expect(res.status == .awaitingConfirmation)
+        #expect(res.pendingConfirmation?.risk == .externalSend)
+        #expect(await env.executedActions.isEmpty)
+    }
 }

@@ -232,6 +232,14 @@ public struct ToolArguments: Equatable, Sendable {
         return d
     }
 
+    public func optionalDouble(_ key: String) throws -> Double? {
+        guard let v = raw[key], v != .null else { return nil }
+        guard let d = v.coercedDouble else {
+            throw ToolArgError.invalidType(field: key, expected: "number", got: v)
+        }
+        return d
+    }
+
     public func optionalBool(_ key: String) throws -> Bool? {
         guard let v = raw[key], v != .null else { return nil }
         guard let b = v.coercedBool else {

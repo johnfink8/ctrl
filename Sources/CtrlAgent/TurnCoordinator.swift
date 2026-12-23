@@ -46,13 +46,94 @@ public struct CapturedAXContext: Sendable {
     }
 }
 
+public struct CapturedScreenContext: Sendable {
+    public var shotID: String
+    public var jpeg: Data
+    public var width: Int
+    public var height: Int
+    public var frameHash: String
+    public var appName: String?
+    public var bundleID: String?
+    public var pid: pid_t?
+    public var cropped: Bool
+    public var redactedFieldCount: Int
+    public var captureMs: Double
+
+    public init(
+        shotID: String,
+        jpeg: Data,
+        width: Int,
+        height: Int,
+        frameHash: String,
+        appName: String? = nil,
+        bundleID: String? = nil,
+        pid: pid_t? = nil,
+        cropped: Bool = true,
+        redactedFieldCount: Int = 0,
+        captureMs: Double = 0
+    ) {
+        self.shotID = shotID
+        self.jpeg = jpeg
+        self.width = width
+        self.height = height
+        self.frameHash = frameHash
+        self.appName = appName
+        self.bundleID = bundleID
+        self.pid = pid
+        self.cropped = cropped
+        self.redactedFieldCount = redactedFieldCount
+        self.captureMs = captureMs
+    }
+}
+
+public struct PointInspection: Sendable {
+    public var appName: String?
+    public var bundleID: String?
+    public var element: AXElementInfo?
+
+    public init(appName: String? = nil, bundleID: String? = nil, element: AXElementInfo? = nil) {
+        self.appName = appName
+        self.bundleID = bundleID
+        self.element = element
+    }
+}
+
+public enum ScreenCaptureOutcome: Sendable {
+    case captured(CapturedScreenContext)
+    case failed(String)
+}
+
 public protocol DesktopEnvironment: Sendable {
     var isDryRun: Bool { get async }
+    var hasScreenCapturePermission: Bool { get async }
     /// Always queries the REAL current OS frontmost application — never a stale or model-named app.
     func frontmostApp() async -> FrontmostAppInfo?
     func captureFrontmostAX(limit: Int) async -> CapturedAXContext?
     func captureAppAX(appName: String?, limit: Int) async -> CapturedAXContext?
     func captureAppAX(appName: String?, limit: Int, filter: String?) async -> CapturedAXContext?
+    func captureScreen(
+        scope: String,
+        appName: String?,
+        maxEdge: Int,
+        jpegQuality: Double,
+        excludedBundleIDs: [String]
+    ) async -> ScreenCaptureOutcome
+    func inspectPoint(
+        shotID: String?,
+        x: Double,
+        y: Double,
+        coordinateSpace: CoordinateSpace
+    ) async -> PointInspection?
+    func pointerAction(
+        action: String,
+        shotID: String?,
+        x: Double,
+        y: Double,
+        toX: Double?,
+        toY: Double?,
+        coordinateSpace: CoordinateSpace,
+        excludedBundleIDs: [String]
+    ) async -> ToolExecutionResult
     func lookupElement(tableID: String, elementID: Int) async -> AXElementInfo?
     func axPress(tableID: String, elementID: Int) async -> ToolExecutionResult
     func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool) async -> ToolExecutionResult
@@ -76,9 +157,37 @@ public protocol DesktopEnvironment: Sendable {
 }
 
 public extension DesktopEnvironment {
+    var hasScreenCapturePermission: Bool { false }
     func resolveBundleID(for appName: String) async -> String? { nil }
     func captureAppAX(appName: String?, limit: Int, filter: String?) async -> CapturedAXContext? {
         await captureAppAX(appName: appName, limit: limit)
+    }
+    func captureScreen(
+        scope: String,
+        appName: String?,
+        maxEdge: Int,
+        jpegQuality: Double,
+        excludedBundleIDs: [String]
+    ) async -> ScreenCaptureOutcome {
+        .failed("Screen capture unavailable in this environment.")
+    }
+    func inspectPoint(
+        shotID: String?,
+        x: Double,
+        y: Double,
+        coordinateSpace: CoordinateSpace
+    ) async -> PointInspection? { nil }
+    func pointerAction(
+        action: String,
+        shotID: String?,
+        x: Double,
+        y: Double,
+        toX: Double?,
+        toY: Double?,
+        coordinateSpace: CoordinateSpace,
+        excludedBundleIDs: [String]
+    ) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "pointer_unavailable", detail: "Pointer actions unavailable in this environment.", via: "none")
     }
     func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?) async -> BrowserActionResult {
         BrowserActionResult(ok: false, app: app ?? "frontmost", output: "", error: "Browser tool unavailable in this environment.")
@@ -101,16 +210,30 @@ public extension DesktopEnvironment {
     }
 }
 
-/// Live macOS desktop environment backed by `AXSearch`, `DesktopExecutor`, `Apps`, and `AppQuery`.
+/// Live macOS desktop environment backed by `AXSearch`, `ScreenCapturer`, `DesktopExecutor`, `Apps`, and `AppQuery`.
 public actor LiveDesktopEnvironment: DesktopEnvironment {
+    private struct StoredShot {
+        let id: String
+        let mapping: Mapping
+        let targetPID: pid_t?
+        let cropped: Bool
+        let frameHash: String
+        let appName: String?
+        let bundleID: String?
+    }
+
     private let executor: DesktopExecutor
+    private let capturer = ScreenCapturer()
     private var tables = ElementTableStore<AXNode>(capacity: 8)
+    private var shots: [StoredShot] = []
+    private var shotCounter = 0
 
     public init(dryRun: Bool = false) {
         self.executor = DesktopExecutor(dryRun: dryRun)
     }
 
     public var isDryRun: Bool { executor.dryRun }
+    public var hasScreenCapturePermission: Bool { ScreenCapturer.hasPermission }
 
     public func frontmostApp() -> FrontmostAppInfo? {
         guard let app = Apps.frontmost else { return nil }
@@ -166,6 +289,204 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             elements: snap.elements,
             truncated: snap.truncated
         )
+    }
+
+    public func captureScreen(
+        scope rawScope: String,
+        appName: String?,
+        maxEdge: Int,
+        jpegQuality: Double,
+        excludedBundleIDs: [String]
+    ) async -> ScreenCaptureOutcome {
+        guard ScreenCapturer.hasPermission else {
+            return .failed("Screen Recording permission is not granted. Open ctrl Settings → Safety & Permissions to enable Screen Recording.")
+        }
+        let own = ProcessInfo.processInfo.processIdentifier
+        let scope: CaptureScope
+        var targetApp: NSRunningApplication? = nil
+
+        if let appName, !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let found = BrowserInspector.findRunningBrowserApp(appName) ?? Apps.find(appName) else {
+                return .failed("Running app '\(appName)' not found.")
+            }
+            if SafetyGate.isExcluded(bundleID: found.bundleIdentifier, appName: found.localizedName, excludedBundleIDs: excludedBundleIDs) {
+                return .failed("App '\(found.localizedName ?? appName)' is in Excluded Apps (never captured).")
+            }
+            targetApp = found
+            scope = .appWindow(pid: found.processIdentifier)
+        } else if rawScope.lowercased() == "display" {
+            scope = .display(nil)
+        } else {
+            if let front = Apps.frontmost, front.processIdentifier != own {
+                if SafetyGate.isExcluded(bundleID: front.bundleIdentifier, appName: front.localizedName, excludedBundleIDs: excludedBundleIDs) {
+                    return .failed("Frontmost app '\(front.localizedName ?? front.bundleIdentifier ?? "excluded")' is in Excluded Apps (never captured).")
+                }
+                targetApp = front
+            }
+            scope = .frontmostWindow
+        }
+
+        do {
+            let res = try await capturer.capture(
+                scope: scope,
+                maxEdge: max(512, min(maxEdge, 2560)),
+                jpegQuality: max(0.3, min(jpegQuality, 0.95)),
+                redactSecureFields: true,
+                excludedBundleIDs: excludedBundleIDs
+            )
+            shotCounter += 1
+            let shotID = "s\(shotCounter)"
+            let stored = StoredShot(
+                id: shotID,
+                mapping: res.mapping,
+                targetPID: targetApp?.processIdentifier,
+                cropped: res.cropped,
+                frameHash: res.frameHash,
+                appName: targetApp?.localizedName,
+                bundleID: targetApp?.bundleIdentifier
+            )
+            shots.append(stored)
+            if shots.count > 6 {
+                shots.removeFirst(shots.count - 6)
+            }
+            return .captured(CapturedScreenContext(
+                shotID: shotID,
+                jpeg: res.jpeg,
+                width: res.width,
+                height: res.height,
+                frameHash: res.frameHash,
+                appName: targetApp?.localizedName,
+                bundleID: targetApp?.bundleIdentifier,
+                pid: targetApp?.processIdentifier,
+                cropped: res.cropped,
+                redactedFieldCount: res.redactedFieldCount,
+                captureMs: res.captureMs
+            ))
+        } catch {
+            return .failed("\(error)")
+        }
+    }
+
+    public func inspectPoint(
+        shotID: String?,
+        x: Double,
+        y: Double,
+        coordinateSpace: CoordinateSpace
+    ) -> PointInspection? {
+        let shot = resolveShot(shotID)
+        let mapping = shot?.mapping ?? Displays.mapping(for: Displays.main)
+        let pt = coordinateSpace == .pixels ? mapping.toGlobal(x, y) : mapping.norm1000ToGlobal(x, y)
+        let cgPt = CGPoint(x: pt.x, y: pt.y)
+
+        let own = ProcessInfo.processInfo.processIdentifier
+        var ownerName: String? = shot?.appName
+        var ownerBundleID: String? = shot?.bundleID
+        if let pid = Apps.pidAt(cgPt, excluding: [own]),
+           let app = NSRunningApplication(processIdentifier: pid) {
+            ownerName = app.localizedName
+            ownerBundleID = app.bundleIdentifier
+        }
+
+        var elementInfo: AXElementInfo? = nil
+        if AXPermission.trusted, let node = AXNode.systemWide.element(at: cgPt) {
+            let role = node.role
+            let title = node.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            var label = node.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if title.isEmpty && label.isEmpty && (AXNode.pressRoles.contains(role) || role == "AXLink" || role == "AXTab") {
+                label = node.synthesizedChildLabel()
+            }
+            let help = node.string(kAXHelpAttribute)
+            let f = node.frame ?? .zero
+            elementInfo = AXElementInfo(
+                role: role,
+                title: title.isEmpty ? nil : title,
+                label: label.isEmpty ? nil : label,
+                x: Int(f.minX),
+                y: Int(f.minY),
+                w: max(1, Int(f.width)),
+                h: max(1, Int(f.height)),
+                help: (help?.isEmpty == false) ? help : nil
+            )
+        }
+        return PointInspection(appName: ownerName, bundleID: ownerBundleID, element: elementInfo)
+    }
+
+    public func pointerAction(
+        action: String,
+        shotID: String?,
+        x: Double,
+        y: Double,
+        toX: Double?,
+        toY: Double?,
+        coordinateSpace: CoordinateSpace,
+        excludedBundleIDs: [String]
+    ) -> ToolExecutionResult {
+        guard let shot = resolveShot(shotID) else {
+            return ToolExecutionResult(
+                ok: false,
+                errorCode: "no_screenshot",
+                detail: shotID.map { "Unknown shot_id '\($0)'. Call look_at_screen first." } ?? "No screenshot available yet. Call look_at_screen before using pointer coordinates.",
+                via: "none"
+            )
+        }
+
+        let startPt = coordinateSpace == .pixels ? shot.mapping.toGlobal(x, y) : shot.mapping.norm1000ToGlobal(x, y)
+        let own = ProcessInfo.processInfo.processIdentifier
+        if !executor.dryRun,
+           let pid = Apps.pidAt(CGPoint(x: startPt.x, y: startPt.y), excluding: [own]),
+           let app = NSRunningApplication(processIdentifier: pid),
+           SafetyGate.isExcluded(bundleID: app.bundleIdentifier, appName: app.localizedName, excludedBundleIDs: excludedBundleIDs) {
+            return ToolExecutionResult(
+                ok: false,
+                errorCode: "safety_denied",
+                detail: "Refused pointer action: window at target point belongs to Excluded App '\(app.localizedName ?? app.bundleIdentifier ?? "excluded")'.",
+                via: "none"
+            )
+        }
+
+        let guardPID: pid_t? = shot.cropped ? shot.targetPID : nil
+        switch action.lowercased() {
+        case "click":
+            return coordinateSpace == .pixels
+                ? executor.clickPixel(px: x, py: y, button: .left, count: 1, mapping: shot.mapping, targetPID: guardPID)
+                : executor.clickNorm1000(nx: x, ny: y, button: .left, count: 1, mapping: shot.mapping, targetPID: guardPID)
+        case "double_click":
+            return coordinateSpace == .pixels
+                ? executor.clickPixel(px: x, py: y, button: .left, count: 2, mapping: shot.mapping, targetPID: guardPID)
+                : executor.clickNorm1000(nx: x, ny: y, button: .left, count: 2, mapping: shot.mapping, targetPID: guardPID)
+        case "right_click":
+            return coordinateSpace == .pixels
+                ? executor.clickPixel(px: x, py: y, button: .right, count: 1, mapping: shot.mapping, targetPID: guardPID)
+                : executor.clickNorm1000(nx: x, ny: y, button: .right, count: 1, mapping: shot.mapping, targetPID: guardPID)
+        case "drag":
+            guard let tx = toX, let ty = toY else {
+                return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "pointer(action=\"drag\") requires to_x and to_y.", via: "none")
+            }
+            let endPt = coordinateSpace == .pixels ? shot.mapping.toGlobal(tx, ty) : shot.mapping.norm1000ToGlobal(tx, ty)
+            if !executor.dryRun,
+               let pid = Apps.pidAt(CGPoint(x: endPt.x, y: endPt.y), excluding: [own]),
+               let app = NSRunningApplication(processIdentifier: pid),
+               SafetyGate.isExcluded(bundleID: app.bundleIdentifier, appName: app.localizedName, excludedBundleIDs: excludedBundleIDs) {
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "safety_denied",
+                    detail: "Refused drag: destination belongs to Excluded App '\(app.localizedName ?? app.bundleIdentifier ?? "excluded")'.",
+                    via: "none"
+                )
+            }
+            return coordinateSpace == .pixels
+                ? executor.dragPixel(from: (x, y), to: (tx, ty), mapping: shot.mapping, targetPID: guardPID)
+                : executor.dragNorm1000(from: (x, y), to: (tx, ty), mapping: shot.mapping, targetPID: guardPID)
+        default:
+            return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "Unknown pointer action '\(action)'; expected click, double_click, right_click, or drag.", via: "none")
+        }
+    }
+
+    private func resolveShot(_ shotID: String?) -> StoredShot? {
+        if let id = shotID?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+            return shots.last(where: { $0.id == id })
+        }
+        return shots.last
     }
 
     public func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? {
@@ -449,6 +770,9 @@ public actor TurnCoordinator {
     private var turnWaiters: [CheckedContinuation<Bool, Never>] = []
     private var activeWorkTask: Task<TurnResult, Never>?
     private var cancelReason: String?
+    /// Maps active (uncompacted) Zone 2 screenshot luma frame hashes -> `shotID` so unchanged
+    /// frames reuse the already-cached image in Zone 2 (~240 ms TTFT) instead of re-uploading JPEG bytes.
+    private var activeShotsByHash: [String: String] = [:]
 
     public init(
         inference: InferenceBackend,
@@ -479,6 +803,7 @@ public actor TurnCoordinator {
             globalRules: globalRules
         )
         self.thread = session
+        self.activeShotsByHash.removeAll()
         try store.ensureThread(id: session.id)
     }
 
@@ -520,6 +845,7 @@ public actor TurnCoordinator {
             globalRules: globalRules
         )
         self.thread = session
+        self.activeShotsByHash.removeAll()
         try store.ensureThread(id: session.id)
     }
 
@@ -530,10 +856,11 @@ public actor TurnCoordinator {
         guard await acquireTurnSlot() else { throw CancellationError() }
         defer { releaseTurnSlot() }
         let seedMessages = thread.fullMessages + [.userText(ThreadSession.warmupPrompt)]
+        let warmThink = (config.thinkingMode == .on)
         let opts = ChatRequestOptions(
             model: config.modelID,
-            enableThinking: false,
-            maxTokens: 4,
+            enableThinking: warmThink,
+            maxTokens: warmThink ? 64 : 4,
             temperature: 0.0,
             timeoutSeconds: config.actionTimeoutSeconds
         )
@@ -714,6 +1041,16 @@ public actor TurnCoordinator {
             }
         }
 
+        // Between-turn Zone 2 vision compaction: once >= 3 screenshots accumulate across earlier turns,
+        // replace older JPEG payloads with compact placeholders (keeping the latest image) and drop their reuse hashes.
+        if thread.screenshotCount >= 3 {
+            let compacted = thread.compactOldScreenshots(keepRecent: 1)
+            if !compacted.isEmpty {
+                let compactedSet = Set(compacted)
+                activeShotsByHash = activeShotsByHash.filter { !compactedSet.contains($0.value) }
+            }
+        }
+
         // Only mark `recentSensitiveRead` when reading clipboard or messaging/mail screen text
         // (avoids false-positive blocks on ordinary Google searches from Safari/Finder!).
         var recentClipboardText: String? = nil
@@ -722,7 +1059,36 @@ public actor TurnCoordinator {
             bundleID: axContext?.bundleID ?? initialFront?.bundleID
         )
 
-        let userMsg = thread.appendUserTurn(userText: userText, observation: observation)
+        // Phase 3 automatic sparse-AX trigger: if AX succeeded on a non-excluded frontmost app yet
+        // yielded <= 3 elements (GPU canvas, image viewer, custom renderer) and Screen Recording is
+        // granted, attach an active-window screenshot automatically (reusing unchanged frame hash if hot).
+        var initialScreenshot: (shotID: String, jpeg: Data, caption: String)? = nil
+        var visionStepNext = false
+        if captureAX && !initialFrontExcluded,
+           let ax = axContext, ax.elements.count <= 3,
+           await environment.hasScreenCapturePermission {
+            if case .captured(let shot) = await environment.captureScreen(
+                scope: "window",
+                appName: nil,
+                maxEdge: config.maxScreenshotEdge,
+                jpegQuality: config.jpegQuality,
+                excludedBundleIDs: config.excludedBundleIDs
+            ) {
+                let coordLabel = config.coordinateSpace == .pixels ? "pixels (\(shot.width)x\(shot.height))" : "norm1000 (0..1000)"
+                if !shot.frameHash.isEmpty, let existingID = activeShotsByHash[shot.frameHash] {
+                    observation.appRules.append("Auto-vision: screen unchanged since shot \(existingID) (sparse AX: \(ax.elements.count) elements).")
+                } else {
+                    if !shot.frameHash.isEmpty {
+                        activeShotsByHash[shot.frameHash] = shot.shotID
+                    }
+                    let caption = "[Auto-screenshot \(shot.shotID) (\(shot.width)x\(shot.height), coords: \(coordLabel)) attached because AX was sparse (\(ax.elements.count) elements).]"
+                    initialScreenshot = (shot.shotID, shot.jpeg, caption)
+                    visionStepNext = true
+                }
+            }
+        }
+
+        let userMsg = thread.appendUserTurn(userText: userText, observation: observation, screenshot: initialScreenshot)
         persistTurnSafe(role: "user", content: extractUserText(userMsg))
 
         var invocations: [RecordedToolInvocation] = []
@@ -760,12 +1126,14 @@ public actor TurnCoordinator {
             if shouldThink {
                 onEvent?(.reasoning(status: isRecoveryStep ? "Reasoning through another approach…" : "Reasoning…"))
             }
+            let isVisionTurn = visionStepNext
+            visionStepNext = false
             let opts = ChatRequestOptions(
                 model: config.modelID,
                 enableThinking: shouldThink,
                 maxTokens: shouldThink ? 2048 : 1024,
                 temperature: 0.0,
-                timeoutSeconds: shouldThink ? config.visionTimeoutSeconds : config.actionTimeoutSeconds
+                timeoutSeconds: (shouldThink || isVisionTurn) ? config.visionTimeoutSeconds : config.actionTimeoutSeconds
             )
             lastStepHadFailure = false
 
@@ -835,6 +1203,7 @@ public actor TurnCoordinator {
             }
 
             // Execute each tool call; EVERY early exit balances all remaining tool calls in history!
+            var pendingVisionAttachments: [(shotID: String, jpeg: Data, caption: String)] = []
             for (idx, call) in response.toolCalls.enumerated() {
                 let remaining = Array(response.toolCalls.dropFirst(idx))
 
@@ -995,13 +1364,24 @@ public actor TurnCoordinator {
                 // BLOCKER 1 + H1 FIX: Query REAL frontmost app & resolve explicit target app bundle ID before SafetyGate!
                 let liveFrontBefore = await environment.frontmostApp()
                 var targetEl: AXElementInfo?
+                var resolvedTargetBundleID: String?
                 if (call.name == "ax_press" || call.name == "ax_set_value"),
                    let tid = try? call.arguments.optionalString("table_id"),
                    let eid = try? call.arguments.optionalInt("element_id") {
                     targetEl = await environment.lookupElement(tableID: tid, elementID: eid)
+                } else if call.name == "pointer" || call.name == "click_point",
+                          let px = try? call.arguments.optionalDouble("x"),
+                          let py = try? call.arguments.optionalDouble("y") {
+                    let sid = try? call.arguments.optionalString("shot_id")
+                    if let hit = await environment.inspectPoint(shotID: sid, x: px, y: py, coordinateSpace: config.coordinateSpace) {
+                        targetEl = hit.element
+                        if let bid = hit.bundleID {
+                            resolvedTargetBundleID = bid
+                        }
+                    }
                 }
-                var resolvedTargetBundleID: String?
-                if let explicitApp = try? call.arguments.optionalString("app"), !explicitApp.isEmpty {
+                if resolvedTargetBundleID == nil,
+                   let explicitApp = try? call.arguments.optionalString("app"), !explicitApp.isEmpty {
                     resolvedTargetBundleID = await environment.resolveBundleID(for: explicitApp)
                 }
 
@@ -1106,6 +1486,10 @@ public actor TurnCoordinator {
                 if dispatched.readSensitive {
                     recentSensitiveRead = true
                 }
+                if let vision = dispatched.visionAttachment {
+                    pendingVisionAttachments.append(vision)
+                    visionStepNext = true
+                }
 
                 // Zero-progress AX loop guard: if repeated `get_ax_elements` calls keep returning the
                 // exact same unchanged AX table, first escalate to ONE thinking+planning recovery turn
@@ -1161,6 +1545,13 @@ public actor TurnCoordinator {
                     )
                 }
             }
+
+            // Append any screenshots captured during this tool batch as multimodal `user` messages
+            // strictly AFTER all `tool` responses so OpenAI/sfnx message ordering stays valid.
+            for vision in pendingVisionAttachments {
+                let msg = thread.appendVisionObservation(shotID: vision.shotID, jpeg: vision.jpeg, caption: vision.caption)
+                persistTurnSafe(role: "user", content: extractUserText(msg))
+            }
         }
 
         return finishTurn(
@@ -1182,11 +1573,93 @@ public actor TurnCoordinator {
         var clipboardRead: String? = nil
         var redactDiskPersistence: Bool = false
         var axTableHash: String? = nil
+        var visionAttachment: (shotID: String, jpeg: Data, caption: String)? = nil
     }
 
     private func dispatchTool(_ call: ToolCall) async -> DispatchOutcome {
         do {
             switch call.name {
+            case "look_at_screen":
+                let scope = (try? call.arguments.optionalString("scope")) ?? "window"
+                let app = try call.arguments.optionalString("app")
+                let captured = await environment.captureScreen(
+                    scope: scope,
+                    appName: app,
+                    maxEdge: config.maxScreenshotEdge,
+                    jpegQuality: config.jpegQuality,
+                    excludedBundleIDs: config.excludedBundleIDs
+                )
+                switch captured {
+                case .failed(let err):
+                    return DispatchOutcome(
+                        ok: false,
+                        detail: err,
+                        json: encodeToolJSON(["ok": .bool(false), "error": .string("capture_failed"), "detail": .string(err)])
+                    )
+                case .captured(let shot):
+                    let coordSpace = config.coordinateSpace == .pixels ? "pixels" : "norm1000"
+                    let sensitive = SafetyGate.isMessagingApp(appName: shot.appName, bundleID: shot.bundleID)
+                    if !shot.frameHash.isEmpty, let existingID = activeShotsByHash[shot.frameHash] {
+                        let payload = encodeToolJSON([
+                            "ok": .bool(true),
+                            "shot_id": .string(existingID),
+                            "reused": .bool(true),
+                            "width": .int(shot.width),
+                            "height": .int(shot.height),
+                            "coord_space": .string(coordSpace),
+                            "note": .string("Screen unchanged since shot \(existingID); refer to the earlier screenshot."),
+                        ])
+                        return DispatchOutcome(
+                            ok: true,
+                            detail: "Reused unchanged screenshot \(existingID)",
+                            json: payload,
+                            readSensitive: sensitive
+                        )
+                    }
+                    if !shot.frameHash.isEmpty {
+                        activeShotsByHash[shot.frameHash] = shot.shotID
+                    }
+                    let appLabel = shot.appName ?? (scope == "display" ? "Display" : "Frontmost")
+                    let caption = "[Screenshot \(shot.shotID) of \(appLabel) (\(shot.width)x\(shot.height), coords: \(coordSpace == "pixels" ? "pixels" : "norm1000 0..1000"), cropped=\(shot.cropped), redacted_secure_fields=\(shot.redactedFieldCount))]"
+                    let payload = encodeToolJSON([
+                        "ok": .bool(true),
+                        "shot_id": .string(shot.shotID),
+                        "reused": .bool(false),
+                        "width": .int(shot.width),
+                        "height": .int(shot.height),
+                        "coord_space": .string(coordSpace),
+                        "cropped": .bool(shot.cropped),
+                        "redacted_fields": .int(shot.redactedFieldCount),
+                        "capture_ms": .double(shot.captureMs),
+                    ])
+                    return DispatchOutcome(
+                        ok: true,
+                        detail: "Captured screenshot \(shot.shotID) (\(shot.width)x\(shot.height)) in \(shot.captureMs)ms",
+                        json: payload,
+                        readSensitive: sensitive,
+                        visionAttachment: (shot.shotID, shot.jpeg, caption)
+                    )
+                }
+
+            case "pointer":
+                let action = ((try? call.arguments.optionalString("action")) ?? "click").lowercased()
+                let shotID = try call.arguments.optionalString("shot_id")
+                let x = try call.arguments.requireDouble("x")
+                let y = try call.arguments.requireDouble("y")
+                let toX = try call.arguments.optionalDouble("to_x")
+                let toY = try call.arguments.optionalDouble("to_y")
+                let res = await environment.pointerAction(
+                    action: action,
+                    shotID: shotID,
+                    x: x,
+                    y: y,
+                    toX: toX,
+                    toY: toY,
+                    coordinateSpace: config.coordinateSpace,
+                    excludedBundleIDs: config.excludedBundleIDs
+                )
+                return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
+
             case "open_app":
                 let app = try call.arguments.requireString("app")
                 let res = await environment.openApp(app)
@@ -1522,7 +1995,7 @@ public actor TurnCoordinator {
     }
 
     private static func isFocusDependentInputTool(_ name: String) -> Bool {
-        name == "key_chord" || name == "type_text" || name == "ax_set_value"
+        name == "key_chord" || name == "type_text" || name == "ax_set_value" || name == "pointer" || name == "click_point" || name == "drag"
     }
 
     private func cancellationStatus() -> TurnStatus {

@@ -188,11 +188,11 @@ public enum SafetyGate {
             let explicitAppArg = (try? ctx.arguments.optionalString("app"))
             let targetsAppArg = [
                 "get_ax_elements", "open_app", "query_app", "look_at_screen",
-                "menu_bar", "windows", "browser",
+                "menu_bar", "windows", "browser", "pointer", "click_point",
             ].contains(ctx.toolName)
             let actsOnFrontmost = [
                 "get_ax_elements", "look_at_screen", "ax_press", "ax_set_value",
-                "key_chord", "type_text", "click_point", "scroll", "drag", "read_clipboard", "clipboard",
+                "key_chord", "type_text", "pointer", "click_point", "scroll", "drag", "read_clipboard", "clipboard",
                 "menu_bar", "browser",
             ].contains(ctx.toolName)
 
@@ -312,7 +312,7 @@ public enum SafetyGate {
                 recentSensitiveRead: ctx.recentSensitiveRead
             )
 
-        case "ax_press":
+        case "ax_press", "pointer", "click_point":
             guard let el = ctx.targetElement else { return .allow }
             return evaluateElementPress(el, appLabel: appLabel, inMessaging: inMessaging)
 

@@ -423,7 +423,7 @@ private struct SafetySettingsPane: View {
 
                 permissionRow(
                     title: "Screen Recording",
-                    subtitle: "Used on demand for visual queries and screenshots (Phase 3).",
+                    subtitle: "Used on demand for visual queries, canvas/image apps, and screenshots.",
                     granted: controller.hasScreenRecording,
                     requestTitle: "Register & Prompt",
                     onRequest: {

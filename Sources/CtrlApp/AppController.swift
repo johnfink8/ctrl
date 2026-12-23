@@ -1068,6 +1068,8 @@ final class AppController {
         case "menu_bar": return "Using menu bar…"
         case "windows": return "Managing windows…"
         case "browser": return "Using browser…"
+        case "look_at_screen": return "Looking at screen…"
+        case "pointer": return "Using pointer…"
         case "clipboard": return "Using clipboard…"
         case "read_clipboard": return "Reading clipboard…"
         case "set_clipboard": return "Copying to clipboard…"
