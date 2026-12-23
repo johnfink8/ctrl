@@ -508,14 +508,15 @@ final class AppController {
                 dismissHUD()
                 flushQueuedUtterancesIfReady()
                 return
-            case .pause where isLiveListening:
-                pauseLiveListening()
+            case .pause:
+                pauseLiveListening(cancelActiveTurn: true)
                 return
             case .resume where isLiveListening:
                 resumeLiveListening()
                 flushQueuedUtterancesIfReady()
                 return
             case .stopLive where isLiveListening:
+                haltInFlightWork(reason: "voice mute command")
                 stopLiveListening(disablePersisted: true)
                 setHUD(.acting(status: "Live listening off"))
                 scheduleAutoDismiss(after: 1.2)
@@ -940,8 +941,16 @@ final class AppController {
                     }
                 } else {
                     self.utteranceQueue.clear()
-                    self.setHUD(.acting(status: "Stopped"))
-                    self.scheduleAutoDismiss(after: 1.0)
+                    if result.error?.contains("pause_listening") == true || self.isLivePaused {
+                        self.setHUD(.acting(status: self.isLiveListening ? "Paused — say \"resume control\"" : "Paused"))
+                        self.scheduleAutoDismiss(after: 1.4)
+                    } else if result.error?.contains("stop_listening") == true {
+                        self.setHUD(.acting(status: "Live listening off"))
+                        self.scheduleAutoDismiss(after: 1.2)
+                    } else {
+                        self.setHUD(.acting(status: "Stopped"))
+                        self.scheduleAutoDismiss(after: 1.0)
+                    }
                 }
             case .failed, .limitReached, .stuckAborted:
                 self.answerDeck.stopStreaming(turnID: turnID)
@@ -1167,26 +1176,57 @@ final class AppController {
         }
     }
 
-    func pauseLiveListening() {
-        guard isLiveListening, !isLivePaused else { return }
-        isLivePaused = true
+    private func haltInFlightWork(reason: String) {
+        utteranceQueue.clear()
+        watchWakeupTask?.cancel()
+        watchWakeupTask = nil
+        queuedTurnSource = .liveVoice
+        speaker.stop()
+        if let coord = coordinator {
+            Task { await coord.cancelCurrentTurn(reason: reason) }
+        }
+    }
+
+    func pauseLiveListening(cancelActiveTurn: Bool = true) {
+        if cancelActiveTurn {
+            haltInFlightWork(reason: "voice pause command")
+        } else {
+            utteranceQueue.clear()
+            watchWakeupTask?.cancel()
+            watchWakeupTask = nil
+            speaker.stop()
+        }
+        voiceGeneration &+= 1
+        cancelAllPendingFinalizations()
+        if isLiveListening {
+            isLivePaused = true
+            liveSessionStarted = false
+            liveHasTranscript = false
+            streamingSTT?.cancel()
+            streamingSTT = nil
+            streamingStartTask?.cancel()
+            streamingStartTask = nil
+            eosDetector.reset()
+            onStatusGlyphAccentChanged?(isTurnRunning)
+            setHUD(.acting(status: "Paused — say \"resume control\""))
+            scheduleAutoDismiss(after: 1.4)
+        } else {
+            setHUD(.acting(status: "Paused"))
+            scheduleAutoDismiss(after: 1.2)
+        }
+    }
+
+    func resumeLiveListening() {
+        guard isLiveListening, isLivePaused else { return }
+        voiceGeneration &+= 1
+        cancelAllPendingFinalizations()
+        isLivePaused = false
         liveSessionStarted = false
         liveHasTranscript = false
         streamingSTT?.cancel()
         streamingSTT = nil
         streamingStartTask?.cancel()
         streamingStartTask = nil
-        eosDetector.reset()
-        onStatusGlyphAccentChanged?(isTurnRunning)
-        setHUD(.acting(status: "Paused — say \"resume control\""))
-        scheduleAutoDismiss(after: 1.4)
-    }
-
-    func resumeLiveListening() {
-        guard isLiveListening, isLivePaused else { return }
-        isLivePaused = false
-        liveSessionStarted = false
-        liveHasTranscript = false
         eosDetector.reset()
         onStatusGlyphAccentChanged?(true)
         setHUD(.acting(status: "Resumed"))
@@ -1511,6 +1551,46 @@ final class AppController {
                     self.eosDetector.noteTranscriptUpdate(isFinal: isFinal)
                     if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         self.liveHasTranscript = true
+                    }
+                    // Immediate deterministic wake/pause/resume reaction on high-confidence streaming partials
+                    // so saying "pause control" / "paw control" / "resume control" acts in ~100 ms instead of waiting for EOS.
+                    if let immediate = LiveVoiceCommand.matchImmediatePartial(text) {
+                        if silentWhilePaused || self.isLivePaused {
+                            switch immediate {
+                            case .resume where self.isLiveListening:
+                                CtrlLogger.shared.info("voice", "Immediate partial voice command: resume (\"\(text)\")")
+                                self.resumeLiveListening()
+                                self.flushQueuedUtterancesIfReady()
+                                return
+                            case .stopLive where self.isLiveListening:
+                                CtrlLogger.shared.info("voice", "Immediate partial voice command: stopLive (\"\(text)\")")
+                                self.haltInFlightWork(reason: "voice mute command")
+                                self.stopLiveListening(disablePersisted: true)
+                                self.setHUD(.acting(status: "Live listening off"))
+                                self.scheduleAutoDismiss(after: 1.2)
+                                return
+                            case .pause, .dismissHUD:
+                                break
+                            default:
+                                break
+                            }
+                        } else if self.isLiveListening {
+                            switch immediate {
+                            case .pause:
+                                CtrlLogger.shared.info("voice", "Immediate partial voice command: pause (\"\(text)\")")
+                                self.pauseLiveListening(cancelActiveTurn: true)
+                                return
+                            case .stopLive:
+                                CtrlLogger.shared.info("voice", "Immediate partial voice command: stopLive (\"\(text)\")")
+                                self.haltInFlightWork(reason: "voice mute command")
+                                self.stopLiveListening(disablePersisted: true)
+                                self.setHUD(.acting(status: "Live listening off"))
+                                self.scheduleAutoDismiss(after: 1.2)
+                                return
+                            case .resume, .dismissHUD:
+                                break
+                            }
+                        }
                     }
                 }
                 if !silentWhilePaused, !text.isEmpty, case .listening(_, let lvl, let lm) = self.hudState {
@@ -1852,7 +1932,27 @@ final class AppController {
         do {
             let systemPrompt = try PromptLoader.load("system.md")
             let client = SfnxClient(baseURL: config.serverBaseURL)
-            let env = LiveDesktopEnvironment(dryRun: false)
+            let env = LiveDesktopEnvironment(dryRun: false) { [weak self] action, reason in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    CtrlLogger.shared.info("voice", "pause tool executed: \(action.rawValue)\(reason.map { " (\($0))" } ?? "")")
+                    switch action {
+                    case .pauseListening:
+                        self.pauseLiveListening(cancelActiveTurn: false)
+                    case .interrupt:
+                        self.utteranceQueue.clear()
+                        self.speaker.stop()
+                        self.setHUD(.acting(status: "Stopped"))
+                        self.scheduleAutoDismiss(after: 1.0)
+                    case .stopListening:
+                        self.utteranceQueue.clear()
+                        self.speaker.stop()
+                        self.stopLiveListening(disablePersisted: true)
+                        self.setHUD(.acting(status: "Live listening off"))
+                        self.scheduleAutoDismiss(after: 1.2)
+                    }
+                }
+            }
             self.coordinator = try TurnCoordinator(
                 inference: client,
                 environment: env,
@@ -1989,6 +2089,7 @@ final class AppController {
         case "search_history": return "Searching history…"
         case "skill": return "Using skills…"
         case "watch": return "Setting up watch…"
+        case "pause": return "Pausing…"
         default: return "Running \(name)…"
         }
     }

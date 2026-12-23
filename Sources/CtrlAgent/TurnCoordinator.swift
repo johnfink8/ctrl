@@ -175,6 +175,7 @@ public protocol DesktopEnvironment: Sendable {
     func runningAppNames(excluding excludedBundleIDs: [String]) async -> [String]
     func touchShot(id: String) async -> Bool
     func touchShot(id: String, refreshedFrom freshID: String?) async -> Bool
+    func controlSession(action: SessionControlAction, reason: String?) async -> ToolExecutionResult
     func resetCancellation() async
     func releaseHeldInput() async
     func resolveBundleID(for appName: String) async -> String?
@@ -188,6 +189,9 @@ public extension DesktopEnvironment {
     func touchShot(id: String) async -> Bool { true }
     func touchShot(id: String, refreshedFrom freshID: String?) async -> Bool {
         await touchShot(id: id)
+    }
+    func controlSession(action: SessionControlAction, reason: String?) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: true, detail: "Session control: \(action.rawValue)", via: "stub", data: ["action": action.rawValue])
     }
     func resetCancellation() async {}
     func captureAppAX(appName: String?, limit: Int, filter: String?) async -> CapturedAXContext? {
@@ -301,6 +305,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
 
     private let executor: DesktopExecutor
     private let capturer = ScreenCapturer()
+    private let onSessionControl: (@Sendable (SessionControlAction, String?) -> Void)?
     private var tables = ElementTableStore<AXNode>(capacity: 8)
     private var shots: [StoredShot] = []
     private var shotCounter = 0
@@ -338,8 +343,12 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         )
     }
 
-    public init(dryRun: Bool = false) {
+    public init(
+        dryRun: Bool = false,
+        onSessionControl: (@Sendable (SessionControlAction, String?) -> Void)? = nil
+    ) {
         self.executor = DesktopExecutor(dryRun: dryRun)
+        self.onSessionControl = onSessionControl
     }
 
     public var isDryRun: Bool { executor.dryRun }
@@ -945,8 +954,9 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             )
         }
 
-        // Lightweight (~20ms) visual luma-grid verification catches silent in-window layout shifts,
+        // Lightweight (~20ms) area-averaged luma-grid verification catches silent in-window layout shifts,
         // newly streamed content, or modals even when app/window title/bounds did not change.
+        // If a diff triggers, confirm once after 60 ms so transient hover/redraw flicker never causes false refusals.
         if !executor.dryRun, let beforeGrid = shot.lumaGrid {
             let normStart: (x: Double, y: Double) = coordinateSpace == .norm1000
                 ? (x, y)
@@ -956,15 +966,30 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                     ? (toX!, toY!)
                     : (toX! / Double(max(1, shot.mapping.shotW)) * 1000.0, toY! / Double(max(1, shot.mapping.shotH)) * 1000.0))
                 : nil
-            if let afterGrid = await capturer.captureLumaGrid(scope: shot.captureScope, excludedBundleIDs: excludedBundleIDs),
-               case .stale(let reason) = ShotFreshnessGuard.compareLumaGrids(
+            if let afterGrid = await capturer.captureLumaGrid(scope: shot.captureScope, maxEdge: 640, excludedBundleIDs: excludedBundleIDs),
+               case .stale(let firstReason) = ShotFreshnessGuard.compareLumaGrids(
                    before: beforeGrid,
                    after: afterGrid,
                    shotID: shot.id,
                    normPoint: normStart,
                    destNormPoint: normDest
                ) {
-                return ToolExecutionResult(ok: false, errorCode: "stale_screenshot", detail: reason, via: "shot-visual-guard")
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                let confirmedReason: String?
+                if let confirmGrid = await capturer.captureLumaGrid(scope: shot.captureScope, maxEdge: 640, excludedBundleIDs: excludedBundleIDs) {
+                    confirmedReason = ShotFreshnessGuard.compareLumaGrids(
+                        before: beforeGrid,
+                        after: confirmGrid,
+                        shotID: shot.id,
+                        normPoint: normStart,
+                        destNormPoint: normDest
+                    ).staleReason
+                } else {
+                    confirmedReason = firstReason
+                }
+                if let reason = confirmedReason {
+                    return ToolExecutionResult(ok: false, errorCode: "stale_screenshot", detail: reason, via: "shot-visual-guard")
+                }
             }
         }
 
@@ -1330,6 +1355,32 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         }
         shots.append(entry)
         return true
+    }
+
+    public func controlSession(action: SessionControlAction, reason: String?) -> ToolExecutionResult {
+        executor.cancelActiveActions()
+        executor.releaseAll()
+        if executor.dryRun {
+            return ToolExecutionResult(
+                ok: true,
+                detail: "Dry-run: would \(action.rawValue)\(reason.map { " (\($0))" } ?? "")",
+                via: "dry-run",
+                data: ["action": action.rawValue]
+            )
+        }
+        onSessionControl?(action, reason)
+        let label: String
+        switch action {
+        case .pauseListening: label = "Paused listening and halted current turn"
+        case .interrupt: label = "Halted current turn"
+        case .stopListening: label = "Stopped live listening and halted current turn"
+        }
+        return ToolExecutionResult(
+            ok: true,
+            detail: reason.map { "\(label) (\($0))" } ?? label,
+            via: "session-control",
+            data: ["action": action.rawValue]
+        )
     }
 
     public func resetCancellation() {
@@ -3080,6 +3131,20 @@ public actor TurnCoordinator {
                 onEvent?(.toolFinished(name: call.name, ok: dispatched.ok, detail: dispatched.detail))
                 appendAndPersistTool(call: call, json: toolJSONToPersist, redactDisk: dispatched.redactDiskPersistence)
 
+                if let haltAction = dispatched.haltTurnAction {
+                    balanceSkippedTools(Array(remaining.dropFirst()), reason: "halted by pause(\(haltAction.rawValue))")
+                    midTurnInbox.removeAll()
+                    await environment.releaseHeldInput()
+                    return finishTurn(
+                        traceID: traceID, status: .cancelled, userText: userText, frontApp: liveFrontBefore?.name ?? initialFront?.name,
+                        answer: "", speakText: "", printText: "",
+                        invocations: invocations, steps: step,
+                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
+                        ttft: firstTTFT, startNanos: tStart, error: "paused by tool (\(haltAction.rawValue))",
+                        hadNarration: hadPreToolNarration
+                    )
+                }
+
                 if breakForThinkingRecovery {
                     balanceSkippedTools(Array(remaining.dropFirst()), reason: "paused batch for thinking recovery after unchanged screen/AX")
                     break
@@ -3149,6 +3214,7 @@ public actor TurnCoordinator {
         var axTableHash: String? = nil
         var reusedScreenshot: Bool = false
         var visionAttachment: (shotID: String, jpeg: Data, caption: String, frameHash: String)? = nil
+        var haltTurnAction: SessionControlAction? = nil
     }
 
     private func validatePointerCallArguments(
@@ -3314,6 +3380,24 @@ public actor TurnCoordinator {
                     return await handleStaleTarget(res)
                 }
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResultWithData(res))
+
+            case "pause":
+                let rawAction = ((try call.arguments.optionalString("action")) ?? "pause_listening")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                guard let parsedAction = SessionControlAction(rawValue: rawAction) else {
+                    let msg = "Invalid pause action '\(rawAction)'; expected pause_listening, interrupt, or stop_listening."
+                    return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
+                }
+                let reason = try call.arguments.optionalString("reason")?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanReason = (reason?.isEmpty == false) ? reason : nil
+                let res = await environment.controlSession(action: parsedAction, reason: cleanReason)
+                return DispatchOutcome(
+                    ok: res.ok,
+                    detail: res.detail,
+                    json: encodeExecResultWithData(res),
+                    haltTurnAction: res.ok ? parsedAction : nil
+                )
 
             case "pointer":
                 let action = try call.arguments.requireString("action").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

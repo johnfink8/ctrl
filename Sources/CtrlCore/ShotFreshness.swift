@@ -129,21 +129,69 @@ public enum ShotFreshnessGuard {
         return .fresh
     }
 
-    /// Compares two equal-sized luma grids (e.g. 256×160 from `FrameGate.grid`) to detect silent visual
+    public static let defaultGridCols = 32
+    public static let defaultGridRows = 20
+
+    /// Computes a resolution-invariant area-averaged luma grid (`cols × rows`, default 32×20)
+    /// from a 32-bit BGRA pixel buffer. Unlike single-pixel point sampling, area averaging keeps
+    /// high-contrast text/UI windows invariant across capture scales (e.g. 1280px vs 320px).
+    public static func boxLumaGrid(
+        bgraBytes: UnsafeRawPointer,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        cols: Int = defaultGridCols,
+        rows: Int = defaultGridRows
+    ) -> [UInt8] {
+        guard width > 0, height > 0, cols > 0, rows > 0 else { return [] }
+        let p = bgraBytes.assumingMemoryBound(to: UInt8.self)
+        var out = [UInt8](repeating: 0, count: cols * rows)
+        // Subsample within very large cells (stride <= 2px) to keep runtime under 0.3 ms on Retina buffers
+        // while still averaging tens to hundreds of pixels per cell.
+        let yStep = max(1, (height / rows) / 8)
+        let xStep = max(1, (width / cols) / 8)
+
+        for r in 0..<rows {
+            let y0 = (r * height) / rows
+            let y1 = max(y0 + 1, ((r + 1) * height) / rows)
+            for c in 0..<cols {
+                let x0 = (c * width) / cols
+                let x1 = max(x0 + 1, ((c + 1) * width) / cols)
+                var sum = 0
+                var count = 0
+                var y = y0
+                while y < y1 {
+                    let rowPtr = p + y * bytesPerRow
+                    var x = x0
+                    while x < x1 {
+                        let o = x * 4
+                        sum += (Int(rowPtr[o]) * 29 + Int(rowPtr[o + 1]) * 150 + Int(rowPtr[o + 2]) * 77) >> 8
+                        count += 1
+                        x += xStep
+                    }
+                    y += yStep
+                }
+                out[r * cols + c] = count > 0 ? UInt8(clamping: sum / count) : 0
+            }
+        }
+        return out
+    }
+
+    /// Compares two equal-sized area-averaged luma grids (default 32×20) to detect silent visual
     /// layout shifts (modals, scrolled web content, newly streamed blocks moving the target) while
-    /// tolerating tiny localized noise like blinking cursors or clock ticks elsewhere on screen.
+    /// tolerating capture-scale differences, blinking cursors, clock ticks, and subtle hover flicker.
     public static func compareLumaGrids(
         before: [UInt8],
         after: [UInt8],
-        cols: Int = 256,
-        rows: Int = 160,
+        cols: Int = defaultGridCols,
+        rows: Int = defaultGridRows,
         shotID: String,
         normPoint: (x: Double, y: Double),
         destNormPoint: (x: Double, y: Double)? = nil,
-        pixelThreshold: Int = 18,
-        maxGlobalChangedFraction: Double = 0.18,
-        maxLocalChangedFraction: Double = 0.35,
-        localRadiusNorm: Double = 40.0
+        pixelThreshold: Int = 22,
+        maxGlobalChangedFraction: Double = 0.22,
+        maxLocalChangedFraction: Double = 0.50,
+        localRadiusNorm: Double = 65.0
     ) -> ShotFreshnessResult {
         let total = cols * rows
         guard total > 0, before.count == total, after.count == total else {

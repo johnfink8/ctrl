@@ -469,8 +469,8 @@ public final class ScreenCapturer: @unchecked Sendable {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
-        return FrameGate.grid(
-            bytes: base,
+        return ShotFreshnessGuard.boxLumaGrid(
+            bgraBytes: base,
             width: CVPixelBufferGetWidth(pb),
             height: CVPixelBufferGetHeight(pb),
             bytesPerRow: CVPixelBufferGetBytesPerRow(pb)

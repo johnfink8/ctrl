@@ -3452,29 +3452,59 @@ struct CtrlAgentTests {
         closedWin.windowBounds = nil
         #expect(!ShotFreshnessGuard.evaluate(captured: captured, current: closedWin, shotID: "s1").isFresh)
 
-        // 8. Visual luma-grid comparison: ignores tiny cursor/clock noise, catches global & local shifts!
-        let cols = 256, rows = 160
+        // 8. Visual luma-grid comparison: resolution-invariant 32×20 box averaging ignores 1280px vs 320px scale & clock ticks, catches real shifts!
+        let cols = ShotFreshnessGuard.defaultGridCols
+        let rows = ShotFreshnessGuard.defaultGridRows
         let baseline = [UInt8](repeating: 40, count: cols * rows)
         #expect(ShotFreshnessGuard.compareLumaGrids(before: baseline, after: baseline, shotID: "s1", normPoint: (500, 900)) == .fresh)
 
-        // Tiny noise in top-right corner (menu clock) does NOT invalidate bottom-center click
-        var clockTick = baseline
-        for r in 0..<4 {
-            for c in (cols - 12)..<cols {
-                clockTick[r * cols + c] = 220
+        // Regression test for the Finder 54% false-positive bug: sharp 1280×800 text stripes vs 320×200 downsampled image MUST match as .fresh!
+        let hiW = 1280, hiH = 800
+        var hiBuf = [UInt8](repeating: 240, count: hiW * hiH * 4)
+        for y in 0..<hiH {
+            for x in 0..<hiW {
+                // High-contrast 2px alternating text-like strokes across the whole window
+                let dark = ((x / 2 + y / 4) % 2 == 0)
+                let v: UInt8 = dark ? 24 : 240
+                let o = (y * hiW + x) * 4
+                hiBuf[o] = v; hiBuf[o + 1] = v; hiBuf[o + 2] = v; hiBuf[o + 3] = 255
             }
         }
+        let loW = 320, loH = 200
+        var loBuf = [UInt8](repeating: 0, count: loW * loH * 4)
+        for y in 0..<loH {
+            for x in 0..<loW {
+                var sum = 0
+                for dy in 0..<4 {
+                    for dx in 0..<4 {
+                        let o = ((y * 4 + dy) * hiW + (x * 4 + dx)) * 4
+                        sum += Int(hiBuf[o])
+                    }
+                }
+                let avg = UInt8(sum / 16)
+                let loO = (y * loW + x) * 4
+                loBuf[loO] = avg; loBuf[loO + 1] = avg; loBuf[loO + 2] = avg; loBuf[loO + 3] = 255
+            }
+        }
+        let hiGrid = hiBuf.withUnsafeBytes { ShotFreshnessGuard.boxLumaGrid(bgraBytes: $0.baseAddress!, width: hiW, height: hiH, bytesPerRow: hiW * 4) }
+        let loGrid = loBuf.withUnsafeBytes { ShotFreshnessGuard.boxLumaGrid(bgraBytes: $0.baseAddress!, width: loW, height: loH, bytesPerRow: loW * 4) }
+        #expect(ShotFreshnessGuard.compareLumaGrids(before: hiGrid, after: loGrid, shotID: "s_finder", normPoint: (500, 500)) == .fresh)
+
+        // Tiny noise in top-right corner (menu clock) does NOT invalidate bottom-center click
+        var clockTick = baseline
+        clockTick[cols - 1] = 220
+        clockTick[cols - 2] = 220
         #expect(ShotFreshnessGuard.compareLumaGrids(before: baseline, after: clockTick, shotID: "s1", normPoint: (500, 900)) == .fresh)
 
-        // Global layout shift (>18% of frame) -> stale!
+        // Global layout shift (>22% of frame) -> stale!
         var bigShift = baseline
-        for i in 0..<(cols * rows / 4) { bigShift[i] = 200 }
+        for i in 0..<(cols * rows / 3) { bigShift[i] = 200 }
         #expect(!ShotFreshnessGuard.compareLumaGrids(before: baseline, after: bigShift, shotID: "s1", normPoint: (500, 900)).isFresh)
 
-        // Localized shift right at target (500, 900) -> stale even though <2% of full frame!
+        // Localized shift right at target (500, 900) -> stale even though small fraction of full frame!
         var localShift = baseline
-        let targetR0 = Int(0.86 * Double(rows)), targetR1 = Int(0.94 * Double(rows))
-        let targetC0 = Int(0.46 * Double(cols)), targetC1 = Int(0.54 * Double(cols))
+        let targetR0 = Int(0.83 * Double(rows)), targetR1 = min(rows, Int(0.97 * Double(rows)) + 1)
+        let targetC0 = Int(0.43 * Double(cols)), targetC1 = min(cols, Int(0.57 * Double(cols)) + 1)
         for r in targetR0..<targetR1 {
             for c in targetC0..<targetC1 {
                 localShift[r * cols + c] = 210
@@ -3609,5 +3639,121 @@ struct CtrlAgentTests {
             return false
         }
         #expect(hasRefreshedVisionAttachment, "Expected stale pointer refusal to attach refreshed screenshot s2 JPEG")
+    }
+
+    @Test("Voice pause control: fuzzy STT near-misses, immediate partials, built-in hotwords, and deterministic pause tool halting turn")
+    func voicePauseControlAndPauseTool() async throws {
+        // 1. Phonetic / fuzzy near-misses at EOS match cleanly
+        for phrase in [
+            "pause control", "pause, control", "pause ctrl", "pause c t r l",
+            "paw control", "paw, control", "paws control", "pour control", "pore control", "paul control",
+            "paw patrol", "paws patrol", "pause patrol", "pause controller",
+            "control pause", "ctrl pause", "hey pause control please", "okay paw control",
+            "pause listening", "pause yourself", "pause mic",
+        ] {
+            #expect(LiveVoiceCommand.match(phrase) == .pause, "Expected .pause for: \(phrase)")
+        }
+        for phrase in [
+            "resume control", "resume patrol", "presume control", "unpause patrol",
+            "control resume", "hey resume control please", "unpause",
+        ] {
+            #expect(LiveVoiceCommand.match(phrase) == .resume, "Expected .resume for: \(phrase)")
+        }
+        for phrase in ["mute control", "mute patrol", "control mute", "stop listening", "go quiet"] {
+            #expect(LiveVoiceCommand.match(phrase) == .stopLive, "Expected .stopLive for: \(phrase)")
+        }
+
+        // Must NOT false-trigger on media playback or longer TV/conversational sentences
+        for nonCommand in [
+            "pause", "pause the video", "pause spotify", "watch paw patrol",
+            "paw patrol is on a roll", "take control of the window", "mission control",
+            "resume playing", "open my resume", "mute volume",
+        ] {
+            #expect(LiveVoiceCommand.match(nonCommand) == nil, "Expected nil for: \(nonCommand)")
+        }
+
+        // Immediate partial matching: high-confidence control commands fire early; "paw patrol" waits for EOS
+        #expect(LiveVoiceCommand.matchImmediatePartial("pause control") == .pause)
+        #expect(LiveVoiceCommand.matchImmediatePartial("paw control") == .pause)
+        #expect(LiveVoiceCommand.matchImmediatePartial("pour control") == .pause)
+        #expect(LiveVoiceCommand.matchImmediatePartial("resume control") == .resume)
+        #expect(LiveVoiceCommand.matchImmediatePartial("mute control") == .stopLive)
+        #expect(LiveVoiceCommand.matchImmediatePartial("paw patrol") == nil)
+
+        // 2. Built-in voice-control hotwords are always present
+        let hw = HotwordBuilder.build(store: nil, inventory: nil)
+        #expect(hw.contains("pause control"))
+        #expect(hw.contains("resume control"))
+        #expect(hw.contains("mute control"))
+
+        // 3. `pause` tool deterministically halts the in-flight turn, skips trailing tools in the batch, and invokes controlSession
+        actor MockPauseEnv: DesktopEnvironment {
+            var isDryRun: Bool { false }
+            var sessionActions: [(SessionControlAction, String?)] = []
+            var openedApps: [String] = []
+            var releasedInput = 0
+            func frontmostApp() -> FrontmostAppInfo? { FrontmostAppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 10) }
+            func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
+            func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
+            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
+            func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openApp(_ name: String) -> ToolExecutionResult {
+                openedApps.append(name)
+                return ToolExecutionResult(ok: true, detail: "Opened \(name)", via: "mock")
+            }
+            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
+            func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func scrollAtPointer(dyPx: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
+            func controlSession(action: SessionControlAction, reason: String?) -> ToolExecutionResult {
+                sessionActions.append((action, reason))
+                return ToolExecutionResult(ok: true, detail: "Paused", via: "mock", data: ["action": action.rawValue])
+            }
+            func releaseHeldInput() { releasedInput += 1 }
+        }
+
+        let pauseEnv = MockPauseEnv()
+        let pauseCall = try ToolCall.parse(id: "p1", name: "pause", rawArguments: "{\"action\":\"pause_listening\",\"reason\":\"user asked to pause\"}")
+        let trailingOpen = try ToolCall.parse(id: "p2", name: "open_app", rawArguments: "{\"app\":\"Safari\"}")
+        let backend = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [pauseCall, trailingOpen], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Should never run\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let coord = try TurnCoordinator(
+            inference: backend,
+            environment: pauseEnv,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-pause-tool-\(UUID().uuidString)")),
+            systemPrompt: "System."
+        )
+        let res = await coord.runTurn(userText: "Hold on, pause yourself for a minute", captureAX: false)
+        #expect(res.status == .cancelled)
+        #expect(res.steps == 1) // halted immediately, zero extra LLM calls!
+        #expect(res.error?.contains("pause_listening") == true)
+        #expect(await pauseEnv.openedApps.isEmpty) // trailing open_app was skipped!
+        #expect(await pauseEnv.releasedInput >= 1)
+        let acts = await pauseEnv.sessionActions
+        #expect(acts.count == 1 && acts[0].0 == .pauseListening && acts[0].1 == "user asked to pause")
+
+        // Unknown pause action fails loudly
+        let badPause = try ToolCall.parse(id: "p3", name: "pause", rawArguments: "{\"action\":\"hibernate\"}")
+        let badBackend = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [badPause], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Invalid action.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let badCoord = try TurnCoordinator(
+            inference: badBackend,
+            environment: pauseEnv,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-pause-bad-\(UUID().uuidString)")),
+            systemPrompt: "System."
+        )
+        let badRes = await badCoord.runTurn(userText: "Hibernate", captureAX: false)
+        #expect(badRes.status == .completed)
+        #expect(!badRes.toolInvocations[0].ok)
     }
 }

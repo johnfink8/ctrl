@@ -283,6 +283,25 @@ public enum ToolRegistry {
             ]
         ),
         ToolDefinition(
+            name: "pause",
+            description: "Deterministically halt the current in-flight turn immediately (cancelling any remaining queued actions and releasing held input) and optionally pause or stop Live Mode listening. Call this whenever the user asks ctrl to pause, hold on, stop listening, or stop what it is doing (including via mid-turn updates).",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["pause_listening", "interrupt", "stop_listening"],
+                        "description": "What to do: \"pause_listening\" (default: halt current turn and pause Live Mode until \"resume control\"), \"interrupt\" (halt current turn only without pausing Live Mode), or \"stop_listening\" (halt current turn and disable Live Mode).",
+                    ],
+                    "reason": [
+                        "type": "string",
+                        "description": "Optional short reason (e.g. \"user asked to pause\").",
+                    ],
+                ],
+                "required": [],
+            ]
+        ),
+        ToolDefinition(
             name: "pointer",
             description: "Visual fallback pointer action (`click`, `double_click`, `right_click`, or `drag`) using coordinates from the latest `look_at_screen` shot (`norm1000` 0..1000 by default). Use ONLY when `ax_press`/`ax_set_value`/`browser`/`menu_bar` cannot reach the target. Hard-refuses stale screenshots after app switches, window moves/title changes, scrolling, or visual layout shifts and automatically attaches a fresh screenshot.",
             parameters: [

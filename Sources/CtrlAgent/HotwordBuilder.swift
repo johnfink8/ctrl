@@ -50,6 +50,11 @@ public enum HotwordBuilder {
             if let l = el.label { push(l) }
         }
 
+        // 3.5: Built-in local voice-control commands so Apple Dictation hears "pause control" instead of "Paw Patrol".
+        for builtin in ["pause control", "resume control", "mute control", "stop control"] {
+            push(builtin)
+        }
+
         // 4: Projects & installed apps
         if let inv = inventory {
             for p in inv.projects { push(p) }
