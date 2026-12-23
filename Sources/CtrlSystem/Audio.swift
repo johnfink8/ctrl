@@ -187,6 +187,9 @@ public final class MicStreamer: @unchecked Sendable {
         if enableVoiceProcessing {
             do {
                 try input.setVoiceProcessingEnabled(true)
+                // Disable Automatic Gain Control so VPIO never boosts distant TV/phone audio up into VAD range,
+                // while keeping hardware Acoustic Echo Cancellation (AEC) active for voice barge-in.
+                input.isVoiceProcessingAGCEnabled = false
                 if #available(macOS 14.0, *) {
                     input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
                         enableAdvancedDucking: false,
@@ -239,7 +242,7 @@ public final class MicStreamer: @unchecked Sendable {
         timePitch = pitch
         voiceProcessingActive = vpActive
         running = true
-        CtrlLogger.shared.info("audio", "MicStreamer started (aec=\(vpActive), sampleRate=\(Int(fmt.sampleRate))Hz, ch=\(fmt.channelCount))")
+        CtrlLogger.shared.info("audio", "MicStreamer started (aec=\(vpActive), agc=\(input.isVoiceProcessingAGCEnabled), sampleRate=\(Int(fmt.sampleRate))Hz, ch=\(fmt.channelCount))")
     }
 
     public static func tapFormat(hardware: AVAudioFormat, node: AVAudioFormat) -> AVAudioFormat {
