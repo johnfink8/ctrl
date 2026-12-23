@@ -1561,9 +1561,44 @@ public final class DesktopExecutor: @unchecked Sendable {
         return launchTarget(.link(url: url), activate: activate)
     }
 
+    public static var defaultCaptureDirectoryURL: URL {
+        URL(fileURLWithPath: "/tmp/ctrl-captures", isDirectory: true)
+    }
+
+    /// Saves lossless PNG bytes to `/tmp/ctrl-captures/cap-<timestamp>-<hex>.png` and verifies it exists on disk.
+    public static func saveCapturedPNG(
+        _ pngData: Data,
+        directory: URL = defaultCaptureDirectoryURL,
+        prefix: String = "cap"
+    ) throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        let rand = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(6).lowercased()
+        let fileURL = directory.appendingPathComponent("\(prefix)-\(f.string(from: Date()))-\(rand).png")
+        try pngData.write(to: fileURL, options: .atomic)
+        guard fm.fileExists(atPath: fileURL.path) else {
+            throw CaptureError.captureFailed("Saved PNG file vanished after write: \(fileURL.path)")
+        }
+        return fileURL
+    }
+
     public func readClipboard() -> ToolExecutionResult {
-        let text = NSPasteboard.general.string(forType: .string) ?? ""
-        return ToolExecutionResult(ok: true, detail: "Read \(text.count) chars from clipboard", via: "nspasteboard", data: ["text": text])
+        let pb = NSPasteboard.general
+        let text = pb.string(forType: .string) ?? ""
+        let types = pb.types ?? []
+        let hasImage = types.contains(.png) || types.contains(.tiff)
+        let detail = hasImage && text.isEmpty
+            ? "Clipboard contains an image (no plain text)"
+            : "Read \(text.count) chars from clipboard\(hasImage ? " (clipboard also holds an image)" : "")"
+        return ToolExecutionResult(
+            ok: true,
+            detail: detail,
+            via: "nspasteboard",
+            data: ["text": text, "has_image": hasImage ? "true" : "false"]
+        )
     }
 
     public func setClipboard(_ text: String) -> ToolExecutionResult {
@@ -1579,6 +1614,58 @@ public final class DesktopExecutor: @unchecked Sendable {
             detail: ok ? "Wrote \(text.count) chars to clipboard" : "Failed to write to clipboard",
             via: "nspasteboard"
         )
+    }
+
+    /// Writes PNG (and TIFF fallback for native AppKit apps) onto `NSPasteboard.general` so `⌘V` attaches
+    /// the image cleanly in Antigravity, Claude, Slack, Mail, Notes, and Messages.
+    public func writeClipboardImage(pngData: Data) -> ToolExecutionResult {
+        guard !pngData.isEmpty else {
+            return ToolExecutionResult(ok: false, errorCode: "empty_image", detail: "Cannot write empty PNG data to clipboard.", via: "none")
+        }
+        if dryRun {
+            return ToolExecutionResult(ok: true, detail: "Dry-run: would copy PNG image (\(pngData.count) bytes) to clipboard", via: "dry-run")
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let item = NSPasteboardItem()
+        item.setData(pngData, forType: .png)
+        if let nsImg = NSImage(data: pngData), let tiff = nsImg.tiffRepresentation {
+            item.setData(tiff, forType: .tiff)
+        }
+        let ok = pb.writeObjects([item])
+        return ToolExecutionResult(
+            ok: ok,
+            errorCode: ok ? nil : "clipboard_write_failed",
+            detail: ok ? "Copied PNG image (\(pngData.count) bytes) to clipboard" : "Failed to write PNG image to clipboard",
+            via: "nspasteboard-image",
+            data: ["bytes": "\(pngData.count)"]
+        )
+    }
+
+    /// Loads an image file from disk (PNG, JPEG, TIFF, WebP, HEIC), converts to PNG if needed, and places it on the clipboard.
+    public func writeClipboardImageFile(atPath rawPath: String) -> ToolExecutionResult {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "clipboard(action=\"write_image\") requires a non-empty path.", via: "none")
+        }
+        let expanded = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).standardizedFileURL.path
+        guard FileManager.default.fileExists(atPath: expanded) else {
+            return ToolExecutionResult(ok: false, errorCode: "file_not_found", detail: "Image file not found: \(expanded)", via: "none")
+        }
+        guard let rawData = try? Data(contentsOf: URL(fileURLWithPath: expanded)), !rawData.isEmpty else {
+            return ToolExecutionResult(ok: false, errorCode: "file_unreadable", detail: "Could not read image file: \(expanded)", via: "none")
+        }
+        // Validate it is actually a decodable image and normalize to PNG so Electron/WebKit apps accept it reliably.
+        guard let src = CGImageSourceCreateWithData(rawData as CFData, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
+              let pngData = ScreenCapturer.encodePNG(cg) else {
+            return ToolExecutionResult(ok: false, errorCode: "invalid_image", detail: "File is not a valid image: \(expanded)", via: "none")
+        }
+        var res = writeClipboardImage(pngData: pngData)
+        res.data["path"] = expanded
+        res.data["width"] = "\(cg.width)"
+        res.data["height"] = "\(cg.height)"
+        return res
     }
 
     public func releaseAll() {

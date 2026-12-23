@@ -118,6 +118,18 @@ public protocol DesktopEnvironment: Sendable {
         jpegQuality: Double,
         excludedBundleIDs: [String]
     ) async -> ScreenCaptureOutcome
+    func captureAndDeliverImage(
+        scope: String,
+        appName: String?,
+        shotID: String?,
+        crop: NormalizedCropRect?,
+        tableID: String?,
+        elementID: Int?,
+        paddingPt: Double,
+        deliver: String,
+        maxEdge: Int,
+        excludedBundleIDs: [String]
+    ) async -> ToolExecutionResult
     func inspectPoint(
         shotID: String?,
         x: Double,
@@ -152,6 +164,7 @@ public protocol DesktopEnvironment: Sendable {
     func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int) async -> CommandRunResult
     func readClipboard() async -> ToolExecutionResult
     func setClipboard(_ text: String) async -> ToolExecutionResult
+    func writeClipboardImageFile(path: String) async -> ToolExecutionResult
     func scrollAtPointer(dyPx: Int) async -> ToolExecutionResult
     func scrollPage(direction: Int, fraction: Double, pages: Int) async -> ToolExecutionResult
     func listMenuItems(appName: String?, filter: String?, limit: Int) async -> (appName: String, items: [MenuItemInfo], truncated: Bool)?
@@ -184,6 +197,23 @@ public extension DesktopEnvironment {
         excludedBundleIDs: [String]
     ) async -> ScreenCaptureOutcome {
         .failed("Screen capture unavailable in this environment.")
+    }
+    func captureAndDeliverImage(
+        scope: String,
+        appName: String?,
+        shotID: String?,
+        crop: NormalizedCropRect?,
+        tableID: String?,
+        elementID: Int?,
+        paddingPt: Double,
+        deliver: String,
+        maxEdge: Int,
+        excludedBundleIDs: [String]
+    ) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "capture_unavailable", detail: "Image capture unavailable in this environment.", via: "none")
+    }
+    func writeClipboardImageFile(path: String) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "clipboard_unavailable", detail: "Clipboard image writing unavailable in this environment.", via: "none")
     }
     func inspectPoint(
         shotID: String?,
@@ -432,6 +462,254 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             ))
         } catch {
             return .failed("\(error)")
+        }
+    }
+
+    public func captureAndDeliverImage(
+        scope rawScope: String,
+        appName: String?,
+        shotID: String?,
+        crop: NormalizedCropRect?,
+        tableID: String?,
+        elementID: Int?,
+        paddingPt: Double,
+        deliver rawDeliver: String,
+        maxEdge: Int,
+        excludedBundleIDs: [String]
+    ) async -> ToolExecutionResult {
+        let scope = rawScope.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let deliver = rawDeliver.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let validScopes: Set<String> = ["window", "display", "region", "element"]
+        guard validScopes.contains(scope) else {
+            return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "Invalid capture_image scope '\(rawScope)'; expected window, display, region, or element.", via: "none")
+        }
+        let validDelivers: Set<String> = ["clipboard", "file", "both"]
+        guard validDelivers.contains(deliver) else {
+            return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "Invalid capture_image deliver '\(rawDeliver)'; expected clipboard, file, or both.", via: "none")
+        }
+        guard (256...3840).contains(maxEdge) else {
+            return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "capture_image max_edge (\(maxEdge)) must be within 256...3840.", via: "none")
+        }
+        guard paddingPt.isFinite, (0.0...64.0).contains(paddingPt) else {
+            return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "capture_image padding_pt (\(paddingPt)) must be finite and within 0...64.", via: "none")
+        }
+
+        let trimmedApp = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitApp = (trimmedApp?.isEmpty == false) ? trimmedApp : nil
+        let trimmedShotID = shotID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitShotID = (trimmedShotID?.isEmpty == false) ? trimmedShotID : nil
+
+        // Validate scope-specific parameters and Excluded Apps BEFORE checking dryRun so invalid
+        // arguments and policy violations always fail loudly.
+        if let explicitApp {
+            let bid = await resolveBundleID(for: explicitApp)
+            if SafetyGate.isExcluded(bundleID: bid, appName: explicitApp, excludedBundleIDs: excludedBundleIDs) {
+                return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "App '\(explicitApp)' is in Excluded Apps (never captured).", via: "none")
+            }
+        }
+
+        if scope == "region" {
+            guard let crop else {
+                return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "capture_image(scope=\"region\") requires x, y, w, and h in norm1000 (0..1000).", via: "none")
+            }
+            do {
+                _ = try ScreenCapturer.cropNormalizedRect(imageWidth: 1000, imageHeight: 1000, crop: crop)
+            } catch {
+                return ToolExecutionResult(ok: false, errorCode: "invalid_crop", detail: "\(error)", via: "none")
+            }
+            if explicitApp == nil, let sid = explicitShotID, resolveShot(sid) == nil {
+                return ToolExecutionResult(ok: false, errorCode: "no_screenshot", detail: "Unknown shot_id '\(sid)'. Call look_at_screen first or omit shot_id.", via: "none")
+            }
+        }
+
+        var elementEntry: ElementEntry<AXNode>? = nil
+        if scope == "element" {
+            guard let tid = tableID?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty,
+                  let eid = elementID else {
+                return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "capture_image(scope=\"element\") requires table_id and element_id.", via: "none")
+            }
+            guard let entry = tables.lookup(table: tid, n: eid) else {
+                return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Unknown table_id '\(tid)' or element #\(eid).", via: "none")
+            }
+            if let owningApp = NSRunningApplication(processIdentifier: entry.snapshot.pid),
+               SafetyGate.isExcluded(bundleID: owningApp.bundleIdentifier, appName: owningApp.localizedName, excludedBundleIDs: excludedBundleIDs) {
+                return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "Element #\(eid) belongs to Excluded App '\(owningApp.localizedName ?? owningApp.bundleIdentifier ?? "excluded")'.", via: "none")
+            }
+            elementEntry = entry
+        }
+
+        if executor.dryRun {
+            return ToolExecutionResult(
+                ok: true,
+                detail: "Dry-run: would capture \(scope) PNG and deliver to \(deliver)",
+                via: "dry-run",
+                data: [
+                    "scope": scope,
+                    "deliver": deliver,
+                    "max_edge": "\(maxEdge)",
+                ]
+            )
+        }
+
+        guard ScreenCapturer.hasPermission else {
+            return ToolExecutionResult(
+                ok: false,
+                errorCode: "no_permission",
+                detail: "Screen Recording permission is not granted. Open ctrl Settings → Safety & Permissions to enable Screen Recording.",
+                via: "none"
+            )
+        }
+
+        let own = ProcessInfo.processInfo.processIdentifier
+        var targetApp: NSRunningApplication? = nil
+        if let explicitApp {
+            guard let found = BrowserInspector.findRunningBrowserApp(explicitApp) ?? Apps.find(explicitApp) else {
+                return ToolExecutionResult(ok: false, errorCode: "app_not_found", detail: "Running app '\(explicitApp)' not found.", via: "none")
+            }
+            if SafetyGate.isExcluded(bundleID: found.bundleIdentifier, appName: found.localizedName, excludedBundleIDs: excludedBundleIDs) {
+                return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "App '\(found.localizedName ?? explicitApp)' is in Excluded Apps (never captured).", via: "none")
+            }
+            targetApp = found
+        }
+
+        let captureScope: CaptureScope
+        var cropNorm1000: NormalizedCropRect? = nil
+
+        switch scope {
+        case "window":
+            if let targetApp {
+                captureScope = .appWindow(pid: targetApp.processIdentifier)
+            } else {
+                if let front = Apps.frontmost, front.processIdentifier != own,
+                   SafetyGate.isExcluded(bundleID: front.bundleIdentifier, appName: front.localizedName, excludedBundleIDs: excludedBundleIDs) {
+                    return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "Frontmost app '\(front.localizedName ?? front.bundleIdentifier ?? "excluded")' is in Excluded Apps (never captured).", via: "none")
+                }
+                captureScope = .frontmostWindow
+            }
+
+        case "display":
+            captureScope = .display(nil)
+
+        case "region":
+            guard let crop else {
+                return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "capture_image(scope=\"region\") requires x, y, w, and h.", via: "none")
+            }
+            if let targetApp {
+                captureScope = .appWindow(pid: targetApp.processIdentifier)
+                cropNorm1000 = crop
+            } else if let sid = explicitShotID, let shot = resolveShot(sid) {
+                if SafetyGate.isExcluded(bundleID: shot.bundleID, appName: shot.appName, excludedBundleIDs: excludedBundleIDs) {
+                    return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "Shot '\(sid)' belongs to an Excluded App (never captured).", via: "none")
+                }
+                if shot.cropped, let pid = shot.targetPID {
+                    captureScope = .appWindow(pid: pid)
+                    cropNorm1000 = crop
+                } else {
+                    let tl = shot.mapping.norm1000ToGlobal(crop.x, crop.y)
+                    let br = shot.mapping.norm1000ToGlobal(crop.x + crop.w, crop.y + crop.h)
+                    captureScope = .region(CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y))
+                }
+            } else {
+                let mapping = Displays.mapping(for: Displays.main)
+                let tl = mapping.norm1000ToGlobal(crop.x, crop.y)
+                let br = mapping.norm1000ToGlobal(crop.x + crop.w, crop.y + crop.h)
+                captureScope = .region(CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y))
+            }
+
+        case "element":
+            guard let entry = elementEntry else {
+                return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Element handle not available.", via: "none")
+            }
+            if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
+                return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)", via: "none")
+            }
+            let rawFrame: CGRect? = entry.ref.frame ?? entry.snapshot.center.map { _ in
+                CGRect(x: entry.info.x, y: entry.info.y, width: entry.info.w, height: entry.info.h)
+            }
+            guard let frame = rawFrame, frame.width >= 2, frame.height >= 2 else {
+                return ToolExecutionResult(ok: false, errorCode: "invalid_crop", detail: "Element #\(entry.info.n ?? 0) has no valid on-screen bounding box.", via: "none")
+            }
+            let padded = frame.insetBy(dx: -paddingPt, dy: -paddingPt)
+            // If the element sits inside its app's active window, capture that window directly and crop
+            // so occluded windows still capture cleanly without switching focus away from Antigravity.
+            if let win = Apps.activeWindowBounds(pid: entry.snapshot.pid), win.w > 2, win.h > 2 {
+                let winRect = CGRect(x: win.x, y: win.y, width: win.w, height: win.h)
+                if winRect.insetBy(dx: -2, dy: -2).contains(frame) {
+                    let clipped = padded.intersection(winRect)
+                    if !clipped.isNull, clipped.width >= 2, clipped.height >= 2 {
+                        captureScope = .appWindow(pid: entry.snapshot.pid)
+                        cropNorm1000 = NormalizedCropRect(
+                            x: Double((clipped.minX - winRect.minX) / winRect.width) * 1000.0,
+                            y: Double((clipped.minY - winRect.minY) / winRect.height) * 1000.0,
+                            w: Double(clipped.width / winRect.width) * 1000.0,
+                            h: Double(clipped.height / winRect.height) * 1000.0
+                        )
+                    } else {
+                        captureScope = .region(padded)
+                    }
+                } else {
+                    captureScope = .region(padded)
+                }
+            } else {
+                captureScope = .region(padded)
+            }
+
+        default:
+            return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "Unsupported capture_image scope '\(scope)'.", via: "none")
+        }
+
+        do {
+            let captured = try await capturer.capture(
+                scope: captureScope,
+                maxEdge: maxEdge,
+                format: .png,
+                cropNorm1000: cropNorm1000,
+                redactSecureFields: true,
+                excludedBundleIDs: excludedBundleIDs
+            )
+            guard let pngData = captured.png, !pngData.isEmpty else {
+                return ToolExecutionResult(ok: false, errorCode: "png_encode_failed", detail: "PNG capture produced empty image data.", via: "none")
+            }
+
+            var clipboardWritten = false
+            var savedPath: String? = nil
+
+            if deliver == "clipboard" || deliver == "both" {
+                let clipRes = executor.writeClipboardImage(pngData: pngData)
+                guard clipRes.ok else {
+                    return ToolExecutionResult(
+                        ok: false,
+                        errorCode: clipRes.errorCode ?? "clipboard_write_failed",
+                        detail: clipRes.detail,
+                        via: clipRes.via
+                    )
+                }
+                clipboardWritten = true
+            }
+            if deliver == "file" || deliver == "both" {
+                let url = try DesktopExecutor.saveCapturedPNG(pngData)
+                savedPath = url.path
+            }
+
+            var data: [String: String] = [
+                "scope": scope,
+                "deliver": deliver,
+                "width": "\(captured.width)",
+                "height": "\(captured.height)",
+                "bytes": "\(pngData.count)",
+                "redacted_fields": "\(captured.redactedFieldCount)",
+                "capture_ms": "\(captured.captureMs)",
+                "clipboard_written": clipboardWritten ? "true" : "false",
+            ]
+            if let savedPath { data["file_path"] = savedPath }
+
+            var targets: [String] = []
+            if clipboardWritten { targets.append("clipboard (PNG+TIFF)") }
+            if let savedPath { targets.append(savedPath) }
+            let detail = "Captured \(captured.width)x\(captured.height) PNG (\(pngData.count)B) -> \(targets.joined(separator: " + "))"
+            return ToolExecutionResult(ok: true, detail: detail, via: "screencapturekit-png", data: data)
+        } catch {
+            return ToolExecutionResult(ok: false, errorCode: "capture_failed", detail: "\(error)", via: "none")
         }
     }
 
@@ -786,6 +1064,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
     }
     public func readClipboard() -> ToolExecutionResult { executor.readClipboard() }
     public func setClipboard(_ text: String) -> ToolExecutionResult { executor.setClipboard(text) }
+    public func writeClipboardImageFile(path: String) -> ToolExecutionResult { executor.writeClipboardImageFile(atPath: path) }
 
     public func scrollAtPointer(dyPx: Int) -> ToolExecutionResult {
         let p = Displays.pointer
@@ -2875,6 +3154,46 @@ public actor TurnCoordinator {
                     )
                 }
 
+            case "capture_image":
+                let scope = ((try call.arguments.optionalString("scope")) ?? "window").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let app = try call.arguments.optionalString("app")
+                let shotID = try call.arguments.optionalString("shot_id")
+                let x = try call.arguments.optionalDouble("x")
+                let y = try call.arguments.optionalDouble("y")
+                let w = try call.arguments.optionalDouble("w")
+                let h = try call.arguments.optionalDouble("h")
+                let tableID = try call.arguments.optionalString("table_id")
+                let elementID = try call.arguments.optionalInt("element_id")
+                let paddingPt = (try call.arguments.optionalDouble("padding_pt")) ?? 8.0
+                let deliver = ((try call.arguments.optionalString("deliver")) ?? "clipboard").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let maxEdge = (try call.arguments.optionalInt("max_edge")) ?? 1920
+
+                var crop: NormalizedCropRect? = nil
+                if scope == "region" {
+                    guard let x, let y, let w, let h else {
+                        let msg = "capture_image(scope=\"region\") requires x, y, w, and h in norm1000 (0..1000)."
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
+                    }
+                    crop = NormalizedCropRect(x: x, y: y, w: w, h: h)
+                }
+
+                let res = await environment.captureAndDeliverImage(
+                    scope: scope,
+                    appName: app,
+                    shotID: shotID,
+                    crop: crop,
+                    tableID: tableID,
+                    elementID: elementID,
+                    paddingPt: paddingPt,
+                    deliver: deliver,
+                    maxEdge: maxEdge,
+                    excludedBundleIDs: config.excludedBundleIDs
+                )
+                if !res.ok && res.errorCode == "stale_target" {
+                    return await handleStaleTarget(res)
+                }
+                return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResultWithData(res))
+
             case "pointer":
                 let action = try call.arguments.requireString("action").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let shotID = try call.arguments.optionalString("shot_id")
@@ -3440,16 +3759,27 @@ public actor TurnCoordinator {
                 }
 
             case "clipboard":
-                let action = ((try? call.arguments.optionalString("action")) ?? "read").lowercased()
-                if action == "write" || action == "set" {
+                let action = ((try call.arguments.optionalString("action")) ?? "read").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                switch action {
+                case "write", "set":
                     let text = try call.arguments.requireString("text")
                     let res = await environment.setClipboard(text)
                     return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
-                } else {
+                case "write_image":
+                    let path = try call.arguments.requireString("path")
+                    let res = await environment.writeClipboardImageFile(path: path)
+                    return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResultWithData(res))
+                case "read":
                     let res = await environment.readClipboard()
                     let text = res.data["text"] ?? ""
+                    let hasImage = res.data["has_image"] == "true"
                     let truncated = String(text.prefix(4000))
-                    let payload = encodeToolJSON(["ok": .bool(res.ok), "text": .string(truncated), "truncated": .bool(text.count > 4000)])
+                    let payload = encodeToolJSON([
+                        "ok": .bool(res.ok),
+                        "text": .string(truncated),
+                        "has_image": .bool(hasImage),
+                        "truncated": .bool(text.count > 4000),
+                    ])
                     return DispatchOutcome(
                         ok: res.ok,
                         detail: res.detail,
@@ -3459,6 +3789,9 @@ public actor TurnCoordinator {
                         clipboardRead: truncated,
                         redactDiskPersistence: true
                     )
+                default:
+                    let msg = "Unknown clipboard action '\(action)'; expected read, write, or write_image."
+                    return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
                 }
 
             case "read_clipboard":

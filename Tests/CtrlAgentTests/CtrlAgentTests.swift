@@ -1,3 +1,4 @@
+import CoreGraphics
 import CtrlAgent
 import CtrlCore
 import CtrlInference
@@ -3152,5 +3153,220 @@ struct CtrlAgentTests {
         memBacking.writeData(try JSONEncoder().encode(tampered), forKey: "ctrl.config.v1")
         let reloadedCfg = cfgStore.load()
         #expect(reloadedCfg.excludedBundleIDs == ["com.1password.1password", "com.apple.keychainaccess"])
+    }
+
+    @Test("capture_image & clipboard image delivery: crop math, PNG save/validate, Excluded Apps gate, dry-run validation, and TurnCoordinator dispatch")
+    func captureImageAndClipboardImageDelivery() async throws {
+        // 1. ScreenCapturer.cropNormalizedRect: exact pixel math + strict out-of-bounds rejection
+        let rect = try ScreenCapturer.cropNormalizedRect(
+            imageWidth: 2000,
+            imageHeight: 1000,
+            crop: NormalizedCropRect(x: 100, y: 250, w: 500, h: 400)
+        )
+        #expect(rect == CGRect(x: 200, y: 250, width: 1000, height: 400))
+
+        for badCrop in [
+            NormalizedCropRect(x: -1, y: 0, w: 100, h: 100),
+            NormalizedCropRect(x: 0, y: 0, w: 0, h: 100),
+            NormalizedCropRect(x: 0, y: 0, w: 100, h: -5),
+            NormalizedCropRect(x: 600, y: 0, w: 500, h: 100),
+            NormalizedCropRect(x: 0, y: 900, w: 100, h: 200),
+            NormalizedCropRect(x: .nan, y: 0, w: 100, h: 100),
+            NormalizedCropRect(x: 0, y: .infinity, w: 100, h: 100),
+        ] {
+            var threw = false
+            do {
+                _ = try ScreenCapturer.cropNormalizedRect(imageWidth: 1000, imageHeight: 1000, crop: badCrop)
+            } catch CaptureError.invalidCrop {
+                threw = true
+            }
+            #expect(threw, "Expected invalidCrop for \(badCrop)")
+        }
+
+        // 2. PNG encoding + saveCapturedPNG + DesktopExecutor.writeClipboardImageFile validation
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bitmap = CGContext(
+            data: nil, width: 16, height: 12, bitsPerComponent: 8, bytesPerRow: 16 * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        bitmap.setFillColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1.0)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 16, height: 12))
+        let cg = bitmap.makeImage()!
+        let pngData = try #require(ScreenCapturer.encodePNG(cg))
+        #expect(pngData.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]))
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-cap-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let savedURL = try DesktopExecutor.saveCapturedPNG(pngData, directory: tmpDir, prefix: "testcap")
+        #expect(FileManager.default.fileExists(atPath: savedURL.path))
+        #expect(try Data(contentsOf: savedURL) == pngData)
+
+        let dryExec = DesktopExecutor(dryRun: true)
+        let okClipImg = dryExec.writeClipboardImageFile(atPath: savedURL.path)
+        #expect(okClipImg.ok)
+        #expect(okClipImg.data["width"] == "16")
+        #expect(okClipImg.data["height"] == "12")
+        #expect(okClipImg.data["path"] == savedURL.path)
+
+        let missingImg = dryExec.writeClipboardImageFile(atPath: tmpDir.appendingPathComponent("nope.png").path)
+        #expect(!missingImg.ok)
+        #expect(missingImg.errorCode == "file_not_found")
+
+        let bogusURL = tmpDir.appendingPathComponent("not-an-image.txt")
+        try "hello world".write(to: bogusURL, atomically: true, encoding: .utf8)
+        let bogusImg = dryExec.writeClipboardImageFile(atPath: bogusURL.path)
+        #expect(!bogusImg.ok)
+        #expect(bogusImg.errorCode == "invalid_image")
+
+        // 3. SafetyGate Excluded Apps enforcement on capture_image
+        let excluded = ["com.1password.1password"]
+        let denyExplicit = SafetyGate.evaluate(SafetyContext(
+            toolName: "capture_image",
+            arguments: ToolArguments(["scope": .string("window"), "app": .string("1Password")]),
+            frontmostAppName: "Ghostty",
+            frontmostBundleID: "com.mitchellh.ghostty",
+            excludedBundleIDs: excluded,
+            targetBundleID: "com.1password.1password"
+        ))
+        if case .hardDeny(.excludedApp, _) = denyExplicit {} else {
+            Issue.record("Expected hardDeny for explicit excluded app in capture_image")
+        }
+
+        let denyFrontmost = SafetyGate.evaluate(SafetyContext(
+            toolName: "capture_image",
+            arguments: ToolArguments(["scope": .string("window")]),
+            frontmostAppName: "1Password",
+            frontmostBundleID: "com.1password.1password",
+            excludedBundleIDs: excluded
+        ))
+        if case .hardDeny(.excludedApp, _) = denyFrontmost {} else {
+            Issue.record("Expected hardDeny when excluded app is frontmost and app arg omitted")
+        }
+
+        let allowOtherWindow = SafetyGate.evaluate(SafetyContext(
+            toolName: "capture_image",
+            arguments: ToolArguments(["scope": .string("window"), "app": .string("Ghostty")]),
+            frontmostAppName: "1Password",
+            frontmostBundleID: "com.1password.1password",
+            excludedBundleIDs: excluded,
+            targetBundleID: "com.mitchellh.ghostty"
+        ))
+        #expect(allowOtherWindow == .allow)
+
+        // 4. LiveDesktopEnvironment(dryRun: true) strict validation BEFORE dry-run
+        let dryLiveEnv = LiveDesktopEnvironment(dryRun: true)
+        let badScope = await dryLiveEnv.captureAndDeliverImage(scope: "monitor", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 1920, excludedBundleIDs: excluded)
+        #expect(!badScope.ok && badScope.errorCode == "invalid_arguments")
+
+        let badDeliver = await dryLiveEnv.captureAndDeliverImage(scope: "window", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "email", maxEdge: 1920, excludedBundleIDs: excluded)
+        #expect(!badDeliver.ok && badDeliver.errorCode == "invalid_arguments")
+
+        let badEdge = await dryLiveEnv.captureAndDeliverImage(scope: "window", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 9000, excludedBundleIDs: excluded)
+        #expect(!badEdge.ok && badEdge.errorCode == "invalid_arguments")
+
+        let badPad = await dryLiveEnv.captureAndDeliverImage(scope: "window", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 80, deliver: "clipboard", maxEdge: 1920, excludedBundleIDs: excluded)
+        #expect(!badPad.ok && badPad.errorCode == "invalid_arguments")
+
+        let missingCrop = await dryLiveEnv.captureAndDeliverImage(scope: "region", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 1920, excludedBundleIDs: excluded)
+        #expect(!missingCrop.ok && missingCrop.errorCode == "invalid_arguments")
+
+        let badShot = await dryLiveEnv.captureAndDeliverImage(scope: "region", appName: nil, shotID: "s999", crop: NormalizedCropRect(x: 0, y: 0, w: 500, h: 500), tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 1920, excludedBundleIDs: excluded)
+        #expect(!badShot.ok && badShot.errorCode == "no_screenshot")
+
+        let excludedLive = await dryLiveEnv.captureAndDeliverImage(scope: "window", appName: "1Password", shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 1920, excludedBundleIDs: excluded)
+        #expect(!excludedLive.ok && excludedLive.errorCode == "safety_denied")
+
+        let validDry = await dryLiveEnv.captureAndDeliverImage(scope: "region", appName: "Ghostty", shotID: nil, crop: NormalizedCropRect(x: 50, y: 100, w: 400, h: 300), tableID: nil, elementID: nil, paddingPt: 8, deliver: "both", maxEdge: 1600, excludedBundleIDs: excluded)
+        #expect(validDry.ok && validDry.via == "dry-run")
+
+        // 5. TurnCoordinator dispatch of capture_image + clipboard(write_image, read has_image, unknown action)
+        actor MockCaptureEnv: DesktopEnvironment {
+            var isDryRun: Bool { false }
+            var capturedCalls: [(scope: String, app: String?, crop: NormalizedCropRect?, deliver: String, maxEdge: Int)] = []
+            var imagePathsWritten: [String] = []
+            func frontmostApp() -> FrontmostAppInfo? { FrontmostAppInfo(name: "Antigravity", bundleID: "com.google.antigravity", pid: 77) }
+            func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
+            func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
+            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
+            func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
+            func readClipboard() -> ToolExecutionResult {
+                ToolExecutionResult(ok: true, detail: "Clipboard contains an image", via: "mock", data: ["text": "", "has_image": "true"])
+            }
+            func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func writeClipboardImageFile(path: String) -> ToolExecutionResult {
+                imagePathsWritten.append(path)
+                return ToolExecutionResult(ok: true, detail: "Copied image \(path)", via: "mock", data: ["path": path, "width": "800", "height": "600"])
+            }
+            func scrollAtPointer(dyPx: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func releaseHeldInput() {}
+            func captureAndDeliverImage(
+                scope: String, appName: String?, shotID: String?, crop: NormalizedCropRect?,
+                tableID: String?, elementID: Int?, paddingPt: Double, deliver: String, maxEdge: Int, excludedBundleIDs: [String]
+            ) -> ToolExecutionResult {
+                capturedCalls.append((scope, appName, crop, deliver, maxEdge))
+                return ToolExecutionResult(
+                    ok: true,
+                    detail: "Captured 800x600 PNG",
+                    via: "mock",
+                    data: ["width": "800", "height": "600", "clipboard_written": "true", "file_path": "/tmp/ctrl-captures/cap-mock.png"]
+                )
+            }
+        }
+
+        let mockEnv = MockCaptureEnv()
+        let capCall = try ToolCall.parse(
+            id: "c1", name: "capture_image",
+            rawArguments: "{\"scope\":\"region\",\"app\":\"Ghostty\",\"x\":100,\"y\":200,\"w\":500,\"h\":400,\"deliver\":\"both\",\"max_edge\":1600}"
+        )
+        let writeImgCall = try ToolCall.parse(
+            id: "c2", name: "clipboard",
+            rawArguments: "{\"action\":\"write_image\",\"path\":\"/tmp/ctrl-captures/cap-mock.png\"}"
+        )
+        let readClipCall = try ToolCall.parse(id: "c3", name: "clipboard", rawArguments: "{\"action\":\"read\"}")
+        let badClipCall = try ToolCall.parse(id: "c4", name: "clipboard", rawArguments: "{\"action\":\"bogus\"}")
+
+        let backend = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [capCall, writeImgCall, readClipCall, badClipCall], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Captured and copied.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let coord = try TurnCoordinator(
+            inference: backend,
+            environment: mockEnv,
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-cap-coord-\(UUID().uuidString)")),
+            systemPrompt: "System."
+        )
+        let res = await coord.runTurn(userText: "Capture that region of Ghostty", captureAX: false)
+        #expect(res.status == .completed)
+        #expect(res.toolInvocations.count == 4)
+        #expect(res.toolInvocations[0].ok)
+        #expect(res.toolInvocations[1].ok)
+        #expect(res.toolInvocations[2].ok)
+        #expect(!res.toolInvocations[3].ok) // bogus clipboard action rejected loudly
+
+        let calls = await mockEnv.capturedCalls
+        #expect(calls.count == 1)
+        #expect(calls[0].scope == "region")
+        #expect(calls[0].app == "Ghostty")
+        #expect(calls[0].crop == NormalizedCropRect(x: 100, y: 200, w: 500, h: 400))
+        #expect(calls[0].deliver == "both")
+        #expect(calls[0].maxEdge == 1600)
+        #expect(await mockEnv.imagePathsWritten == ["/tmp/ctrl-captures/cap-mock.png"])
+
+        // Verify `clipboard(read)` surfaced `"has_image":true` to the model
+        let secondReq = backend.recordedRequests[1]
+        let readToolMsg = secondReq.first { msg in
+            if case .tool(_, let name, let content) = msg {
+                return name == "clipboard" && content.contains("\"has_image\":true")
+            }
+            return false
+        }
+        #expect(readToolMsg != nil, "Expected clipboard(read) tool output to include has_image:true")
     }
 }

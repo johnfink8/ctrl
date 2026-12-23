@@ -1981,6 +1981,7 @@ final class AppController {
         case "windows": return "Managing windows…"
         case "browser": return "Using browser…"
         case "look_at_screen": return "Looking at screen…"
+        case "capture_image": return "Capturing image…"
         case "pointer": return "Using pointer…"
         case "clipboard": return "Using clipboard…"
         case "read_clipboard": return "Reading clipboard…"

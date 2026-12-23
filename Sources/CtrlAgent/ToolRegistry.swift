@@ -354,19 +354,83 @@ public enum ToolRegistry {
             ]
         ),
         ToolDefinition(
+            name: "capture_image",
+            description: "Capture a crisp, lossless PNG screenshot (full window, display, partial `norm1000` region, or specific AX `#N` element) and deliver it to the macOS clipboard (`deliver=\"clipboard\"`), a saved file in `/tmp/ctrl-captures/` (`deliver=\"file\"`), or both (`deliver=\"both\"`). Use this whenever the user asks to take/share/send/paste a screenshot or partial screen capture into Antigravity, Claude, Slack, Mail, Notes, or a terminal agent (use `look_at_screen` only when `ctrl` itself needs to inspect the screen). Automatically excludes Excluded Apps and redacts secure password fields.",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "scope": [
+                        "type": "string",
+                        "enum": ["window", "display", "region", "element"],
+                        "description": "What to capture: \"window\" (default, active or named app window), \"display\" (full screen), \"region\" (cropped `norm1000` box `x,y,w,h` of `app`, `shot_id`, or display), or \"element\" (exact bounding box of AX `#N`).",
+                    ],
+                    "app": [
+                        "type": "string",
+                        "description": "Optional running app name or bundle ID (captures that app's window cleanly even if covered).",
+                    ],
+                    "shot_id": [
+                        "type": "string",
+                        "description": "For scope=\"region\": optional shot_id from a prior `look_at_screen` to crop relative to that shot's window or display.",
+                    ],
+                    "x": [
+                        "type": "number",
+                        "description": "For scope=\"region\": left edge in `norm1000` (0..1000).",
+                    ],
+                    "y": [
+                        "type": "number",
+                        "description": "For scope=\"region\": top edge in `norm1000` (0..1000).",
+                    ],
+                    "w": [
+                        "type": "number",
+                        "description": "For scope=\"region\": width in `norm1000` (>0, x+w <= 1000).",
+                    ],
+                    "h": [
+                        "type": "number",
+                        "description": "For scope=\"region\": height in `norm1000` (>0, y+h <= 1000).",
+                    ],
+                    "table_id": [
+                        "type": "string",
+                        "description": "For scope=\"element\": AX table_id containing the target element.",
+                    ],
+                    "element_id": [
+                        "type": "integer",
+                        "description": "For scope=\"element\": 1-based `#N` element ID to capture.",
+                    ],
+                    "padding_pt": [
+                        "type": "number",
+                        "description": "For scope=\"element\": optional margin around the element in points (0..64, default 8).",
+                    ],
+                    "deliver": [
+                        "type": "string",
+                        "enum": ["clipboard", "file", "both"],
+                        "description": "Where to deliver the PNG: \"clipboard\" (default, ready for Cmd+V paste), \"file\" (saved under /tmp/ctrl-captures/), or \"both\" (copies to clipboard AND saves file fallback).",
+                    ],
+                    "max_edge": [
+                        "type": "integer",
+                        "description": "Optional max pixel dimension (256..3840, default 1920).",
+                    ],
+                ],
+                "required": [],
+            ]
+        ),
+        ToolDefinition(
             name: "clipboard",
-            description: "Read (`action=\"read\"`) or write (`action=\"write\"` with `text`) plain text on the macOS clipboard.",
+            description: "Read (`action=\"read\"`, reporting plain text and whether an image is present), write plain text (`action=\"write\"` with `text`), or copy an existing image file onto the clipboard (`action=\"write_image\"` with `path`) on macOS.",
             parameters: [
                 "type": "object",
                 "properties": [
                     "action": [
                         "type": "string",
-                        "enum": ["read", "write"],
-                        "description": "Whether to read from or write to the clipboard.",
+                        "enum": ["read", "write", "write_image"],
+                        "description": "Whether to read the clipboard, write plain text, or copy an image file to the clipboard.",
                     ],
                     "text": [
                         "type": "string",
                         "description": "For action=\"write\": plain text to copy to the clipboard.",
+                    ],
+                    "path": [
+                        "type": "string",
+                        "description": "For action=\"write_image\": path to a local image file (PNG/JPEG/TIFF/WebP/HEIC) to copy to the clipboard.",
                     ],
                 ],
                 "required": ["action"],

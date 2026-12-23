@@ -166,11 +166,11 @@ public enum SafetyGate {
         if !ctx.excludedBundleIDs.isEmpty {
             let explicitAppArg = (try? ctx.arguments.optionalString("app"))
             let targetsAppArg = [
-                "get_ax_elements", "open_app", "query_app", "look_at_screen",
+                "get_ax_elements", "open_app", "query_app", "look_at_screen", "capture_image",
                 "menu_bar", "windows", "browser", "pointer", "click_point",
             ].contains(ctx.toolName)
             let actsOnFrontmost = [
-                "get_ax_elements", "look_at_screen", "ax_press", "ax_set_value", "ax_text",
+                "get_ax_elements", "look_at_screen", "capture_image", "ax_press", "ax_set_value", "ax_text",
                 "key_chord", "type_text", "pointer", "click_point", "scroll", "drag", "read_clipboard", "clipboard",
                 "menu_bar", "browser",
             ].contains(ctx.toolName)
@@ -197,7 +197,7 @@ public enum SafetyGate {
                     reason: "Drag destination app '\(ctx.secondaryTargetAppName ?? ctx.secondaryTargetBundleID ?? "excluded")' is in Excluded Apps (never read or controlled)."
                 )
             }
-            if actsOnFrontmost && (explicitAppArg == nil || ctx.toolName != "open_app") {
+            if actsOnFrontmost && (explicitAppArg == nil || (ctx.toolName != "open_app" && ctx.toolName != "capture_image")) {
                 if isExcluded(bundleID: ctx.frontmostBundleID, appName: ctx.frontmostAppName, excludedBundleIDs: ctx.excludedBundleIDs) {
                     return .hardDeny(
                         risk: .excludedApp,
