@@ -63,12 +63,16 @@ public protocol DesktopEnvironment: Sendable {
     func readClipboard() async -> ToolExecutionResult
     func setClipboard(_ text: String) async -> ToolExecutionResult
     func scrollAtPointer(dyPx: Int) async -> ToolExecutionResult
+    func scrollPage(direction: Int, fraction: Double) async -> ToolExecutionResult
     func releaseHeldInput() async
     func resolveBundleID(for appName: String) async -> String?
 }
 
 public extension DesktopEnvironment {
     func resolveBundleID(for appName: String) async -> String? { nil }
+    func scrollPage(direction: Int, fraction: Double) async -> ToolExecutionResult {
+        await scrollAtPointer(dyPx: direction * Int((800.0 * fraction).rounded()))
+    }
 }
 
 /// Live macOS desktop environment backed by `AXSearch`, `DesktopExecutor`, `Apps`, and `AppQuery`.
@@ -175,6 +179,63 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         let display = Displays.containing(p) ?? Displays.main
         let mapping = Displays.mapping(for: display)
         let norm = mapping.globalToNorm1000(Double(p.x), Double(p.y)) ?? (500, 500)
+        return executor.scrollNorm1000(nx: Double(norm.x), ny: Double(norm.y), dxPx: 0, dyPx: dyPx, mapping: mapping)
+    }
+
+    /// Responsively measures the active scrollable viewport height (`AXScrollArea`/`AXWebArea` under pointer,
+    /// else frontmost window height, else active display height) and scrolls `fraction` (default 85%) of it.
+    /// If the pointer is parked outside the frontmost app's windows, scrolls at the center of the frontmost window.
+    public func scrollPage(direction: Int, fraction: Double) -> ToolExecutionResult {
+        let pointer = Displays.pointer
+        var targetPoint = pointer
+        var viewportHeight: Double?
+
+        // 1. Check if pointer sits over a scrollable AX container; walk up to AXScrollArea/AXWebArea/AXWindow.
+        if AXPermission.trusted, let hit = AXNode.systemWide.element(at: pointer) {
+            var cur: AXNode? = hit
+            for _ in 0..<16 {
+                guard let node = cur else { break }
+                let role = node.role
+                if (role == "AXScrollArea" || role == "AXWebArea" || role == "AXOutline" || role == "AXTable"),
+                   let f = node.frame, f.height >= 120 {
+                    viewportHeight = Double(f.height)
+                    break
+                }
+                if role == "AXWindow", let f = node.frame, f.height >= 120 {
+                    viewportHeight = Double(f.height)
+                    break
+                }
+                if role == "AXApplication" { break }
+                cur = node.parent
+            }
+        }
+
+        // 2. If pointer wasn't over a frontmost window (or no AX hit), measure the frontmost app's main window.
+        if let front = Apps.frontmost {
+            let bounds = Apps.windowBounds(pid: front.processIdentifier)
+            let pointerInFront = bounds.first {
+                Double(pointer.x) >= $0.x && Double(pointer.x) <= $0.x + $0.w &&
+                Double(pointer.y) >= $0.y && Double(pointer.y) <= $0.y + $0.h
+            }
+            if let win = pointerInFront {
+                if viewportHeight == nil && win.h >= 120 {
+                    viewportHeight = win.h
+                }
+            } else if let primary = bounds.first, primary.h >= 120 {
+                // Pointer parked elsewhere (e.g. second monitor or desktop): target center of frontmost window!
+                targetPoint = CGPoint(x: primary.x + primary.w / 2, y: primary.y + primary.h / 2)
+                viewportHeight = primary.h
+            }
+        }
+
+        let display = Displays.containing(targetPoint) ?? Displays.main
+        let effectiveHeight = viewportHeight ?? display.heightPt
+        let clampedFraction = min(max(fraction, 0.25), 1.0)
+        let magnitude = min(max(Int((effectiveHeight * clampedFraction).rounded()), 160), 2400)
+        let dyPx = (direction >= 0 ? 1 : -1) * magnitude
+
+        let mapping = Displays.mapping(for: display)
+        let norm = mapping.globalToNorm1000(Double(targetPoint.x), Double(targetPoint.y)) ?? (500, 500)
         return executor.scrollNorm1000(nx: Double(norm.x), ny: Double(norm.y), dxPx: 0, dyPx: dyPx, mapping: mapping)
     }
 
@@ -1085,8 +1146,8 @@ public actor TurnCoordinator {
         case .cancel:
             await environment.releaseHeldInput()
             return ToolExecutionResult(ok: true, detail: "Stopped.", via: "tier0")
-        case .scroll(let dy):
-            return await environment.scrollAtPointer(dyPx: dy)
+        case .scrollPage(let direction, let fraction):
+            return await environment.scrollPage(direction: direction, fraction: fraction)
         case .keyChord(let combo):
             return await environment.keyChord(combo)
         }
