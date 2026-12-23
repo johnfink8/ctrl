@@ -68,12 +68,14 @@ public protocol DesktopEnvironment: Sendable {
     func clickMenuItem(appName: String?, path: String) async -> ToolExecutionResult
     func listWindows(appName: String?, excludedBundleIDs: [String]) async -> [WindowInfo]
     func focusWindow(appName: String, titleContains: String) async -> ToolExecutionResult
+    func runningAppNames(excluding excludedBundleIDs: [String]) async -> [String]
     func releaseHeldInput() async
     func resolveBundleID(for appName: String) async -> String?
 }
 
 public extension DesktopEnvironment {
     func resolveBundleID(for appName: String) async -> String? { nil }
+    func runningAppNames(excluding excludedBundleIDs: [String]) async -> [String] { [] }
     func scrollPage(direction: Int, fraction: Double) async -> ToolExecutionResult {
         await scrollAtPointer(dyPx: direction * Int((800.0 * fraction).rounded()))
     }
@@ -282,6 +284,22 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
 
     public func focusWindow(appName: String, titleContains: String) -> ToolExecutionResult {
         WindowInspector.focusWindow(appName: appName, titleContains: titleContains, dryRun: executor.dryRun)
+    }
+
+    public func runningAppNames(excluding excludedBundleIDs: [String]) -> [String] {
+        let own = ProcessInfo.processInfo.processIdentifier
+        var seen = Set<String>()
+        var names: [String] = []
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && app.processIdentifier != own {
+            guard let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { continue }
+            if SafetyGate.isExcluded(bundleID: app.bundleIdentifier, appName: name, excludedBundleIDs: excludedBundleIDs) {
+                continue
+            }
+            if seen.insert(name.lowercased()).inserted {
+                names.append(name)
+            }
+        }
+        return names.sorted()
     }
 
     public func releaseHeldInput() {
@@ -616,13 +634,19 @@ public actor TurnCoordinator {
 
         // 2. Capture frontmost AX observation (compact <=50 rows) — H1: never read AX of an Excluded App!
         let initialFront = await environment.frontmostApp()
+        let runningApps = await environment.runningAppNames(excluding: config.excludedBundleIDs)
         let initialFrontExcluded = SafetyGate.isExcluded(
             bundleID: initialFront?.bundleID,
             appName: initialFront?.name,
             excludedBundleIDs: config.excludedBundleIDs
         )
         var axContext: CapturedAXContext? = nil
-        var observation = DesktopObservation(appName: initialFront?.name, bundleID: initialFront?.bundleID, pid: initialFront?.pid)
+        var observation = DesktopObservation(
+            appName: initialFront?.name,
+            bundleID: initialFront?.bundleID,
+            pid: initialFront?.pid,
+            runningApps: runningApps
+        )
         if captureAX && !initialFrontExcluded {
             axContext = await environment.captureFrontmostAX(limit: ElementOrdering.defaultLimit)
             if let ax = axContext {
@@ -641,6 +665,7 @@ public actor TurnCoordinator {
                     appName: ax.appName,
                     bundleID: ax.bundleID,
                     pid: ax.pid,
+                    runningApps: runningApps,
                     tableID: ax.tableID,
                     elements: ax.elements,
                     truncated: ax.truncated,
@@ -669,6 +694,7 @@ public actor TurnCoordinator {
         var hadPreToolNarration = false
         var lastCallSignature: String?
         var repeatedCallCount = 0
+        var totalCallCounts: [String: Int] = [:]
         var lastAXTableHash: String? = axContext.map { ElementOrdering.tableHash(of: $0.elements) }
         var unchangedAXStreak = 0
         var lastStepHadFailure = false
@@ -785,23 +811,28 @@ public actor TurnCoordinator {
                     )
                 }
 
-                // Stuck detection
+                // Stuck detection (adjacent identical repeats AND multi-step A->B->C->A->B->C cycles)
                 let sig = "\(call.name)::\(call.rawArguments)"
+                totalCallCounts[sig, default: 0] += 1
                 if sig == lastCallSignature {
                     repeatedCallCount += 1
-                    if repeatedCallCount >= limits.maxRepeatedIdenticalCalls {
-                        balanceSkippedTools(remaining, reason: "stuck loop: repeated \(call.name) \(repeatedCallCount)x")
-                        return finishTurn(
-                            traceID: traceID, status: .stuckAborted, userText: userText, frontApp: initialFront?.name,
-                            answer: finalAnswer, invocations: invocations, pending: nil, steps: step,
-                            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                            ttft: firstTTFT, startNanos: tStart, error: "stuck loop: repeated \(call.name) \(repeatedCallCount)x",
-                            hadNarration: hadPreToolNarration
-                        )
-                    }
                 } else {
                     lastCallSignature = sig
                     repeatedCallCount = 1
+                }
+                let maxTotalForCall = ["open_app", "query_app", "windows", "menu_bar", "search_history"].contains(call.name)
+                    ? max(limits.maxRepeatedIdenticalCalls, 3)
+                    : max(limits.maxRepeatedIdenticalCalls * 2, 6)
+                if repeatedCallCount >= limits.maxRepeatedIdenticalCalls || totalCallCounts[sig, default: 0] >= maxTotalForCall {
+                    let count = max(repeatedCallCount, totalCallCounts[sig, default: 0])
+                    balanceSkippedTools(remaining, reason: "stuck loop: repeated \(call.name) \(count)x")
+                    return finishTurn(
+                        traceID: traceID, status: .stuckAborted, userText: userText, frontApp: initialFront?.name,
+                        answer: finalAnswer, invocations: invocations, pending: nil, steps: step,
+                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
+                        ttft: firstTTFT, startNanos: tStart, error: "stuck loop: repeated \(call.name) \(count)x",
+                        hadNarration: hadPreToolNarration
+                    )
                 }
 
                 onEvent?(.toolStarted(name: call.name, args: call.rawArguments))
@@ -1196,7 +1227,11 @@ public actor TurnCoordinator {
                 let arr: [JSONValue] = hits.map {
                     .object(["summary": .string($0.summary), "apps": .string($0.apps), "tags": .string($0.tags)])
                 }
-                return DispatchOutcome(ok: true, detail: "Found \(hits.count) history entries", json: encodeToolJSON(["ok": .bool(true), "results": .array(arr)]))
+                var out: [String: JSONValue] = ["ok": .bool(true), "results": .array(arr)]
+                if hits.isEmpty {
+                    out["note"] = .string("No matching ctrl session notes. If the user is referring to content inside an open or installed application, inspect that app directly using open_app, windows, query_app, or get_ax_elements.")
+                }
+                return DispatchOutcome(ok: true, detail: "Found \(hits.count) history entries", json: encodeToolJSON(out))
 
             case "remember":
                 let rawRule = try call.arguments.requireString("rule")

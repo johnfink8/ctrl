@@ -91,8 +91,8 @@ public enum AXSearch {
         mapping: Mapping? = nil,
         limit: Int = ElementOrdering.defaultLimit,
         maxNodes: Int = 2500,
-        messagingTimeout: Float = 0.1,
-        deadlineSeconds: Double = 0.25
+        messagingTimeout: Float = 0.25,
+        deadlineSeconds: Double = 0.45
     ) -> AXTableSnapshot? {
         let start = DispatchTime.now().uptimeNanoseconds
         let targetApp: NSRunningApplication?
@@ -118,22 +118,28 @@ public enum AXSearch {
             messagingTimeout: messagingTimeout,
             deadlineSeconds: deadlineSeconds
         )
-        // Electron/Chromium builds its AX tree asynchronously on the first AXManualAccessibility flip;
-        // if the initial snapshot was sparse (<= 3 elements) on first wake, pause 140ms once and re-walk!
+        // Electron/Chromium builds its AX tree asynchronously on the first AXManualAccessibility flip,
+        // and the first AXChildren IPC on a large webview can take ~150-350ms. Pause once and re-walk
+        // with a wider per-IPC timeout so we don't silently drop AXWebArea at 100ms!
         if firstWake && wokeElectron && found.count <= 3 {
             let beforeCount = found.count
-            Thread.sleep(forTimeInterval: 0.14)
+            Thread.sleep(forTimeInterval: 0.28)
             (found, hitBudget) = collect(
                 pid: pid,
                 mapping: activeMapping,
                 limit: limit * 3,
                 maxNodes: max(maxNodes, 6500),
-                messagingTimeout: messagingTimeout,
-                deadlineSeconds: max(deadlineSeconds, 0.45)
+                messagingTimeout: max(messagingTimeout, 0.40),
+                deadlineSeconds: max(deadlineSeconds, 0.75)
             )
+            var diag = ""
+            if found.count <= 3 {
+                let winRoles = appRoot.allWindows.flatMap { $0.children.map(\.role) }.prefix(12)
+                diag = " winChildRoles=[\(winRoles.joined(separator: ","))]"
+            }
             CtrlLogger.shared.info(
                 "ax",
-                "Woke Electron/Chromium AX for \(targetApp.localizedName ?? "pid:\(pid)"): \(beforeCount) -> \(found.count) elements"
+                "Woke Electron/Chromium AX for \(targetApp.localizedName ?? "pid:\(pid)"): \(beforeCount) -> \(found.count) elements\(diag)"
             )
         }
         let entries: [ElementEntry<AXNode>] = found.compactMap { node, info in

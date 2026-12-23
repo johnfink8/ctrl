@@ -100,8 +100,16 @@ public struct AXNode: CustomStringConvertible, @unchecked Sendable {
     }
 
     public var children: [AXNode] {
-        guard let arr = attr(kAXChildrenAttribute) as? [AXUIElement] else { return [] }
-        return arr.map { AXNode($0, timeout: timeoutSeconds) }
+        if let arr = attr(kAXChildrenAttribute) as? [AXUIElement], !arr.isEmpty {
+            return arr.map { AXNode($0, timeout: timeoutSeconds) }
+        }
+        if let arr = attr("AXChildrenInNavigationOrder") as? [AXUIElement], !arr.isEmpty {
+            return arr.map { AXNode($0, timeout: timeoutSeconds) }
+        }
+        if let arr = attr(kAXContentsAttribute) as? [AXUIElement], !arr.isEmpty {
+            return arr.map { AXNode($0, timeout: timeoutSeconds) }
+        }
+        return []
     }
 
     public var parent: AXNode? {

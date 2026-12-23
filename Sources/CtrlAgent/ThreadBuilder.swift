@@ -8,6 +8,7 @@ public struct DesktopObservation: Sendable {
     public var appName: String?
     public var bundleID: String?
     public var pid: pid_t?
+    public var runningApps: [String]
     public var tableID: String?
     public var elements: [AXElementInfo]
     public var truncated: Bool
@@ -18,6 +19,7 @@ public struct DesktopObservation: Sendable {
         appName: String? = nil,
         bundleID: String? = nil,
         pid: pid_t? = nil,
+        runningApps: [String] = [],
         tableID: String? = nil,
         elements: [AXElementInfo] = [],
         truncated: Bool = false,
@@ -27,6 +29,7 @@ public struct DesktopObservation: Sendable {
         self.appName = appName
         self.bundleID = bundleID
         self.pid = pid
+        self.runningApps = runningApps
         self.tableID = tableID
         self.elements = elements
         self.truncated = truncated
@@ -118,6 +121,9 @@ public struct ThreadSession: Sendable {
             if let app = obs.appName {
                 let b = obs.bundleID.map { " (\($0))" } ?? ""
                 header += " | Frontmost: \(app)\(b)"
+            }
+            if !obs.runningApps.isEmpty {
+                header += " | Running: \(obs.runningApps.joined(separator: ", "))"
             }
             sections.append(header)
 
