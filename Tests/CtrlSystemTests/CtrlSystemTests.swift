@@ -72,4 +72,18 @@ struct CtrlSystemTests {
         #expect(preRoll.drain() == [Data([2]), Data([3])])
         #expect(preRoll.drain().isEmpty)
     }
+
+    @Test("MenuBarInspector formats macOS AX menu shortcuts and normalizes breadcrumb paths")
+    func menuBarShortcutAndPathFormatting() {
+        // Bit 0 = shift, bit 1 = option, bit 2 = ctrl, bit 3 = NO cmd
+        #expect(MenuBarInspector.formatShortcut(cmdChar: "N", modifiers: 0) == "cmd+n")
+        #expect(MenuBarInspector.formatShortcut(cmdChar: "P", modifiers: 1) == "shift+cmd+p")
+        #expect(MenuBarInspector.formatShortcut(cmdChar: "K", modifiers: 2) == "option+cmd+k")
+        #expect(MenuBarInspector.formatShortcut(cmdChar: "F", modifiers: 8) == "f") // no cmd
+        #expect(MenuBarInspector.formatShortcut(cmdChar: nil, modifiers: 0, virtualKey: 36) == "cmd+return")
+        #expect(MenuBarInspector.formatShortcut(cmdChar: nil, modifiers: nil, virtualKey: nil) == nil)
+
+        #expect(MenuBarInspector.splitPath("View > Command Palette...") == ["view", "command palette…"])
+        #expect(MenuBarInspector.splitPath("File → New Window") == ["file", "new window"])
+    }
 }

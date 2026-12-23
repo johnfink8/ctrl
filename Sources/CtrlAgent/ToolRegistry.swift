@@ -101,6 +101,33 @@ public enum ToolRegistry {
             ]
         ),
         ToolDefinition(
+            name: "menu_bar",
+            description: "Inspect (`action=\"list\"`) an app's native macOS menu bar commands and shortcuts, or invoke (`action=\"click\"`) a menu item by breadcrumb path (e.g. \"File > New Window\"). Use instead of guessing keyboard shortcuts.",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["list", "click"],
+                        "description": "Whether to list menu items or click one by path.",
+                    ],
+                    "app": [
+                        "type": "string",
+                        "description": "Optional running application name or bundle ID. Omit for frontmost app.",
+                    ],
+                    "filter": [
+                        "type": "string",
+                        "description": "For action=\"list\": optional case-insensitive keyword filter (e.g. \"window\", \"find\").",
+                    ],
+                    "path": [
+                        "type": "string",
+                        "description": "For action=\"click\": breadcrumb path separated by ' > ', e.g. \"File > New Tab\".",
+                    ],
+                ],
+                "required": ["action"],
+            ]
+        ),
+        ToolDefinition(
             name: "open_app",
             description: "Launch or bring to front a macOS application (by name or bundle ID, e.g. \"Safari\", \"Terminal\") or open a local folder in Finder (e.g. \"Downloads\", \"~/Documents\").",
             parameters: [
@@ -130,13 +157,13 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "query_app",
-            description: "Read-only OS-native inspection of Safari, Chrome, Arc, Brave (active tab URL/title + open tabs) or Finder (current folder + selected files). Faster and cleaner than scrolling AX trees when you just need browser URLs or Finder selection.",
+            description: "Read-only OS-native inspection of Safari, Chrome, Arc, Brave (active tab URL/title + open tabs), Finder (current folder + selected files), Mail (inbox unread + recent subjects), Notes (recent note titles), Calendar (today & tomorrow's events), or Reminders (incomplete items). Faster and cleaner than scrolling AX trees.",
             parameters: [
                 "type": "object",
                 "properties": [
                     "app": [
                         "type": "string",
-                        "description": "App to inspect: \"Safari\", \"Chrome\", \"Arc\", \"Brave\", \"Finder\", or \"frontmost\".",
+                        "description": "App to inspect: \"Safari\", \"Chrome\", \"Arc\", \"Brave\", \"Finder\", \"Mail\", \"Notes\", \"Calendar\", \"Reminders\", or \"frontmost\".",
                     ],
                 ],
                 "required": ["app"],
@@ -213,6 +240,29 @@ public enum ToolRegistry {
                     ],
                 ],
                 "required": ["text"],
+            ]
+        ),
+        ToolDefinition(
+            name: "windows",
+            description: "List open window titles across running apps and macOS Spaces (`action=\"list\"`), or switch to a specific window (`action=\"focus\"` with `app` and `title_contains`).",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["list", "focus"],
+                        "description": "Whether to list open windows or focus one by title substring.",
+                    ],
+                    "app": [
+                        "type": "string",
+                        "description": "Optional for list; required for focus (running app name or bundle ID).",
+                    ],
+                    "title_contains": [
+                        "type": "string",
+                        "description": "For action=\"focus\": case-insensitive substring of the window title.",
+                    ],
+                ],
+                "required": ["action"],
             ]
         ),
     ].sorted { $0.name < $1.name }

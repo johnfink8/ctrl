@@ -419,6 +419,74 @@ struct CtrlCoreTests {
         #expect(LiveVoiceCommand.match("open Claude and show me the review") == nil)
     }
 
+    @Test("SafetyGate gates risky menu_bar click paths and blocks excluded apps on menu/window tools")
+    func menuAndWindowSafetyGating() throws {
+        let quitMenu = SafetyContext(
+            toolName: "menu_bar",
+            arguments: ToolArguments(["action": .string("click"), "path": .string("Safari > Quit Safari")]),
+            frontmostAppName: "Safari",
+            frontmostBundleID: "com.apple.Safari"
+        )
+        if case .requireConfirmation(let risk, _) = SafetyGate.evaluate(quitMenu) {
+            #expect(risk == .destructiveAction)
+        } else {
+            Issue.record("Expected Quit menu item to require confirmation")
+        }
+
+        let sendMenu = SafetyContext(
+            toolName: "menu_bar",
+            arguments: ToolArguments(["action": .string("click"), "path": .string("Message > Send")]),
+            frontmostAppName: "Mail",
+            frontmostBundleID: "com.apple.mail"
+        )
+        if case .requireConfirmation(let risk, _) = SafetyGate.evaluate(sendMenu) {
+            #expect(risk == .externalSend)
+        } else {
+            Issue.record("Expected Send menu item to require confirmation")
+        }
+
+        let benignMenu = SafetyContext(
+            toolName: "menu_bar",
+            arguments: ToolArguments(["action": .string("click"), "path": .string("File > New Window")]),
+            frontmostAppName: "Safari",
+            frontmostBundleID: "com.apple.Safari"
+        )
+        #expect(SafetyGate.evaluate(benignMenu) == .allow)
+
+        let listMenuAllowed = SafetyContext(
+            toolName: "menu_bar",
+            arguments: ToolArguments(["action": .string("list"), "filter": .string("quit")]),
+            frontmostAppName: "Safari",
+            frontmostBundleID: "com.apple.Safari"
+        )
+        #expect(SafetyGate.evaluate(listMenuAllowed) == .allow)
+
+        // Excluded Apps must block menu_bar and windows too
+        let excludedMenu = SafetyContext(
+            toolName: "menu_bar",
+            arguments: ToolArguments(["action": .string("list"), "app": .string("1Password")]),
+            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs,
+            targetBundleID: "com.1password.1password"
+        )
+        if case .hardDeny(let risk, _) = SafetyGate.evaluate(excludedMenu) {
+            #expect(risk == .excludedApp)
+        } else {
+            Issue.record("Expected menu_bar on 1Password to be hard-denied")
+        }
+
+        let excludedFocus = SafetyContext(
+            toolName: "windows",
+            arguments: ToolArguments(["action": .string("focus"), "app": .string("1Password"), "title_contains": .string("Vault")]),
+            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs,
+            targetBundleID: "com.1password.1password"
+        )
+        if case .hardDeny(let risk, _) = SafetyGate.evaluate(excludedFocus) {
+            #expect(risk == .excludedApp)
+        } else {
+            Issue.record("Expected windows focus on 1Password to be hard-denied")
+        }
+    }
+
     @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events")
     func unicodeChunking() {
         let text = String(repeating: "a", count: 45)

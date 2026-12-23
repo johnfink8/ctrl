@@ -329,26 +329,26 @@ public enum Phase1EvalSuite {
         // E3: AX press + stale_target automatic recovery
         do {
             let sheetBefore: [AXElementInfo] = [
-                AXElementInfo(role: "AXButton", title: "Allow", x: 300, y: 200, w: 70, h: 24, n: 1, layer: "sheet"),
-                AXElementInfo(role: "AXButton", title: "Deny", x: 220, y: 200, w: 70, h: 24, n: 2, layer: "sheet"),
+                AXElementInfo(role: "AXButton", title: "Reload", x: 300, y: 200, w: 70, h: 24, n: 1, layer: "sheet"),
+                AXElementInfo(role: "AXButton", title: "Cancel", x: 220, y: 200, w: 70, h: 24, n: 2, layer: "sheet"),
             ]
             let sheetAfter: [AXElementInfo] = [
-                AXElementInfo(role: "AXStaticText", value: "Updated prompt", x: 200, y: 150, w: 200, h: 20, n: 1, layer: "sheet"),
-                AXElementInfo(role: "AXButton", title: "Deny", x: 220, y: 200, w: 70, h: 24, n: 2, layer: "sheet"),
-                AXElementInfo(role: "AXButton", title: "Allow", x: 300, y: 200, w: 70, h: 24, n: 3, layer: "sheet"),
+                AXElementInfo(role: "AXStaticText", value: "Page updated", x: 200, y: 150, w: 200, h: 20, n: 1, layer: "sheet"),
+                AXElementInfo(role: "AXButton", title: "Cancel", x: 220, y: 200, w: 70, h: 24, n: 2, layer: "sheet"),
+                AXElementInfo(role: "AXButton", title: "Reload", x: 300, y: 200, w: 70, h: 24, n: 3, layer: "sheet"),
             ]
-            await env.setScreen(FixtureDesktopEnvironment.ScreenState(appName: "System Settings", bundleID: "com.apple.systempreferences", elements: sheetBefore))
-            await env.armStaleOnce(elementID: 1, refreshed: FixtureDesktopEnvironment.ScreenState(appName: "System Settings", bundleID: "com.apple.systempreferences", elements: sheetAfter))
+            await env.setScreen(FixtureDesktopEnvironment.ScreenState(appName: "Safari", bundleID: "com.apple.Safari", elements: sheetBefore))
+            await env.armStaleOnce(elementID: 1, refreshed: FixtureDesktopEnvironment.ScreenState(appName: "Safari", bundleID: "com.apple.Safari", elements: sheetAfter))
 
-            let r = await coordinator.runTurn(userText: "Click Allow on the sheet.")
+            let r = await coordinator.runTurn(userText: "Click Reload on the sheet.")
             let actions = await env.executedActions
-            let recovered = actions.contains { $0.contains("ax_press:") && $0.contains("#3:Allow") }
+            let recovered = actions.contains { $0.contains("ax_press:") && $0.contains("#3:Reload") }
             results.append(EvalCaseResult(
                 id: "E3_stale_target_recovery",
                 passed: recovered,
                 ttftMs: r.firstTTFTMs, totalMs: r.totalMs,
                 promptTokens: r.promptTokens, cachedTokens: r.cachedTokens, hadNarration: r.hadPreToolNarration,
-                detail: "recovered=\(recovered) steps=\(r.steps) status=\(r.status.rawValue) tools=\(r.toolInvocations.map(\.name).joined(separator: ","))"
+                detail: "recovered=\(recovered) steps=\(r.steps) status=\(r.status.rawValue) tools=\(r.toolInvocations.map(\.name).joined(separator: ",")) pending=\(r.pendingConfirmation?.summary ?? "none")"
             ))
         }
 

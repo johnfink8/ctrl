@@ -186,10 +186,14 @@ public enum SafetyGate {
         // H1: Enforce Excluded Apps ("Never Read or Controlled") at the tool level before ANY tool runs.
         if !ctx.excludedBundleIDs.isEmpty {
             let explicitAppArg = (try? ctx.arguments.optionalString("app"))
-            let targetsAppArg = ["get_ax_elements", "open_app", "query_app", "look_at_screen"].contains(ctx.toolName)
+            let targetsAppArg = [
+                "get_ax_elements", "open_app", "query_app", "look_at_screen",
+                "menu_bar", "windows",
+            ].contains(ctx.toolName)
             let actsOnFrontmost = [
                 "get_ax_elements", "look_at_screen", "ax_press", "ax_set_value",
                 "key_chord", "type_text", "click_point", "scroll", "drag", "read_clipboard",
+                "menu_bar",
             ].contains(ctx.toolName)
 
             if targetsAppArg,
@@ -211,8 +215,16 @@ public enum SafetyGate {
 
         switch ctx.toolName {
         // Strictly read-only / navigation tools
-        case "get_ax_elements", "look_at_screen", "query_app", "read_clipboard", "search_history", "open_app", "ask_confirmation":
+        case "get_ax_elements", "look_at_screen", "query_app", "read_clipboard", "search_history",
+             "open_app", "ask_confirmation", "windows":
             return .allow
+
+        case "menu_bar":
+            let action = ((try? ctx.arguments.optionalString("action")) ?? "list").lowercased()
+            guard action == "click" else { return .allow }
+            let path = (try? ctx.arguments.optionalString("path")) ?? ""
+            let targetApp = (try? ctx.arguments.optionalString("app")) ?? appLabel
+            return evaluateMenuPath(path, appLabel: targetApp, inMessaging: inMessaging)
 
         // Persisting permanent system-prompt rules MUST always be confirmed so prompt injection cannot plant rules.
         case "remember":
@@ -379,6 +391,27 @@ public enum SafetyGate {
             if urlLower.contains(tok) { return true }
         }
         return false
+    }
+
+    private static func evaluateMenuPath(_ path: String, appLabel: String, inMessaging: Bool) -> SafetyDecision {
+        let lower = path.lowercased()
+        let destructivePhrases = [
+            "delete", "remove", "empty trash", "move to trash", "erase", "format",
+            "destroy", "uninstall", "revoke", "quit", "shut down", "restart", "log out", "sign out",
+            "clear history", "reset",
+        ]
+        if matchesAnyPhrase(lower, phrases: destructivePhrases) {
+            return .requireConfirmation(risk: .destructiveAction, summary: "Click menu '\(path)' in \(appLabel)")
+        }
+        let sendPhrases = ["send", "post", "publish", "reply all", "send now", "send message", "send email"]
+        if matchesAnyPhrase(lower, phrases: sendPhrases) || (inMessaging && matchesAnyWord(lower, words: ["submit", "share"])) {
+            return .requireConfirmation(risk: .externalSend, summary: "Click menu '\(path)' in \(appLabel)")
+        }
+        let financialAuthPhrases = ["buy", "pay", "purchase", "checkout", "authorize", "grant access"]
+        if matchesAnyPhrase(lower, phrases: financialAuthPhrases) {
+            return .requireConfirmation(risk: .financialOrAuth, summary: "Click menu '\(path)' in \(appLabel)")
+        }
+        return .allow
     }
 
     private static func evaluateElementPress(_ el: AXElementInfo, appLabel: String, inMessaging: Bool) -> SafetyDecision {

@@ -64,6 +64,10 @@ public protocol DesktopEnvironment: Sendable {
     func setClipboard(_ text: String) async -> ToolExecutionResult
     func scrollAtPointer(dyPx: Int) async -> ToolExecutionResult
     func scrollPage(direction: Int, fraction: Double) async -> ToolExecutionResult
+    func listMenuItems(appName: String?, filter: String?, limit: Int) async -> (appName: String, items: [MenuItemInfo])?
+    func clickMenuItem(appName: String?, path: String) async -> ToolExecutionResult
+    func listWindows(appName: String?, excludedBundleIDs: [String]) async -> [WindowInfo]
+    func focusWindow(appName: String, titleContains: String) async -> ToolExecutionResult
     func releaseHeldInput() async
     func resolveBundleID(for appName: String) async -> String?
 }
@@ -72,6 +76,14 @@ public extension DesktopEnvironment {
     func resolveBundleID(for appName: String) async -> String? { nil }
     func scrollPage(direction: Int, fraction: Double) async -> ToolExecutionResult {
         await scrollAtPointer(dyPx: direction * Int((800.0 * fraction).rounded()))
+    }
+    func listMenuItems(appName: String?, filter: String?, limit: Int) async -> (appName: String, items: [MenuItemInfo])? { nil }
+    func clickMenuItem(appName: String?, path: String) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "menu_unavailable", detail: "Menu bar access unavailable in this environment.", via: "none")
+    }
+    func listWindows(appName: String?, excludedBundleIDs: [String]) async -> [WindowInfo] { [] }
+    func focusWindow(appName: String, titleContains: String) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "window_unavailable", detail: "Window focus unavailable in this environment.", via: "none")
     }
 }
 
@@ -237,6 +249,39 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         let mapping = Displays.mapping(for: display)
         let norm = mapping.globalToNorm1000(Double(targetPoint.x), Double(targetPoint.y)) ?? (500, 500)
         return executor.scrollNorm1000(nx: Double(norm.x), ny: Double(norm.y), dxPx: 0, dyPx: dyPx, mapping: mapping)
+    }
+
+    public func listMenuItems(appName: String?, filter: String?, limit: Int) -> (appName: String, items: [MenuItemInfo])? {
+        let app: NSRunningApplication?
+        if let appName, !appName.isEmpty {
+            app = Apps.find(appName)
+            guard app != nil else { return nil }
+        } else {
+            app = nil
+        }
+        guard let res = MenuBarInspector.listItems(of: app, filter: filter, limit: limit) else { return nil }
+        return (res.appName, res.items)
+    }
+
+    public func clickMenuItem(appName: String?, path: String) -> ToolExecutionResult {
+        let app: NSRunningApplication?
+        if let appName, !appName.isEmpty {
+            app = Apps.find(appName)
+            guard app != nil else {
+                return ToolExecutionResult(ok: false, errorCode: "app_not_found", detail: "Running app '\(appName)' not found.", via: "none")
+            }
+        } else {
+            app = nil
+        }
+        return MenuBarInspector.clickItem(of: app, path: path, dryRun: executor.dryRun)
+    }
+
+    public func listWindows(appName: String?, excludedBundleIDs: [String]) -> [WindowInfo] {
+        WindowInspector.listWindows(appName: appName, excludedBundleIDs: excludedBundleIDs)
+    }
+
+    public func focusWindow(appName: String, titleContains: String) -> ToolExecutionResult {
+        WindowInspector.focusWindow(appName: appName, titleContains: titleContains, dryRun: executor.dryRun)
     }
 
     public func releaseHeldInput() {
@@ -1009,7 +1054,68 @@ public actor TurnCoordinator {
                     "output": .string(res.output),
                     "error": res.error.map(JSONValue.string) ?? .null,
                 ])
-                return DispatchOutcome(ok: res.ok, detail: res.ok ? res.output : (res.error ?? "query_app failed"), json: payload)
+                let sensitive = SafetyGate.isMessagingApp(appName: res.app, bundleID: nil) ||
+                    ["mail", "notes"].contains(res.app.lowercased())
+                return DispatchOutcome(
+                    ok: res.ok,
+                    detail: res.ok ? res.output : (res.error ?? "query_app failed"),
+                    json: payload,
+                    readSensitive: sensitive
+                )
+
+            case "menu_bar":
+                let action = ((try? call.arguments.optionalString("action")) ?? "list").lowercased()
+                let app = try call.arguments.optionalString("app")
+                if action == "click" {
+                    let path = try call.arguments.requireString("path")
+                    let res = await environment.clickMenuItem(appName: app, path: path)
+                    return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
+                } else {
+                    let filter = try call.arguments.optionalString("filter")
+                    let limit = min(max(1, (try call.arguments.optionalInt("limit")) ?? 60), 200)
+                    guard let res = await environment.listMenuItems(appName: app, filter: filter, limit: limit) else {
+                        let msg = "Could not inspect menu bar (app not running or Accessibility permission missing)."
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("menu_unavailable"), "detail": .string(msg)]))
+                    }
+                    let formatted = res.items.map { item -> String in
+                        var line = item.path
+                        if let sc = item.shortcut { line += " [\(sc)]" }
+                        if !item.enabled { line += " (disabled)" }
+                        return line
+                    }.joined(separator: "\n")
+                    let payload = encodeToolJSON([
+                        "ok": .bool(true),
+                        "app": .string(res.appName),
+                        "count": .int(res.items.count),
+                        "items": .string(formatted),
+                    ])
+                    return DispatchOutcome(ok: true, detail: "Listed \(res.items.count) menu items for \(res.appName)", json: payload)
+                }
+
+            case "windows":
+                let action = ((try? call.arguments.optionalString("action")) ?? "list").lowercased()
+                let app = try call.arguments.optionalString("app")
+                if action == "focus" {
+                    let targetApp = try call.arguments.requireString("app")
+                    let titleContains = try call.arguments.requireString("title_contains")
+                    let res = await environment.focusWindow(appName: targetApp, titleContains: titleContains)
+                    return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
+                } else {
+                    let windows = await environment.listWindows(appName: app, excludedBundleIDs: config.excludedBundleIDs)
+                    let formatted = windows.map { w -> String in
+                        var tags: [String] = []
+                        if w.minimized { tags.append("minimized") }
+                        if !w.onCurrentSpace && !w.minimized { tags.append("other space") }
+                        let suffix = tags.isEmpty ? "" : " (\(tags.joined(separator: ", ")))"
+                        return "\(w.appName): \"\(w.title)\"\(suffix)"
+                    }.joined(separator: "\n")
+                    let payload = encodeToolJSON([
+                        "ok": .bool(true),
+                        "count": .int(windows.count),
+                        "windows": .string(formatted),
+                    ])
+                    return DispatchOutcome(ok: true, detail: "Listed \(windows.count) windows", json: payload)
+                }
 
             case "get_ax_elements":
                 let app = try call.arguments.optionalString("app")
