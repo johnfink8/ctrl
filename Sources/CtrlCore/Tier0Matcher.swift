@@ -18,7 +18,8 @@ public enum Tier0Matcher {
             .joined(separator: " ")
 
         switch normalized {
-        case "stop", "cancel", "abort", "never mind", "nevermind":
+        case "stop", "cancel", "abort", "never mind", "nevermind",
+             "quiet", "be quiet", "shut up", "stop talking", "stop speaking", "hush":
             return .cancel
         case "scroll down", "page down":
             return .scrollPage(direction: 1, fraction: 0.85, pages: 1)

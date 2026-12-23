@@ -507,7 +507,7 @@ private struct InteractionSettingsPane: View {
                         set: { on in controller.applyConfig { $0.showAnswerPanelWithTTS = on } }
                     ))
 
-                    Text("Live Listening pauses automatically while speaking to avoid echo. Hold ⌃ Control or press Esc anytime to interrupt.")
+                    Text("Start speaking anytime in Live Mode to interrupt and barge in (with macOS echo cancellation). Hold ⌃ Control or press Esc to interrupt manually.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

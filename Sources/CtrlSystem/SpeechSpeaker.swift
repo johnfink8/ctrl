@@ -63,8 +63,23 @@ public final class SpeechSpeaker: NSObject {
     public var onSpeakingStateChanged: ((Bool) -> Void)?
     public var onStatusChanged: ((String?) -> Void)?
 
+    /// Optional VPIO-coupled playback engine (e.g. `MicStreamer`) so TTS audio routes through the
+    /// same `AVAudioEngine` as the microphone for hardware Acoustic Echo Cancellation during barge-in.
+    public var playIntegratedWAV: ((Data, Float, @escaping @Sendable () -> Void) -> Bool)?
+    public var stopIntegratedPlayback: (() -> Void)?
+    public var integratedPlaybackRMS: (() -> Double)?
+
+    /// Current playback RMS amplitude (`0...1`) used as an additional reference for barge-in detection.
+    public var currentOutputRMS: Double {
+        if playingIntegrated {
+            return integratedPlaybackRMS?() ?? 0
+        }
+        return 0
+    }
+
     private let synthesizer = AVSpeechSynthesizer()
     private var audioPlayer: AVAudioPlayer?
+    private var playingIntegrated: Bool = false
     private var audioQueue: [(data: Data, rate: Float)] = []
     private var pendingRequests: [(gen: UInt64, text: String, config: CtrlConfig)] = []
     private var workerTask: Task<Void, Never>?
@@ -320,13 +335,18 @@ public final class SpeechSpeaker: NSObject {
         }
     }
 
-    /// Stops all active and queued speech immediately (barge-in on PTT, Esc, or new turn).
-    public func stop() {
+    /// Stops all active and queued speech immediately (barge-in on user speech, PTT, Esc, or new turn).
+    /// Pass `skipEchoCooldown: true` on active voice barge-in so Live VAD captures the interrupting utterance immediately.
+    public func stop(skipEchoCooldown: Bool = false) {
         generation &+= 1
         workerTask?.cancel()
         workerTask = nil
         pendingRequests.removeAll()
         audioQueue.removeAll()
+        if playingIntegrated {
+            playingIntegrated = false
+            stopIntegratedPlayback?()
+        }
         if let player = audioPlayer {
             player.stop()
             audioPlayer = nil
@@ -336,9 +356,11 @@ public final class SpeechSpeaker: NSObject {
             synthesizer.stopSpeaking(at: .immediate)
         }
         if isSpeaking {
-            lastSpeechEndedUptime = ProcessInfo.processInfo.systemUptime
+            lastSpeechEndedUptime = skipEchoCooldown ? 0 : ProcessInfo.processInfo.systemUptime
             isSpeaking = false
             onSpeakingStateChanged?(false)
+        } else if skipEchoCooldown {
+            lastSpeechEndedUptime = 0
         }
     }
 
@@ -370,7 +392,7 @@ public final class SpeechSpeaker: NSObject {
                     continue
                 }
                 self.audioQueue.append((data, playbackRate))
-                if self.audioPlayer == nil {
+                if self.audioPlayer == nil && !self.playingIntegrated {
                     self.playNextQueuedAudio()
                 }
             }
@@ -450,10 +472,29 @@ public final class SpeechSpeaker: NSObject {
     private func playNextQueuedAudio() {
         guard !audioQueue.isEmpty else {
             audioPlayer = nil
+            playingIntegrated = false
             markSpeakingFinishedIfIdle()
             return
         }
         let next = audioQueue.removeFirst()
+
+        // Prefer VPIO-integrated playback when the mic engine is active so macOS hardware AEC cancels speaker echo.
+        if let playIntegrated = playIntegratedWAV {
+            let expectedGen = generation
+            let started = playIntegrated(next.data, next.rate) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == expectedGen, self.playingIntegrated else { return }
+                    self.playingIntegrated = false
+                    self.playNextQueuedAudio()
+                }
+            }
+            if started {
+                playingIntegrated = true
+                markSpeakingStarted()
+                return
+            }
+        }
+
         do {
             let player = try AVAudioPlayer(data: next.data)
             player.delegate = self
@@ -501,7 +542,7 @@ public final class SpeechSpeaker: NSObject {
     }
 
     private func markSpeakingFinishedIfIdle() {
-        if pendingAppleUtterances <= 0 && audioPlayer == nil && audioQueue.isEmpty && !synthesizer.isSpeaking {
+        if pendingAppleUtterances <= 0 && audioPlayer == nil && !playingIntegrated && audioQueue.isEmpty && !synthesizer.isSpeaking {
             pendingAppleUtterances = 0
             if isSpeaking {
                 lastSpeechEndedUptime = ProcessInfo.processInfo.systemUptime

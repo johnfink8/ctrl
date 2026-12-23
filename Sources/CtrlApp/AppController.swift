@@ -97,6 +97,7 @@ final class AppController {
     private var sfnxPCMBuffer = Data()
     private var preRoll = AudioPreRollBuffer(maxChunks: 20)
     private var eosDetector: LocalEOSDetector
+    private var bargeInDetector = BargeInDetector()
     private let clock = SessionClock()
     private var pillDismissTask: Task<Void, Never>?
     private var pttActive = false
@@ -144,6 +145,16 @@ final class AppController {
         }
         speaker.onStatusChanged = { [weak self] status in
             self?.ttsStatus = status
+        }
+        speaker.playIntegratedWAV = { [weak self] data, rate, onFinished in
+            guard let self else { return false }
+            return self.mic.playWAVData(data, rate: rate, onFinished: onFinished)
+        }
+        speaker.stopIntegratedPlayback = { [weak self] in
+            self?.mic.stopPlayback()
+        }
+        speaker.integratedPlaybackRMS = { [weak self] in
+            self?.mic.currentPlaybackRMS ?? 0
         }
     }
 
@@ -224,6 +235,7 @@ final class AppController {
 
         // M9: Switching microphone device while Live is running restarts the audio tap onto the new device.
         if oldMic != config.microphoneDeviceID && isLiveListening && !pttActive {
+            speaker.stop()
             mic.stop()
             do {
                 configureMicRouter()
@@ -654,6 +666,7 @@ final class AppController {
             isLiveListening = false
             isLivePaused = false
             onStatusGlyphAccentChanged?(false)
+            CtrlLogger.shared.error("audio", "startLiveListening mic.start failed: \(error)")
             setHUD(.error("Microphone error: \(error.localizedDescription)"))
             scheduleAutoDismiss(after: 3.0)
         }
@@ -704,6 +717,7 @@ final class AppController {
             streamingSTT = nil
             streamingStartTask?.cancel()
             streamingStartTask = nil
+            speaker.stop()
             mic.stop()
             onStatusGlyphAccentChanged?(isTurnRunning)
         }
@@ -715,8 +729,71 @@ final class AppController {
     }
 
     private func handleLiveVADChunk(_ pcm: Data) {
-        // Gate Live VAD while ctrl is speaking aloud (+ short acoustic tail) so speakers never self-trigger.
+        let samples = pcm.withUnsafeBytes { raw -> [Int16] in
+            let ptr = raw.bindMemory(to: Int16.self)
+            return Array(ptr)
+        }
+        let rms = AudioLevel.rms(samples)
+        let level = AudioLevel.level(samples)
+        let now = clock.now()
+        let paused = isLivePaused
+
+        // Voice barge-in while ctrl is actively speaking:
+        // Hardware Voice Processing IO (AEC) cancels ctrl's own playback from the mic, while
+        // BargeInDetector guards against residual speaker bleed and interrupts playback immediately
+        // when the user starts talking — carrying their interrupting syllables straight into dictation.
+        if speaker.isSpeaking {
+            if paused {
+                bargeInDetector.reset()
+                eosDetector.reset()
+                preRoll = AudioPreRollBuffer(maxChunks: 20)
+                return
+            }
+
+            // Keep a tight ~240 ms (6-chunk) rolling buffer of the user's interrupting onset.
+            if preRoll.maxChunks != 6 {
+                preRoll = AudioPreRollBuffer(maxChunks: 6)
+            }
+            preRoll.append(pcm)
+            bargeInDetector.aecEnabled = mic.voiceProcessingActive
+
+            if bargeInDetector.feed(
+                rms: rms,
+                ambientNoiseFloor: eosDetector.noiseFloorRMS,
+                playbackRMS: speaker.currentOutputRMS,
+                isSpeaking: true,
+                at: now
+            ) {
+                CtrlLogger.shared.info(
+                    "voice",
+                    "Voice barge-in triggered (rms=\(String(format: "%.4f", rms)), aec=\(mic.voiceProcessingActive)); interrupting speech"
+                )
+                cancelIdleCompaction()
+                utteranceQueue.clear()
+                speaker.stop(skipEchoCooldown: true)
+
+                // Immediately transition into live listening carrying the pre-roll onset frames.
+                eosDetector.forceStartSpeaking(at: now)
+                liveSessionStarted = true
+                liveHasTranscript = false
+                sfnxPCMBuffer.removeAll(keepingCapacity: true)
+                var preRollBytes = Data()
+                for chunk in preRoll.drain() {
+                    sfnxPCMBuffer.append(chunk)
+                    preRollBytes.append(chunk)
+                }
+                preRoll = AudioPreRollBuffer(maxChunks: 20)
+                setHUD(.listening(transcript: "Listening…", level: level, liveMode: true))
+                if config.sttBackend == .appleDictation {
+                    startStreamingDictation(liveMode: true, preRollPCM: preRollBytes, silentWhilePaused: false)
+                }
+            }
+            return
+        }
+
+        // Brief post-speech room-reverb tail guard after TTS finishes naturally (bypassed on active barge-in).
         if speaker.isWithinEchoGuard() {
+            bargeInDetector.reset()
             if liveSessionStarted {
                 liveSessionStarted = false
                 liveHasTranscript = false
@@ -730,13 +807,10 @@ final class AppController {
             return
         }
 
-        let samples = pcm.withUnsafeBytes { raw -> [Int16] in
-            let ptr = raw.bindMemory(to: Int16.self)
-            return Array(ptr)
+        bargeInDetector.reset()
+        if preRoll.maxChunks != 20 {
+            preRoll = AudioPreRollBuffer(maxChunks: 20)
         }
-        let rms = AudioLevel.rms(samples)
-        let level = AudioLevel.level(samples)
-        let now = clock.now()
 
         if !liveSessionStarted {
             preRoll.append(pcm)
@@ -749,7 +823,6 @@ final class AppController {
         }
 
         let ev = eosDetector.feed(rms: rms, at: now)
-        let paused = isLivePaused
         switch ev {
         case .speechStarted:
             cancelIdleCompaction()

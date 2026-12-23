@@ -133,17 +133,41 @@ public enum AudioLevel {
 }
 
 /// Microphone -> 24 kHz mono PCM16 chunks + raw AVAudioPCMBuffer tap for macOS 26 `SpeechAnalyzer`.
-/// Preserves the 48 kHz hardware `tapFormat` fix and clean tap teardown on engine start failure.
+/// Supports macOS Voice Processing IO (hardware Acoustic Echo Cancellation) and an integrated
+/// `AVAudioPlayerNode` -> `AVAudioUnitTimePitch` playback chain on the same `AVAudioEngine` so TTS
+/// playback is directly cancelled from the microphone stream for hands-free voice barge-in.
 public final class MicStreamer: @unchecked Sendable {
-    private let engine = AVAudioEngine()
+    /// Fixed canonical playback format for integrated VPIO echo-cancelled TTS output (matches Pocket TTS 24 kHz mono).
+    private static let playbackFormat = AVAudioFormat(
+        standardFormatWithSampleRate: 24_000,
+        channels: 1
+    )!
+
+    private var engine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var timePitch: AVAudioUnitTimePitch?
     private var converter: PCMConverter?
     private var chunker = PCMChunker()
+    private let playbackLock = NSLock()
+    private var playbackGeneration: UInt64 = 0
+    private var _currentPlaybackRMS: Double = 0
+
     public var onChunk: ((Data) -> Void)?
     public var onRawBuffer: ((AVAudioPCMBuffer) -> Void)?
     public var onLevel: ((Double) -> Void)?
     public private(set) var running = false
+    /// Whether macOS Voice Processing IO (hardware AEC) is actively enabled on the running engine.
+    public private(set) var voiceProcessingActive = false
+    /// Enable Apple Voice Processing IO (AEC) when starting capture (default `true` for hands-free barge-in).
+    public var enableVoiceProcessing: Bool = true
     /// Core Audio input device ID; `nil` = system default input.
     public var deviceID: UInt32?
+
+    public var currentPlaybackRMS: Double {
+        playbackLock.lock()
+        defer { playbackLock.unlock() }
+        return _currentPlaybackRMS
+    }
 
     public init() {}
 
@@ -153,7 +177,29 @@ public final class MicStreamer: @unchecked Sendable {
 
     public func start() throws {
         guard !running else { return }
-        let input = engine.inputNode
+        let eng = AVAudioEngine()
+        // Touch mainMixerNode BEFORE enabling VoiceProcessingIO so macOS connects mainMixerNode -> outputNode
+        // in standard stereo 48 kHz; otherwise kAUInitialize fails with -10875 on Apple Silicon VPIO.
+        let _ = eng.mainMixerNode
+        let input = eng.inputNode
+        var vpActive = false
+
+        if enableVoiceProcessing {
+            do {
+                try input.setVoiceProcessingEnabled(true)
+                if #available(macOS 14.0, *) {
+                    input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                        enableAdvancedDucking: false,
+                        duckingLevel: .min
+                    )
+                }
+                vpActive = true
+            } catch {
+                CtrlLogger.shared.warn("audio", "VoiceProcessingIO AEC unavailable (\(error)); continuing without hardware AEC")
+                vpActive = false
+            }
+        }
+
         if var id = deviceID, let unit = input.audioUnit {
             let status = AudioUnitSetProperty(
                 unit,
@@ -167,18 +213,33 @@ public final class MicStreamer: @unchecked Sendable {
                 CtrlLogger.shared.warn("audio", "Failed to select input device \(id) (OSStatus \(status)); falling back to default")
             }
         }
+
+        // Attach TTS playback chain on the same engine so VPIO receives the exact digital echo reference.
+        let player = AVAudioPlayerNode()
+        let pitch = AVAudioUnitTimePitch()
+        eng.attach(player)
+        eng.attach(pitch)
+        eng.connect(player, to: pitch, format: Self.playbackFormat)
+        eng.connect(pitch, to: eng.mainMixerNode, format: Self.playbackFormat)
+
         let fmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
         converter = PCMConverter(from: fmt)
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in
             self?.handle(buf)
         }
         do {
-            try engine.start()
+            try eng.start()
         } catch {
             input.removeTap(onBus: 0)
+            eng.stop()
             throw error
         }
+        engine = eng
+        playerNode = player
+        timePitch = pitch
+        voiceProcessingActive = vpActive
         running = true
+        CtrlLogger.shared.info("audio", "MicStreamer started (aec=\(vpActive), sampleRate=\(Int(fmt.sampleRate))Hz, ch=\(fmt.channelCount))")
     }
 
     public static func tapFormat(hardware: AVAudioFormat, node: AVAudioFormat) -> AVAudioFormat {
@@ -187,10 +248,62 @@ public final class MicStreamer: @unchecked Sendable {
 
     public func stop() {
         guard running else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        stopPlayback()
+        if let eng = engine {
+            eng.inputNode.removeTap(onBus: 0)
+            eng.stop()
+        }
+        engine = nil
+        playerNode = nil
+        timePitch = nil
+        converter = nil
+        voiceProcessingActive = false
         running = false
         if let tail = chunker.flush() { onChunk?(tail) }
+    }
+
+    /// Plays WAV audio through the active VPIO `AVAudioEngine` so hardware AEC cancels speaker bleed
+    /// directly from the microphone input. Returns `false` if the engine isn't running or decoding fails.
+    public func playWAVData(_ data: Data, rate: Float, onFinished: @escaping @Sendable () -> Void) -> Bool {
+        guard running, let eng = engine, eng.isRunning, let player = playerNode, let pitch = timePitch else {
+            return false
+        }
+        guard let buffer = Self.decodeWAVToCanonicalFloatBuffer(data) else {
+            return false
+        }
+
+        let rms = Self.floatBufferRMS(buffer)
+        playbackLock.lock()
+        playbackGeneration &+= 1
+        let gen = playbackGeneration
+        _currentPlaybackRMS = rms
+        playbackLock.unlock()
+
+        pitch.rate = min(max(rate, 0.5), 2.0)
+        player.stop()
+        player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            guard let self else { return }
+            self.playbackLock.lock()
+            let isCurrent = (self.playbackGeneration == gen)
+            if isCurrent {
+                self._currentPlaybackRMS = 0
+            }
+            self.playbackLock.unlock()
+            if isCurrent {
+                onFinished()
+            }
+        }
+        player.play()
+        return true
+    }
+
+    /// Immediately stops any integrated VPIO TTS playback and invalidates pending completion callbacks.
+    public func stopPlayback() {
+        playbackLock.lock()
+        playbackGeneration &+= 1
+        _currentPlaybackRMS = 0
+        playbackLock.unlock()
+        playerNode?.stop()
     }
 
     public func handle(_ buf: AVAudioPCMBuffer) {
@@ -199,6 +312,155 @@ public final class MicStreamer: @unchecked Sendable {
         guard let samples = converter?.convert(buf), !samples.isEmpty else { return }
         onLevel?(AudioLevel.level(samples))
         for c in chunker.push(samples) { onChunk?(c) }
+    }
+
+    /// Decodes a WAV file into `Self.playbackFormat` (24 kHz mono Float32) without hitting disk for standard PCM WAVs.
+    private static func decodeWAVToCanonicalFloatBuffer(_ data: Data) -> AVAudioPCMBuffer? {
+        if let direct = decodeUncompressedPCMWAV(data) {
+            return convertToPlaybackFormat(direct)
+        }
+        // Fallback for non-standard WAV chunks via AVAudioFile on a temporary file.
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-tts-\(UUID().uuidString).wav")
+        do {
+            try data.write(to: tmp)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let file = try AVAudioFile(forReading: tmp)
+            let frameCount = AVAudioFrameCount(file.length)
+            guard frameCount > 0,
+                  let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount) else {
+                return nil
+            }
+            try file.read(into: buf)
+            return convertToPlaybackFormat(buf)
+        } catch {
+            CtrlLogger.shared.warn("audio", "Failed to decode WAV for VPIO playback: \(error)")
+            return nil
+        }
+    }
+
+    /// Fast zero-disk RIFF WAV parser supporting uncompressed PCM16 (`audioFormat == 1`) and IEEE float32 (`audioFormat == 3`).
+    private static func decodeUncompressedPCMWAV(_ data: Data) -> AVAudioPCMBuffer? {
+        guard data.count >= 44 else { return nil }
+        guard String(decoding: data[0..<4], as: UTF8.self) == "RIFF",
+              String(decoding: data[8..<12], as: UTF8.self) == "WAVE" else { return nil }
+
+        func readU16(_ offset: Int) -> UInt16 {
+            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        }
+        func readU32(_ offset: Int) -> UInt32 {
+            UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+
+        var audioFormat: UInt16 = 0
+        var numChannels: UInt16 = 0
+        var sampleRate: UInt32 = 0
+        var bitsPerSample: UInt16 = 0
+        var pcmRange: Range<Int>?
+
+        var pos = 12
+        while pos + 8 <= data.count {
+            let chunkID = String(decoding: data[pos..<(pos + 4)], as: UTF8.self)
+            let chunkSize = Int(readU32(pos + 4))
+            let bodyStart = pos + 8
+            let bodyEnd = min(data.count, bodyStart + chunkSize)
+            if chunkID == "fmt " && chunkSize >= 16 && bodyStart + 16 <= data.count {
+                audioFormat = readU16(bodyStart)
+                numChannels = readU16(bodyStart + 2)
+                sampleRate = readU32(bodyStart + 4)
+                bitsPerSample = readU16(bodyStart + 14)
+            } else if chunkID == "data" && bodyEnd > bodyStart {
+                pcmRange = bodyStart..<bodyEnd
+                break
+            }
+            pos = bodyStart + chunkSize + (chunkSize & 1)
+        }
+
+        guard let range = pcmRange,
+              numChannels >= 1, numChannels <= 2,
+              sampleRate >= 8000, sampleRate <= 96_000,
+              (audioFormat == 1 && bitsPerSample == 16) || (audioFormat == 3 && bitsPerSample == 32) else {
+            return nil
+        }
+
+        let bytesPerSample = Int(bitsPerSample / 8)
+        let bytesPerFrame = bytesPerSample * Int(numChannels)
+        let frameCount = range.count / bytesPerFrame
+        guard frameCount > 0,
+              let srcFormat = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: AVAudioChannelCount(numChannels)),
+              let buffer = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: AVAudioFrameCount(frameCount)),
+              let channelData = buffer.floatChannelData else {
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+
+        let chCount = Int(numChannels)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.advanced(by: range.lowerBound) else { return }
+            if audioFormat == 1 {
+                let ptr = base.assumingMemoryBound(to: Int16.self)
+                for f in 0..<frameCount {
+                    for ch in 0..<chCount {
+                        let sample = Int16(littleEndian: ptr[f * chCount + ch])
+                        channelData[ch][f] = Float(sample) / 32768.0
+                    }
+                }
+            } else {
+                let ptr = base.assumingMemoryBound(to: UInt32.self)
+                for f in 0..<frameCount {
+                    for ch in 0..<chCount {
+                        let bits = UInt32(littleEndian: ptr[f * chCount + ch])
+                        channelData[ch][f] = Float(bitPattern: bits)
+                    }
+                }
+            }
+        }
+        return buffer
+    }
+
+    private static func convertToPlaybackFormat(_ src: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        if src.format.sampleRate == playbackFormat.sampleRate,
+           src.format.channelCount == playbackFormat.channelCount,
+           src.format.commonFormat == playbackFormat.commonFormat,
+           src.format.isInterleaved == playbackFormat.isInterleaved {
+            return src
+        }
+        guard let conv = AVAudioConverter(from: src.format, to: playbackFormat) else { return nil }
+        let ratio = playbackFormat.sampleRate / src.format.sampleRate
+        let outCap = AVAudioFrameCount(Double(src.frameLength) * ratio + 64)
+        guard let out = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: outCap) else { return nil }
+
+        final class OnceBox: @unchecked Sendable {
+            var fed = false
+            let buf: AVAudioPCMBuffer
+            init(_ b: AVAudioPCMBuffer) { self.buf = b }
+        }
+        let box = OnceBox(src)
+        var err: NSError?
+        conv.convert(to: out, error: &err) { _, status in
+            if box.fed {
+                status.pointee = .noDataNow
+                return nil
+            }
+            box.fed = true
+            status.pointee = .haveData
+            return box.buf
+        }
+        guard err == nil, out.frameLength > 0 else { return nil }
+        return out
+    }
+
+    private static func floatBufferRMS(_ buf: AVAudioPCMBuffer) -> Double {
+        guard buf.frameLength > 0, let ch = buf.floatChannelData?[0] else { return 0 }
+        let n = Int(buf.frameLength)
+        var sum = 0.0
+        for i in 0..<n {
+            let v = Double(ch[i])
+            sum += v * v
+        }
+        return (sum / Double(n)).squareRoot()
     }
 }
 

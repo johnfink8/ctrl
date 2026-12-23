@@ -875,4 +875,85 @@ struct CtrlCoreTests {
             _ = try StructuredReply.parse("{\"print\": [\"a\"]}", ttsEnabled: false)
         }
     }
+
+    // MARK: - Voice Barge-In Detector & Interrupt Commands
+
+    @Test("BargeInDetector ignores residual AEC echo and triggers within 120ms when user starts speaking")
+    func bargeInDetectorWithAEC() {
+        var detector = BargeInDetector(aecEnabled: true)
+        let ambient = 0.0006
+
+        // During convergence (0..160ms), initial AEC residual echo is sampled without triggering
+        for step in 0..<4 {
+            let fired = detector.feed(rms: 0.004, ambientNoiseFloor: ambient, isSpeaking: true, at: Double(step) * 0.04)
+            #expect(!fired)
+        }
+
+        // Steady residual speaker bleed (~0.003–0.006 RMS) never self-triggers across 2 seconds
+        for step in 4..<54 {
+            let echoRMS = (step % 2 == 0) ? 0.003 : 0.0055
+            let fired = detector.feed(rms: echoRMS, ambientNoiseFloor: ambient, isSpeaking: true, at: Double(step) * 0.04)
+            #expect(!fired)
+        }
+
+        // Single brief click spike does not trigger
+        let spike = detector.feed(rms: 0.04, ambientNoiseFloor: ambient, isSpeaking: true, at: 2.20)
+        #expect(!spike)
+        let quiet = detector.feed(rms: 0.003, ambientNoiseFloor: ambient, isSpeaking: true, at: 2.24)
+        #expect(!quiet)
+
+        // Sustained human speech (~0.025 RMS) triggers immediately on the 3rd frame (120 ms)
+        let f1 = detector.feed(rms: 0.024, ambientNoiseFloor: ambient, isSpeaking: true, at: 2.40)
+        let f2 = detector.feed(rms: 0.028, ambientNoiseFloor: ambient, isSpeaking: true, at: 2.44)
+        let f3 = detector.feed(rms: 0.026, ambientNoiseFloor: ambient, isSpeaking: true, at: 2.48)
+        #expect(!f1)
+        #expect(!f2)
+        #expect(f3)
+
+        // When playback stops, detector resets cleanly
+        let afterStop = detector.feed(rms: 0.05, ambientNoiseFloor: ambient, isSpeaking: false, at: 2.52)
+        #expect(!afterStop)
+        #expect(detector.playbackStartedAt == nil)
+    }
+
+    @Test("BargeInDetector non-AEC fallback resists speaker playback bleed and still catches close speech")
+    func bargeInDetectorWithoutAECFallback() {
+        var detector = BargeInDetector(aecEnabled: false)
+        let ambient = 0.0008
+
+        // Convergence + speaker bleed around 0.018 RMS when playbackRMS is 0.04 -> must not self-trigger
+        for step in 0..<20 {
+            let fired = detector.feed(rms: 0.018, ambientNoiseFloor: ambient, playbackRMS: 0.04, isSpeaking: true, at: Double(step) * 0.04)
+            #expect(!fired)
+        }
+
+        // Loud close user speech (~0.075 RMS) for 4 frames (160 ms) interrupts cleanly
+        let s1 = detector.feed(rms: 0.075, ambientNoiseFloor: ambient, playbackRMS: 0.04, isSpeaking: true, at: 1.00)
+        let s2 = detector.feed(rms: 0.080, ambientNoiseFloor: ambient, playbackRMS: 0.04, isSpeaking: true, at: 1.04)
+        let s3 = detector.feed(rms: 0.072, ambientNoiseFloor: ambient, playbackRMS: 0.04, isSpeaking: true, at: 1.08)
+        let s4 = detector.feed(rms: 0.078, ambientNoiseFloor: ambient, playbackRMS: 0.04, isSpeaking: true, at: 1.12)
+        #expect(!s1 && !s2 && !s3)
+        #expect(s4)
+    }
+
+    @Test("LocalEOSDetector.forceStartSpeaking preserves short barge-in interrupts and Tier0Matcher catches silence commands")
+    func forceStartSpeakingAndInterruptPhrases() {
+        var eos = LocalEOSDetector(sensitivity: 0.5, silenceTimeoutMs: 600, minSpeechDurationMs: 120)
+        eos.forceStartSpeaking(at: 1.00, priorSpeechSeconds: 0.12)
+        // Even a very short post-barge-in word ("stop") ends cleanly as speechEnded, never falseTriggerDiscarded
+        let mid = eos.feed(rms: 0.018, at: 1.04)
+        #expect(mid == .none)
+        let end = eos.feed(rms: 0.0005, at: 1.70)
+        if case .speechEnded = end {
+            // expected
+        } else {
+            Issue.record("Expected short barge-in utterance to finish as speechEnded, got \(end)")
+        }
+
+        #expect(Tier0Matcher.match("stop talking") == .cancel)
+        #expect(Tier0Matcher.match("Be quiet!") == .cancel)
+        #expect(Tier0Matcher.match("shut up") == .cancel)
+        #expect(Tier0Matcher.match("stop speaking") == .cancel)
+        #expect(Tier0Matcher.match("quiet") == .cancel)
+    }
 }

@@ -76,6 +76,20 @@ public struct LocalEOSDetector: Sendable {
         speakingFlatSince = nil
     }
 
+    /// Immediately enters `.speaking` (used when voice barge-in interrupts TTS so the user's
+    /// interrupting utterance continues seamlessly into end-of-speech tracking with zero dropped syllables).
+    /// `priorSpeechSeconds` accounts for the onset frames already observed by `BargeInDetector` so short
+    /// interrupts like "stop" are never falsely discarded by `minSpeechDurationSeconds`.
+    public mutating func forceStartSpeaking(at time: Double, priorSpeechSeconds: Double = 0.12) {
+        consecutiveAboveCount = 0
+        lastTranscriptFinal = false
+        speakingMinRMS = 1.0
+        speakingMaxRMS = 0.0
+        let onset = max(0, time - max(0, priorSpeechSeconds))
+        speakingFlatSince = onset
+        phase = .speaking(startedAt: onset, lastVoiceAt: time)
+    }
+
     /// Optional hint from `DictationTranscriber` when it marks the latest segment `isFinal`.
     public mutating func noteTranscriptUpdate(isFinal: Bool) {
         lastTranscriptFinal = isFinal
