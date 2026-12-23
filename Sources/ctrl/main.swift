@@ -280,24 +280,6 @@ struct CtrlCLI {
         let result = await coordinator.runTurn(
             userText: userText,
             captureAX: captureAX,
-            confirmationHandler: { summary, risk, source in
-                if dryRun { return .deferred }
-                guard isatty(STDIN_FILENO) == 1 else {
-                    fputs("\n[DENIED] Non-interactive stdin cannot confirm risky action: \(summary)\n", stderr)
-                    return .denied(reason: "non-interactive stdin")
-                }
-                if InjectedInput.shared.posting {
-                    return .denied(reason: "synthetic input in flight")
-                }
-                // Flush any buffered keystrokes so previously typed text can never auto-approve!
-                tcflush(STDIN_FILENO, TCIFLUSH)
-                fputs("\n[CONFIRMATION REQUIRED (\(source) / \(risk.rawValue))]: \(summary)\nType 'allow' to approve (anything else cancels): ", stderr)
-                if let line = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                   line == "allow" {
-                    return .approved
-                }
-                return .denied(reason: "User declined in CLI")
-            },
             onEvent: { event in
                 switch event {
                 case .toolStarted(let name, let rawArgs):
@@ -306,8 +288,6 @@ struct CtrlCLI {
                     fputs("    [\(ok ? "OK" : "ERR")] \(name): \(detail)\n", stderr)
                 case .reasoning(let s):
                     fputs("  ✦ \(s)\n", stderr)
-                case .confirmationRequired(let summary, let risk, let source):
-                    fputs("  ! [GATE \(source)/\(risk.rawValue)] \(summary)\n", stderr)
                 default:
                     break
                 }

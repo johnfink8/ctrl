@@ -15,11 +15,9 @@ public final class GlobalInputMonitor: @unchecked Sendable {
     public var onPTTFinishListening: (@Sendable () -> Void)?
     public var onCommandBarToggle: (@Sendable () -> Void)?
     public var onEscape: (@Sendable () -> Void)?
-    public var onConfirmApprove: (@Sendable () -> Void)?
     public var onKillSwitch: (@Sendable () -> Void)?
     public var onUserTakeover: (@Sendable () -> Void)?
     public var agentBusy: @Sendable () -> Bool = { false }
-    public var awaitingConfirmation: @Sendable () -> Bool = { false }
 
     public private(set) var error: String?
     public private(set) var isRunning = false
@@ -138,7 +136,7 @@ public final class GlobalInputMonitor: @unchecked Sendable {
     }
 
     /// Processes one CGEvent. Returns `true` when the active tap should swallow the event
-    /// (e.g. `⌥Space` Command Bar shortcut, custom PTT combo, or Return/Esc while confirming).
+    /// (e.g. `⌥Space` Command Bar shortcut or custom PTT combo).
     private func handleCGEvent(_ type: CGEventType, _ event: CGEvent) -> Bool {
         let userData = event.getIntegerValueField(.eventSourceUserData)
         if userData == Ctrl.eventTag { return false }
@@ -146,28 +144,12 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         let rawFlags = event.flags.rawValue & UserInputTap.modifierMask
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
 
-        // B1: Keyboard approve (`Return`) / deny (`Esc`) while a confirmation bar is open.
-        // Only physical non-synthetic events reach here (`userData != Ctrl.eventTag`).
-        let isConfirming = awaitingConfirmation()
-        if isConfirming && type == .keyDown {
-            let noMods = (rawFlags & ~CGEventFlags.maskAlphaShift.rawValue) == 0
-            if keyCode == Keys.codes["return"] && noMods {
-                onConfirmApprove?()
-                return true
-            }
-            if keyCode == Keys.escapeKeyCode {
-                onEscape?()
-                return true
-            }
-        }
-
         // 1. Feed UserInputTap / InputArbiter (Esc Esc killswitch + user takeover).
-        // B1: Takeover is suspended while awaiting confirmation so moving/clicking Allow never cancels!
         if let observed = UserInputTap.observe(type, event, time: now) {
             if observed.kind == .keyDown, observed.keyCode == Keys.escapeKeyCode {
                 onEscape?()
             }
-            let busy = !isConfirming && agentBusy()
+            let busy = agentBusy()
             lock.lock()
             let decision = arbiter.observe(observed, agentBusy: busy)
             lock.unlock()

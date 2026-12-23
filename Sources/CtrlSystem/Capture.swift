@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import CoreMedia
+import CryptoKit
 import CtrlCore
 import Foundation
 import ImageIO
@@ -117,8 +118,9 @@ public final class ScreenCapturer: @unchecked Sendable {
         var cropped = false
 
         if let pid = targetPID {
-            let bounds = Apps.windowBounds(pid: pid)
-            if let crop = CaptureGeometry.cropRegion(windows: bounds, display: fullDisplay, pad: 8) {
+            // Finding #10: Crop strictly to the app's frontmost active window (not the union of all windows).
+            if let activeWin = Apps.activeWindowBounds(pid: pid),
+               let crop = CaptureGeometry.cropRegion(windows: [activeWin], display: fullDisplay, pad: 8) {
                 area = crop
                 cropped = (area != fullDisplay)
             } else if case .appWindow = scope {
@@ -160,13 +162,6 @@ public final class ScreenCapturer: @unchecked Sendable {
         let pbW = CVPixelBufferGetWidth(pb)
         let pbH = CVPixelBufferGetHeight(pb)
 
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
-        let lumaGrid = CVPixelBufferGetBaseAddress(pb).map {
-            FrameGate.grid(bytes: $0, width: pbW, height: pbH, bytesPerRow: CVPixelBufferGetBytesPerRow(pb))
-        }
-        CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-        let frameHash = lumaGrid.map(FrameGate.frameHash(of:)) ?? ""
-
         // Best-effort secure field redaction when Accessibility is granted.
         var secureRects: [CGRect] = []
         if redactSecureFields && AXPermission.trusted {
@@ -185,6 +180,11 @@ public final class ScreenCapturer: @unchecked Sendable {
               let jpegData = Self.encodeJPEG(cgImage, quality: jpegQuality) else {
             throw CaptureError.jpegEncodeFailed
         }
+
+        // Finding #9: Use an exact full-resolution SHA-256 digest of the encoded frame bytes
+        // (< 0.5 ms) so small UI toggles/badges are never missed as "unchanged" by coarse 32x18 luma grids.
+        let digest = SHA256.hash(data: jpegData)
+        let frameHash = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
 
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000.0
         return ScreenCaptureResult(

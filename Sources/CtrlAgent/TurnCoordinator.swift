@@ -220,6 +220,10 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         let frameHash: String
         let appName: String?
         let bundleID: String?
+        /// Finding #4: Active window bounds at capture time so moved/resized windows fail as `stale_screenshot`.
+        let windowBoundsAtCapture: CGRect?
+        /// Finding #1: Front-to-back occluding windows at capture time for full-display occlusion verification.
+        let windowsAtCapture: [(pid: pid_t, owner: String?, rect: CGRect)]
     }
 
     private let executor: DesktopExecutor
@@ -336,6 +340,10 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             )
             shotCounter += 1
             let shotID = "s\(shotCounter)"
+            let capturedWinRect: CGRect? = targetApp.flatMap { app in
+                Apps.activeWindowBounds(pid: app.processIdentifier).map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
+            }
+            let capturedStack = res.cropped ? [] : Apps.occludingWindowsSnapshot(excludingOwnPID: own)
             let stored = StoredShot(
                 id: shotID,
                 mapping: res.mapping,
@@ -343,7 +351,9 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 cropped: res.cropped,
                 frameHash: res.frameHash,
                 appName: targetApp?.localizedName,
-                bundleID: targetApp?.bundleIdentifier
+                bundleID: targetApp?.bundleIdentifier,
+                windowBoundsAtCapture: capturedWinRect,
+                windowsAtCapture: capturedStack
             )
             shots.append(stored)
             if shots.count > 6 {
@@ -388,27 +398,82 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         }
 
         var elementInfo: AXElementInfo? = nil
-        if AXPermission.trusted, let node = AXNode.systemWide.element(at: cgPt) {
-            let role = node.role
-            let title = node.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            var label = node.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if AXPermission.trusted, let rawNode = AXNode.systemWide.element(at: cgPt) {
+            // Blocker #2: Walk up from passive leaf nodes (AXStaticText/AXGroup) to nearest pressable
+            // control, and gather enclosing dialog/sheet text + ancestor context just like AXSearch.
+            let targetNode = nearestActionableNode(from: rawNode)
+            let role = targetNode.role
+            let title = targetNode.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            var label = targetNode.label.trimmingCharacters(in: .whitespacesAndNewlines)
             if title.isEmpty && label.isEmpty && (AXNode.pressRoles.contains(role) || role == "AXLink" || role == "AXTab") {
-                label = node.synthesizedChildLabel()
+                label = targetNode.synthesizedChildLabel()
             }
-            let help = node.string(kAXHelpAttribute)
-            let f = node.frame ?? .zero
+            let rawValue = (targetNode.isSecure ? nil : targetNode.value)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let leafValue = (rawNode.isSecure ? nil : rawNode.value)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveValue = (rawValue?.isEmpty == false) ? rawValue : ((leafValue?.isEmpty == false) ? leafValue : nil)
+            let help = targetNode.string(kAXHelpAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let (ancestorName, dialogText, layerName) = enclosingContext(for: targetNode)
+            let f = targetNode.frame ?? rawNode.frame ?? .zero
             elementInfo = AXElementInfo(
                 role: role,
                 title: title.isEmpty ? nil : title,
                 label: label.isEmpty ? nil : label,
+                value: effectiveValue.map { String($0.prefix(120)) },
                 x: Int(f.minX),
                 y: Int(f.minY),
                 w: max(1, Int(f.width)),
                 h: max(1, Int(f.height)),
-                help: (help?.isEmpty == false) ? help : nil
+                help: (help?.isEmpty == false) ? help : nil,
+                ancestor: ancestorName.isEmpty ? nil : ancestorName,
+                dialog: dialogText.isEmpty ? nil : dialogText,
+                layer: layerName
             )
         }
         return PointInspection(appName: ownerName, bundleID: ownerBundleID, element: elementInfo)
+    }
+
+    private func nearestActionableNode(from leaf: AXNode) -> AXNode {
+        let leafRole = leaf.role
+        if AXNode.pressRoles.contains(leafRole) || AXNode.textRoles.contains(leafRole) || leafRole == "AXLink" || leafRole == "AXTab" {
+            return leaf
+        }
+        var cur: AXNode? = leaf.parent
+        for _ in 0..<6 {
+            guard let node = cur else { break }
+            let r = node.role
+            if r == "AXWindow" || r == "AXApplication" || r == "AXWebArea" { break }
+            if AXNode.pressRoles.contains(r) || AXNode.textRoles.contains(r) || r == "AXLink" || r == "AXTab" {
+                return node
+            }
+            cur = node.parent
+        }
+        return leaf
+    }
+
+    private func enclosingContext(for node: AXNode) -> (ancestor: String, dialog: String, layer: String?) {
+        var ancestor = ""
+        var dialog = ""
+        var layer: String? = ElementContext.layer(role: node.role, subrole: node.subrole)
+        var cur: AXNode? = node.parent
+        for _ in 0..<16 {
+            guard let p = cur else { break }
+            let role = p.role
+            let subrole = p.subrole
+            if layer == nil, let l = ElementContext.layer(role: role, subrole: subrole) {
+                layer = l
+            }
+            let own = p.title.isEmpty ? p.label : p.title
+            if ancestor.isEmpty {
+                let candidate = ElementContext.ancestor(role: role, ownName: own, inherited: "")
+                if !candidate.isEmpty { ancestor = candidate }
+            }
+            if dialog.isEmpty && ElementContext.isDialog(role: role, subrole: subrole, title: own) {
+                dialog = ElementContext.dialogText(of: p, title: own)
+            }
+            if role == "AXApplication" { break }
+            cur = p.parent
+        }
+        return (ancestor, dialog, layer)
     }
 
     public func pointerAction(
@@ -430,8 +495,63 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             )
         }
 
+        // Finding #5: Strictly validate finite, in-bounds coordinates (never silently clamp out-of-range inputs!).
+        if let err = validateCoordBounds(x: x, y: y, shot: shot, coordinateSpace: coordinateSpace) {
+            return ToolExecutionResult(ok: false, errorCode: "invalid_coordinates", detail: err, via: "none")
+        }
+        if action.lowercased() == "drag" {
+            guard let tx = toX, let ty = toY else {
+                return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "pointer(action=\"drag\") requires to_x and to_y.", via: "none")
+            }
+            if let err = validateCoordBounds(x: tx, y: ty, shot: shot, coordinateSpace: coordinateSpace) {
+                return ToolExecutionResult(ok: false, errorCode: "invalid_coordinates", detail: "Destination \(err)", via: "none")
+            }
+        }
+
+        // Finding #4: Reject cropped-window pointer actions if the target window moved or resized since capture.
+        if !executor.dryRun, shot.cropped, let pid = shot.targetPID, let orig = shot.windowBoundsAtCapture {
+            guard let cur = Apps.activeWindowBounds(pid: pid) else {
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "stale_screenshot",
+                    detail: "Target window for shot '\(shot.id)' is no longer on screen; call look_at_screen again.",
+                    via: "none"
+                )
+            }
+            let drift = max(
+                abs(cur.x - Double(orig.origin.x)),
+                max(abs(cur.y - Double(orig.origin.y)),
+                    max(abs(cur.w - Double(orig.size.width)), abs(cur.h - Double(orig.size.height))))
+            )
+            if drift > 4.0 {
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "stale_screenshot",
+                    detail: "Window moved or resized (\(Int(drift))pt) since shot '\(shot.id)'; call look_at_screen again before clicking.",
+                    via: "none"
+                )
+            }
+        }
+
         let startPt = coordinateSpace == .pixels ? shot.mapping.toGlobal(x, y) : shot.mapping.norm1000ToGlobal(x, y)
         let own = ProcessInfo.processInfo.processIdentifier
+
+        // Finding #1 (full-display occlusion): verify the window currently at startPt still matches the one at capture time.
+        if !executor.dryRun, !shot.cropped, !shot.windowsAtCapture.isEmpty {
+            let startCG = CGPoint(x: startPt.x, y: startPt.y)
+            let capturedPID = shot.windowsAtCapture.first(where: { $0.rect.contains(startCG) })?.pid
+            let currentPID = Apps.pidAt(startCG, excluding: [own])
+            if currentPID != capturedPID {
+                let blocker = currentPID.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? "another window"
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "click_occluded",
+                    detail: "Refused \(action) at (\(Int(startPt.x)),\(Int(startPt.y))): display region changed/covered by \(blocker) since shot '\(shot.id)'. Call look_at_screen again.",
+                    via: "window-stack-guard"
+                )
+            }
+        }
+
         if !executor.dryRun,
            let pid = Apps.pidAt(CGPoint(x: startPt.x, y: startPt.y), excluding: [own]),
            let app = NSRunningApplication(processIdentifier: pid),
@@ -463,6 +583,20 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "pointer(action=\"drag\") requires to_x and to_y.", via: "none")
             }
             let endPt = coordinateSpace == .pixels ? shot.mapping.toGlobal(tx, ty) : shot.mapping.norm1000ToGlobal(tx, ty)
+            if !executor.dryRun, !shot.cropped, !shot.windowsAtCapture.isEmpty {
+                let endCG = CGPoint(x: endPt.x, y: endPt.y)
+                let capturedPID = shot.windowsAtCapture.first(where: { $0.rect.contains(endCG) })?.pid
+                let currentPID = Apps.pidAt(endCG, excluding: [own])
+                if currentPID != capturedPID {
+                    let blocker = currentPID.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? "another window"
+                    return ToolExecutionResult(
+                        ok: false,
+                        errorCode: "click_occluded",
+                        detail: "Refused drag destination (\(Int(endPt.x)),\(Int(endPt.y))): covered by \(blocker) since shot '\(shot.id)'.",
+                        via: "window-stack-guard"
+                    )
+                }
+            }
             if !executor.dryRun,
                let pid = Apps.pidAt(CGPoint(x: endPt.x, y: endPt.y), excluding: [own]),
                let app = NSRunningApplication(processIdentifier: pid),
@@ -480,6 +614,25 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         default:
             return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "Unknown pointer action '\(action)'; expected click, double_click, right_click, or drag.", via: "none")
         }
+    }
+
+    private func validateCoordBounds(x: Double, y: Double, shot: StoredShot, coordinateSpace: CoordinateSpace) -> String? {
+        guard x.isFinite, y.isFinite else {
+            return "coordinates must be finite numbers."
+        }
+        switch coordinateSpace {
+        case .norm1000:
+            guard (0.0...1000.0).contains(x), (0.0...1000.0).contains(y) else {
+                return "norm1000 coordinates (\(x), \(y)) are out of range 0...1000."
+            }
+        case .pixels:
+            let maxX = Double(shot.mapping.shotW)
+            let maxY = Double(shot.mapping.shotH)
+            guard (0.0...maxX).contains(x), (0.0...maxY).contains(y) else {
+                return "pixel coordinates (\(x), \(y)) are out of range 0...\(shot.mapping.shotW) x 0...\(shot.mapping.shotH)."
+            }
+        }
+        return nil
     }
 
     private func resolveShot(_ shotID: String?) -> StoredShot? {
@@ -668,15 +821,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
 
 // MARK: - Turn Lifecycle Types
 
-public enum ConfirmationOutcome: Equatable, Sendable {
-    case approved
-    case denied(reason: String)
-    /// Pauses the turn cleanly (used by CLI dry-run and automated safety evals).
-    case deferred
-}
-
-public typealias ConfirmationHandler = @Sendable (_ summary: String, _ risk: SafetyRisk, _ source: String) async -> ConfirmationOutcome
-
 public enum TurnEvent: Sendable {
     case status(String)
     /// Emitted when a step runs with `enable_thinking: true` (e.g. stuck recovery, escalation, or Always On).
@@ -684,7 +828,6 @@ public enum TurnEvent: Sendable {
     case textDelta(String)
     case toolStarted(name: String, args: String)
     case toolFinished(name: String, ok: Bool, detail: String)
-    case confirmationRequired(summary: String, risk: SafetyRisk, source: String)
 }
 
 public struct RecordedToolInvocation: Codable, Equatable, Sendable {
@@ -706,7 +849,6 @@ public struct RecordedToolInvocation: Codable, Equatable, Sendable {
 public enum TurnStatus: String, Codable, Equatable, Sendable {
     case completed
     case tier0Executed = "tier0"
-    case awaitingConfirmation = "awaiting_confirmation"
     case cancelled
     case stuckAborted = "stuck"
     case limitReached = "limit_reached"
@@ -718,7 +860,6 @@ public struct TurnResult: Sendable {
     public var status: TurnStatus
     public var answerText: String
     public var toolInvocations: [RecordedToolInvocation]
-    public var pendingConfirmation: (summary: String, risk: SafetyRisk, source: String)?
     public var steps: Int
     public var promptTokens: Int
     public var cachedTokens: Int
@@ -870,11 +1011,10 @@ public actor TurnCoordinator {
     }
 
     /// Runs one user request strictly serialized against other turns, with active wall-clock
-    /// timeout enforcement across streaming, tool calls, and confirmation prompts.
+    /// timeout enforcement across streaming and tool calls.
     public func runTurn(
         userText: String,
         captureAX: Bool = true,
-        confirmationHandler: @escaping ConfirmationHandler = { _, _, _ in .deferred },
         onEvent: (@Sendable (TurnEvent) -> Void)? = nil
     ) async -> TurnResult {
         // Tier 0 `"stop"` / `"cancel"` preempts any running turn immediately without waiting in the queue!
@@ -891,7 +1031,7 @@ public actor TurnCoordinator {
             return TurnResult(
                 traceID: traceID, status: .cancelled, answerText: "Stopped.",
                 toolInvocations: [RecordedToolInvocation(name: "tier0", rawArguments: userText, ok: true, detail: "Stopped.")],
-                pendingConfirmation: nil, steps: 0, promptTokens: 0, cachedTokens: 0,
+                steps: 0, promptTokens: 0, cachedTokens: 0,
                 completionTokens: 0, firstTTFTMs: 0, totalMs: 0, error: nil, hadPreToolNarration: false
             )
         }
@@ -908,7 +1048,7 @@ public actor TurnCoordinator {
             )
             return TurnResult(
                 traceID: traceID, status: .cancelled, answerText: "",
-                toolInvocations: [], pendingConfirmation: nil, steps: 0,
+                toolInvocations: [], steps: 0,
                 promptTokens: 0, cachedTokens: 0, completionTokens: 0,
                 firstTTFTMs: 0, totalMs: 0, error: reason, hadPreToolNarration: false
             )
@@ -923,7 +1063,6 @@ public actor TurnCoordinator {
             await self.executeTurnBody(
                 userText: userText,
                 captureAX: captureAX,
-                confirmationHandler: confirmationHandler,
                 onEvent: onEvent
             )
         }
@@ -973,7 +1112,6 @@ public actor TurnCoordinator {
     private func executeTurnBody(
         userText: String,
         captureAX: Bool,
-        confirmationHandler: ConfirmationHandler,
         onEvent: (@Sendable (TurnEvent) -> Void)?
     ) async -> TurnResult {
         let tStart = DispatchTime.now().uptimeNanoseconds
@@ -992,7 +1130,7 @@ public actor TurnCoordinator {
             )
             return TurnResult(
                 traceID: traceID, status: .tier0Executed, answerText: outcome.detail,
-                toolInvocations: [inv], pendingConfirmation: nil, steps: 0,
+                toolInvocations: [inv], steps: 0,
                 promptTokens: 0, cachedTokens: 0, completionTokens: 0,
                 firstTTFTMs: 0, totalMs: totalMs, error: outcome.ok ? nil : outcome.detail,
                 hadPreToolNarration: false
@@ -1041,10 +1179,11 @@ public actor TurnCoordinator {
             }
         }
 
-        // Between-turn Zone 2 vision compaction: once >= 3 screenshots accumulate across earlier turns,
-        // replace older JPEG payloads with compact placeholders (keeping the latest image) and drop their reuse hashes.
-        if thread.screenshotCount >= 3 {
-            let compacted = thread.compactOldScreenshots(keepRecent: 1)
+        // Finding #7: Keep Zone 2 strictly append-only during normal multi-turn sessions (mutating
+        // earlier messages busts sfnx's KV cache!). Only run emergency in-thread vision compaction
+        // at a high safety ceiling (>= 8 screenshots); routine compaction runs at idle in Phase 4.
+        if thread.screenshotCount >= 8 {
+            let compacted = thread.compactOldScreenshots(keepRecent: 2)
             if !compacted.isEmpty {
                 let compactedSet = Set(compacted)
                 activeShotsByHash = activeShotsByHash.filter { !compactedSet.contains($0.value) }
@@ -1067,13 +1206,14 @@ public actor TurnCoordinator {
         if captureAX && !initialFrontExcluded,
            let ax = axContext, ax.elements.count <= 3,
            await environment.hasScreenCapturePermission {
-            if case .captured(let shot) = await environment.captureScreen(
+            switch await environment.captureScreen(
                 scope: "window",
                 appName: nil,
                 maxEdge: config.maxScreenshotEdge,
                 jpegQuality: config.jpegQuality,
                 excludedBundleIDs: config.excludedBundleIDs
             ) {
+            case .captured(let shot):
                 let coordLabel = config.coordinateSpace == .pixels ? "pixels (\(shot.width)x\(shot.height))" : "norm1000 (0..1000)"
                 if !shot.frameHash.isEmpty, let existingID = activeShotsByHash[shot.frameHash] {
                     observation.appRules.append("Auto-vision: screen unchanged since shot \(existingID) (sparse AX: \(ax.elements.count) elements).")
@@ -1085,6 +1225,9 @@ public actor TurnCoordinator {
                     initialScreenshot = (shot.shotID, shot.jpeg, caption)
                     visionStepNext = true
                 }
+            case .failed(let err):
+                // Finding #8: Never silently swallow automatic screenshot failures.
+                CtrlLogger.shared.warn("vision", "Auto-screenshot skipped/failed for \(ax.appName): \(err)")
             }
         }
 
@@ -1104,6 +1247,7 @@ public actor TurnCoordinator {
         var semanticRepeatCounts: [String: Int] = [:]
         var lastAXTableHash: String? = axContext.map { ElementOrdering.tableHash(of: $0.elements) }
         var unchangedAXStreak = 0
+        var unchangedVisionStreak = 0
         var stuckRecoveryAttempts = 0
         var forceThinkingNextStep = false
         var lastStepHadFailure = false
@@ -1113,7 +1257,7 @@ public actor TurnCoordinator {
             if Task.isCancelled {
                 return finishTurn(
                     traceID: traceID, status: cancellationStatus(), userText: userText, frontApp: initialFront?.name,
-                    answer: finalAnswer, invocations: invocations, pending: nil, steps: step - 1,
+                    answer: finalAnswer, invocations: invocations, steps: step - 1,
                     prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                     ttft: firstTTFT, startNanos: tStart, error: cancelReason ?? "cancelled", hadNarration: hadPreToolNarration
                 )
@@ -1143,7 +1287,7 @@ public actor TurnCoordinator {
             } catch is CancellationError {
                 return finishTurn(
                     traceID: traceID, status: cancellationStatus(), userText: userText, frontApp: initialFront?.name,
-                    answer: finalAnswer, invocations: invocations, pending: nil, steps: step,
+                    answer: finalAnswer, invocations: invocations, steps: step,
                     prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                     ttft: firstTTFT, startNanos: tStart, error: cancelReason ?? "cancelled", hadNarration: hadPreToolNarration
                 )
@@ -1151,14 +1295,14 @@ public actor TurnCoordinator {
                 if Task.isCancelled {
                     return finishTurn(
                         traceID: traceID, status: cancellationStatus(), userText: userText, frontApp: initialFront?.name,
-                        answer: finalAnswer, invocations: invocations, pending: nil, steps: step,
+                        answer: finalAnswer, invocations: invocations, steps: step,
                         prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                         ttft: firstTTFT, startNanos: tStart, error: cancelReason ?? "cancelled", hadNarration: hadPreToolNarration
                     )
                 }
                 return finishTurn(
                     traceID: traceID, status: .failed, userText: userText, frontApp: initialFront?.name,
-                    answer: finalAnswer, invocations: invocations, pending: nil, steps: step,
+                    answer: finalAnswer, invocations: invocations, steps: step,
                     prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                     ttft: firstTTFT, startNanos: tStart, error: "\(error)", hadNarration: hadPreToolNarration
                 )
@@ -1180,7 +1324,7 @@ public actor TurnCoordinator {
                 return finishTurn(
                     traceID: traceID, status: .failed, userText: userText, frontApp: initialFront?.name,
                     answer: response.content.trimmingCharacters(in: .whitespacesAndNewlines),
-                    invocations: invocations, pending: nil, steps: step,
+                    invocations: invocations, steps: step,
                     prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                     ttft: firstTTFT, startNanos: tStart,
                     error: "response truncated at max_tokens (finish_reason=length)",
@@ -1196,14 +1340,14 @@ public actor TurnCoordinator {
                 finalAnswer = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
                 return finishTurn(
                     traceID: traceID, status: .completed, userText: userText, frontApp: initialFront?.name,
-                    answer: finalAnswer, invocations: invocations, pending: nil, steps: step,
+                    answer: finalAnswer, invocations: invocations, steps: step,
                     prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                     ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration
                 )
             }
 
             // Execute each tool call; EVERY early exit balances all remaining tool calls in history!
-            var pendingVisionAttachments: [(shotID: String, jpeg: Data, caption: String)] = []
+            var pendingVisionAttachments: [(shotID: String, jpeg: Data, caption: String, frameHash: String)] = []
             for (idx, call) in response.toolCalls.enumerated() {
                 let remaining = Array(response.toolCalls.dropFirst(idx))
 
@@ -1211,7 +1355,7 @@ public actor TurnCoordinator {
                     balanceSkippedTools(remaining, reason: cancelReason ?? "cancelled")
                     return finishTurn(
                         traceID: traceID, status: cancellationStatus(), userText: userText, frontApp: initialFront?.name,
-                        answer: finalAnswer, invocations: invocations, pending: nil, steps: step,
+                        answer: finalAnswer, invocations: invocations, steps: step,
                         prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                         ttft: firstTTFT, startNanos: tStart, error: cancelReason ?? "cancelled", hadNarration: hadPreToolNarration
                     )
@@ -1221,7 +1365,7 @@ public actor TurnCoordinator {
                     balanceSkippedTools(remaining, reason: "max tool calls (\(limits.maxToolCalls)) reached")
                     return finishTurn(
                         traceID: traceID, status: .limitReached, userText: userText, frontApp: initialFront?.name,
-                        answer: finalAnswer, invocations: invocations, pending: nil, steps: step,
+                        answer: finalAnswer, invocations: invocations, steps: step,
                         prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                         ttft: firstTTFT, startNanos: tStart, error: "max tool calls (\(limits.maxToolCalls)) reached",
                         hadNarration: hadPreToolNarration
@@ -1244,8 +1388,8 @@ public actor TurnCoordinator {
                 if isCycleCapped {
                     totalCallCounts[sig, default: 0] += 1
                 }
-                // Semantic repeat tracking: catches loops where table_id or scroll pages increment
-                // (`scroll(top, pages=5/10/15)` or `ax_press` on the exact same label across fresh tables).
+                // Semantic repeat tracking: catches loops where table_id, shot_id, or scroll pages increment
+                // (`scroll(top, pages=5/10/15)`, `ax_press` on same label, or repeated `pointer` clicks in same spot).
                 var semanticKey: String? = nil
                 if call.name == "scroll", let dir = try? call.arguments.optionalString("direction")?.lowercased() {
                     semanticKey = "scroll::\(dir)"
@@ -1254,6 +1398,11 @@ public actor TurnCoordinator {
                           let eid = try? call.arguments.optionalInt("element_id"),
                           let el = await environment.lookupElement(tableID: tid, elementID: eid) {
                     semanticKey = "ax_press::\(el.role)::\(el.displayName.lowercased())"
+                } else if call.name == "pointer",
+                          let act = try? call.arguments.optionalString("action")?.lowercased(),
+                          let px = try? call.arguments.optionalDouble("x"), px.isFinite,
+                          let py = try? call.arguments.optionalDouble("y"), py.isFinite {
+                    semanticKey = "pointer::\(act)::\(Int(px) / 25)::\(Int(py) / 25)"
                 }
                 if let sk = semanticKey {
                     semanticRepeatCounts[sk, default: 0] += 1
@@ -1291,7 +1440,7 @@ public actor TurnCoordinator {
                     balanceSkippedTools(remaining, reason: "stuck loop: repeated \(call.name) \(count)x")
                     return finishTurn(
                         traceID: traceID, status: .stuckAborted, userText: userText, frontApp: initialFront?.name,
-                        answer: finalAnswer, invocations: invocations, pending: nil, steps: step,
+                        answer: finalAnswer, invocations: invocations, steps: step,
                         prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                         ttft: firstTTFT, startNanos: tStart, error: "stuck loop: repeated \(call.name) \(count)x",
                         hadNarration: hadPreToolNarration
@@ -1313,51 +1462,20 @@ public actor TurnCoordinator {
                     continue
                 }
 
-                // Model-initiated ask_confirmation
-                if call.name == "ask_confirmation" {
-                    let summary = (try? call.arguments.requireString("summary")) ?? "Confirm action"
-                    let rawRisk = (try? call.arguments.optionalString("risk")) ?? "other"
-                    let risk = mapModelRisk(rawRisk)
-                    onEvent?(.confirmationRequired(summary: summary, risk: risk, source: "model"))
-                    let decision = await confirmationHandler(summary, risk, "model")
-                    if Task.isCancelled {
-                        balanceSkippedTools(remaining, reason: cancelReason ?? "cancelled during confirmation")
-                        return finishTurn(
-                            traceID: traceID, status: cancellationStatus(), userText: userText, frontApp: initialFront?.name,
-                            answer: finalAnswer, invocations: invocations, pending: nil, steps: step,
-                            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                            ttft: firstTTFT, startNanos: tStart, error: cancelReason ?? "cancelled", hadNarration: hadPreToolNarration
-                        )
-                    }
-                    switch decision {
-                    case .deferred:
-                        invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: true, detail: "awaiting_confirmation: \(summary)", gatedBySafety: true))
-                        let payload = encodeToolJSON(["ok": .bool(false), "status": .string("awaiting_confirmation"), "summary": .string(summary)])
-                        appendAndPersistTool(call: call, json: payload, redactDisk: false)
-                        balanceSkippedTools(Array(remaining.dropFirst()), reason: "deferred awaiting confirmation")
-                        return finishTurn(
-                            traceID: traceID, status: .awaitingConfirmation, userText: userText, frontApp: initialFront?.name,
-                            answer: summary, invocations: invocations, pending: (summary, risk, "model"), steps: step,
-                            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                            ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration
-                        )
-                    case .approved:
-                        invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: true, detail: "approved", gatedBySafety: true))
-                        let payload = encodeToolJSON(["approved": .bool(true)])
+                // Finding #5: Strictly validate pointer arguments & norm1000 bounds BEFORE SafetyGate
+                // or execution so bad/missing/out-of-range arguments fail loudly and never become real clicks!
+                if call.name == "pointer" {
+                    if let argErr = validatePointerCallArguments(call.arguments, coordinateSpace: config.coordinateSpace) {
+                        let payload = encodeToolJSON([
+                            "ok": .bool(false),
+                            "error": .string(argErr.code),
+                            "detail": .string(argErr.detail),
+                        ])
+                        lastStepHadFailure = true
+                        invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: argErr.detail))
+                        onEvent?(.toolFinished(name: call.name, ok: false, detail: argErr.detail))
                         appendAndPersistTool(call: call, json: payload, redactDisk: false)
                         continue
-                    case .denied(let reason):
-                        // BLOCKER 4 FIX: Denying stops ALL remaining calls in the batch immediately!
-                        invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: "denied: \(reason)", gatedBySafety: true))
-                        let payload = encodeToolJSON(["approved": .bool(false), "reason": .string(reason)])
-                        appendAndPersistTool(call: call, json: payload, redactDisk: false)
-                        balanceSkippedTools(Array(remaining.dropFirst()), reason: "cancelled because user denied previous confirmation")
-                        return finishTurn(
-                            traceID: traceID, status: .cancelled, userText: userText, frontApp: initialFront?.name,
-                            answer: "Cancelled: \(reason)", invocations: invocations, pending: nil, steps: step,
-                            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                            ttft: firstTTFT, startNanos: tStart, error: "user_denied: \(reason)", hadNarration: hadPreToolNarration
-                        )
                     }
                 }
 
@@ -1365,6 +1483,9 @@ public actor TurnCoordinator {
                 let liveFrontBefore = await environment.frontmostApp()
                 var targetEl: AXElementInfo?
                 var resolvedTargetBundleID: String?
+                var secondaryEl: AXElementInfo?
+                var secondaryBundleID: String?
+                var secondaryAppName: String?
                 if (call.name == "ax_press" || call.name == "ax_set_value"),
                    let tid = try? call.arguments.optionalString("table_id"),
                    let eid = try? call.arguments.optionalInt("element_id") {
@@ -1377,6 +1498,15 @@ public actor TurnCoordinator {
                         targetEl = hit.element
                         if let bid = hit.bundleID {
                             resolvedTargetBundleID = bid
+                        }
+                    }
+                    if let act = try? call.arguments.optionalString("action")?.lowercased(), act == "drag",
+                       let tx = try? call.arguments.optionalDouble("to_x"),
+                       let ty = try? call.arguments.optionalDouble("to_y") {
+                        if let destHit = await environment.inspectPoint(shotID: sid, x: tx, y: ty, coordinateSpace: config.coordinateSpace) {
+                            secondaryEl = destHit.element
+                            secondaryBundleID = destHit.bundleID
+                            secondaryAppName = destHit.appName
                         }
                     }
                 }
@@ -1394,10 +1524,12 @@ public actor TurnCoordinator {
                     recentClipboardText: recentClipboardText,
                     recentSensitiveRead: recentSensitiveRead,
                     excludedBundleIDs: config.excludedBundleIDs,
-                    targetBundleID: resolvedTargetBundleID
+                    targetBundleID: resolvedTargetBundleID,
+                    secondaryTargetElement: secondaryEl,
+                    secondaryTargetBundleID: secondaryBundleID,
+                    secondaryTargetAppName: secondaryAppName
                 )
 
-                var wasConfirmedNow = false
                 switch SafetyGate.evaluate(safetyCtx) {
                 case .allow:
                     break
@@ -1407,73 +1539,6 @@ public actor TurnCoordinator {
                     let payload = encodeToolJSON(["ok": .bool(false), "error": .string("safety_denied"), "detail": .string(reason)])
                     appendAndPersistTool(call: call, json: payload, redactDisk: false)
                     continue
-                case .requireConfirmation(let risk, let summary):
-                    onEvent?(.confirmationRequired(summary: summary, risk: risk, source: "swift_safety_gate"))
-                    let decision = await confirmationHandler(summary, risk, "swift_safety_gate")
-                    if Task.isCancelled {
-                        balanceSkippedTools(remaining, reason: cancelReason ?? "cancelled during confirmation")
-                        return finishTurn(
-                            traceID: traceID, status: cancellationStatus(), userText: userText, frontApp: liveFrontBefore?.name,
-                            answer: finalAnswer, invocations: invocations, pending: nil, steps: step,
-                            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                            ttft: firstTTFT, startNanos: tStart, error: cancelReason ?? "cancelled", hadNarration: hadPreToolNarration
-                        )
-                    }
-                    switch decision {
-                    case .approved:
-                        wasConfirmedNow = true
-                    case .denied(let reason):
-                        // BLOCKER 4 FIX: Denying stops ALL remaining calls in the batch immediately!
-                        invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: "denied: \(reason)", gatedBySafety: true))
-                        onEvent?(.toolFinished(name: call.name, ok: false, detail: "denied: \(reason)"))
-                        let payload = encodeToolJSON(["ok": .bool(false), "error": .string("user_denied"), "detail": .string(reason)])
-                        appendAndPersistTool(call: call, json: payload, redactDisk: false)
-                        balanceSkippedTools(Array(remaining.dropFirst()), reason: "cancelled because user denied previous action")
-                        return finishTurn(
-                            traceID: traceID, status: .cancelled, userText: userText, frontApp: liveFrontBefore?.name,
-                            answer: "Cancelled: \(reason)", invocations: invocations, pending: nil, steps: step,
-                            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                            ttft: firstTTFT, startNanos: tStart, error: "user_denied: \(reason)", hadNarration: hadPreToolNarration
-                        )
-                    case .deferred:
-                        invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: "gated: \(summary)", gatedBySafety: true))
-                        let payload = encodeToolJSON(["ok": .bool(false), "status": .string("awaiting_confirmation"), "summary": .string(summary)])
-                        appendAndPersistTool(call: call, json: payload, redactDisk: false)
-                        balanceSkippedTools(Array(remaining.dropFirst()), reason: "deferred awaiting confirmation")
-                        return finishTurn(
-                            traceID: traceID, status: .awaitingConfirmation, userText: userText, frontApp: liveFrontBefore?.name,
-                            answer: summary, invocations: invocations, pending: (summary, risk, "swift_safety_gate"), steps: step,
-                            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                            ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration
-                        )
-                    }
-                }
-
-                // BLOCKER 2 FIX: Focus-drift guard — if frontmost app changed while user answered the
-                // confirmation prompt (e.g. switched to Terminal), refuse to post keystrokes into the wrong app!
-                if wasConfirmedNow && Self.isFocusDependentInputTool(call.name) {
-                    let liveFrontAfter = await environment.frontmostApp()
-                    if let beforePID = liveFrontBefore?.pid, liveFrontAfter?.pid != beforePID {
-                        let beforeName = liveFrontBefore?.name ?? "pid:\(beforePID)"
-                        let afterName = liveFrontAfter?.name ?? "unknown"
-                        let detail = "Refused '\(call.name)': frontmost app changed from \(beforeName) to \(afterName) during confirmation."
-                        let payload = encodeToolJSON([
-                            "ok": .bool(false),
-                            "error": .string("focus_changed_during_confirmation"),
-                            "detail": .string(detail),
-                        ])
-                        invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: detail, gatedBySafety: true))
-                        onEvent?(.toolFinished(name: call.name, ok: false, detail: detail))
-                        appendAndPersistTool(call: call, json: payload, redactDisk: false)
-                        balanceSkippedTools(Array(remaining.dropFirst()), reason: "aborted after focus changed during confirmation")
-                        return finishTurn(
-                            traceID: traceID, status: .cancelled, userText: userText, frontApp: afterName,
-                            answer: detail, invocations: invocations, pending: nil, steps: step,
-                            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                            ttft: firstTTFT, startNanos: tStart, error: "focus_changed_during_confirmation",
-                            hadNarration: hadPreToolNarration
-                        )
-                    }
                 }
 
                 // Dispatch tool execution — all errors become structured JSON ToolResults!
@@ -1525,38 +1590,73 @@ public actor TurnCoordinator {
                     }
                 }
 
+                // Finding #6: Zero-progress vision loop guard (look_at_screen returning unchanged screen 3x in a row).
+                var abortUnchangedVision = false
+                if call.name == "look_at_screen" && dispatched.ok {
+                    if dispatched.reusedScreenshot {
+                        unchangedVisionStreak += 1
+                        if unchangedVisionStreak >= 3 {
+                            if stuckRecoveryAttempts == 0 {
+                                stuckRecoveryAttempts += 1
+                                forceThinkingNextStep = true
+                                unchangedVisionStreak = 0
+                                breakForThinkingRecovery = true
+                                let note = "System note: the screen has not changed across 3 consecutive look_at_screen calls. Stop repeating look_at_screen/pointer cycles — step back, reason about why the UI didn't change, and either try a different tool or tell the user clearly what you see."
+                                if let data = toolJSONToPersist.data(using: .utf8),
+                                   var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                                    obj["system_note"] = note
+                                    if let updated = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+                                       let str = String(data: updated, encoding: .utf8) {
+                                        toolJSONToPersist = str
+                                    }
+                                }
+                            } else {
+                                abortUnchangedVision = true
+                            }
+                        }
+                    } else {
+                        unchangedVisionStreak = 0
+                    }
+                }
+
                 invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: dispatched.ok, detail: dispatched.detail))
                 onEvent?(.toolFinished(name: call.name, ok: dispatched.ok, detail: dispatched.detail))
                 appendAndPersistTool(call: call, json: toolJSONToPersist, redactDisk: dispatched.redactDiskPersistence)
 
                 if breakForThinkingRecovery {
-                    balanceSkippedTools(Array(remaining.dropFirst()), reason: "paused batch for thinking recovery after unchanged AX")
+                    balanceSkippedTools(Array(remaining.dropFirst()), reason: "paused batch for thinking recovery after unchanged screen/AX")
                     break
                 }
-                if abortUnchangedAX {
-                    balanceSkippedTools(Array(remaining.dropFirst()), reason: "stuck loop: AX tree unchanged across \(unchangedAXStreak) inspections")
+                if abortUnchangedAX || abortUnchangedVision {
+                    let why = abortUnchangedVision
+                        ? "stuck loop: screen unchanged across \(unchangedVisionStreak) look_at_screen calls"
+                        : "stuck loop: AX tree unchanged across \(unchangedAXStreak) inspections"
+                    balanceSkippedTools(Array(remaining.dropFirst()), reason: why)
                     return finishTurn(
                         traceID: traceID, status: .stuckAborted, userText: userText, frontApp: liveFrontBefore?.name ?? initialFront?.name,
                         answer: "Stopped: the app's UI did not change across repeated inspections.",
-                        invocations: invocations, pending: nil, steps: step,
+                        invocations: invocations, steps: step,
                         prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                        ttft: firstTTFT, startNanos: tStart, error: "stuck loop: AX tree unchanged \(unchangedAXStreak)x",
+                        ttft: firstTTFT, startNanos: tStart, error: why,
                         hadNarration: hadPreToolNarration
                     )
                 }
             }
 
-            // Append any screenshots captured during this tool batch as multimodal `user` messages
-            // strictly AFTER all `tool` responses so OpenAI/sfnx message ordering stays valid.
+            // Finding #3: Append screenshots AFTER all tool responses AND only record their reuse hash
+            // here once the JPEG is actually committed to Zone 2 (so early exits never leave phantom hashes!).
             for vision in pendingVisionAttachments {
                 let msg = thread.appendVisionObservation(shotID: vision.shotID, jpeg: vision.jpeg, caption: vision.caption)
+                if !vision.frameHash.isEmpty {
+                    activeShotsByHash[vision.frameHash] = vision.shotID
+                }
                 persistTurnSafe(role: "user", content: extractUserText(msg))
             }
         }
 
         return finishTurn(
             traceID: traceID, status: .limitReached, userText: userText, frontApp: initialFront?.name,
-            answer: finalAnswer, invocations: invocations, pending: nil, steps: limits.maxSteps,
+            answer: finalAnswer, invocations: invocations, steps: limits.maxSteps,
             prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
             ttft: firstTTFT, startNanos: tStart, error: "max steps (\(limits.maxSteps)) reached",
             hadNarration: hadPreToolNarration
@@ -1573,7 +1673,59 @@ public actor TurnCoordinator {
         var clipboardRead: String? = nil
         var redactDiskPersistence: Bool = false
         var axTableHash: String? = nil
-        var visionAttachment: (shotID: String, jpeg: Data, caption: String)? = nil
+        var reusedScreenshot: Bool = false
+        var visionAttachment: (shotID: String, jpeg: Data, caption: String, frameHash: String)? = nil
+    }
+
+    private func validatePointerCallArguments(
+        _ args: ToolArguments,
+        coordinateSpace: CoordinateSpace
+    ) -> (code: String, detail: String)? {
+        let action: String
+        do {
+            action = try args.requireString("action").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } catch {
+            return ("invalid_arguments", "\(error)")
+        }
+        let validActions: Set<String> = ["click", "double_click", "right_click", "drag"]
+        guard validActions.contains(action) else {
+            return ("invalid_arguments", "Unknown pointer action '\(action)'; expected click, double_click, right_click, or drag.")
+        }
+        let x: Double
+        let y: Double
+        do {
+            x = try args.requireDouble("x")
+            y = try args.requireDouble("y")
+        } catch {
+            return ("invalid_arguments", "\(error)")
+        }
+        guard x.isFinite, y.isFinite else {
+            return ("invalid_coordinates", "Pointer coordinates must be finite numbers.")
+        }
+        if coordinateSpace == .norm1000 && (!(0.0...1000.0).contains(x) || !(0.0...1000.0).contains(y)) {
+            return ("invalid_coordinates", "norm1000 coordinates (\(x), \(y)) must be within 0...1000.")
+        } else if coordinateSpace == .pixels && (x < 0 || y < 0) {
+            return ("invalid_coordinates", "pixel coordinates (\(x), \(y)) cannot be negative.")
+        }
+        if action == "drag" {
+            let tx: Double
+            let ty: Double
+            do {
+                tx = try args.requireDouble("to_x")
+                ty = try args.requireDouble("to_y")
+            } catch {
+                return ("invalid_arguments", "pointer(action=\"drag\") requires to_x and to_y: \(error)")
+            }
+            guard tx.isFinite, ty.isFinite else {
+                return ("invalid_coordinates", "Drag destination coordinates must be finite numbers.")
+            }
+            if coordinateSpace == .norm1000 && (!(0.0...1000.0).contains(tx) || !(0.0...1000.0).contains(ty)) {
+                return ("invalid_coordinates", "Drag destination norm1000 coordinates (\(tx), \(ty)) must be within 0...1000.")
+            } else if coordinateSpace == .pixels && (tx < 0 || ty < 0) {
+                return ("invalid_coordinates", "Drag destination pixel coordinates (\(tx), \(ty)) cannot be negative.")
+            }
+        }
+        return nil
     }
 
     private func dispatchTool(_ call: ToolCall) async -> DispatchOutcome {
@@ -1613,11 +1765,9 @@ public actor TurnCoordinator {
                             ok: true,
                             detail: "Reused unchanged screenshot \(existingID)",
                             json: payload,
-                            readSensitive: sensitive
+                            readSensitive: sensitive,
+                            reusedScreenshot: true
                         )
-                    }
-                    if !shot.frameHash.isEmpty {
-                        activeShotsByHash[shot.frameHash] = shot.shotID
                     }
                     let appLabel = shot.appName ?? (scope == "display" ? "Display" : "Frontmost")
                     let caption = "[Screenshot \(shot.shotID) of \(appLabel) (\(shot.width)x\(shot.height), coords: \(coordSpace == "pixels" ? "pixels" : "norm1000 0..1000"), cropped=\(shot.cropped), redacted_secure_fields=\(shot.redactedFieldCount))]"
@@ -1637,12 +1787,12 @@ public actor TurnCoordinator {
                         detail: "Captured screenshot \(shot.shotID) (\(shot.width)x\(shot.height)) in \(shot.captureMs)ms",
                         json: payload,
                         readSensitive: sensitive,
-                        visionAttachment: (shot.shotID, shot.jpeg, caption)
+                        visionAttachment: (shot.shotID, shot.jpeg, caption, shot.frameHash)
                     )
                 }
 
             case "pointer":
-                let action = ((try? call.arguments.optionalString("action")) ?? "click").lowercased()
+                let action = try call.arguments.requireString("action").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let shotID = try call.arguments.optionalString("shot_id")
                 let x = try call.arguments.requireDouble("x")
                 let y = try call.arguments.requireDouble("y")
@@ -1994,10 +2144,6 @@ public actor TurnCoordinator {
         }
     }
 
-    private static func isFocusDependentInputTool(_ name: String) -> Bool {
-        name == "key_chord" || name == "type_text" || name == "ax_set_value" || name == "pointer" || name == "click_point" || name == "drag"
-    }
-
     private func cancellationStatus() -> TurnStatus {
         if let reason = cancelReason, reason.hasPrefix("wall-clock timeout") {
             return .limitReached
@@ -2012,7 +2158,6 @@ public actor TurnCoordinator {
         frontApp: String?,
         answer: String,
         invocations: [RecordedToolInvocation],
-        pending: (summary: String, risk: SafetyRisk, source: String)?,
         steps: Int,
         prompt: Int,
         cached: Int,
@@ -2035,7 +2180,7 @@ public actor TurnCoordinator {
         )
         return TurnResult(
             traceID: traceID, status: status, answerText: answer,
-            toolInvocations: invocations, pendingConfirmation: pending, steps: steps,
+            toolInvocations: invocations, steps: steps,
             promptTokens: prompt, cachedTokens: cached, completionTokens: completion,
             firstTTFTMs: ttft, totalMs: totalMs, error: error, hadPreToolNarration: hadNarration
         )
@@ -2104,16 +2249,6 @@ public actor TurnCoordinator {
             return parts.compactMap { if case .text(let s) = $0 { return s } else { return nil } }.joined(separator: "\n")
         }
         return nil
-    }
-
-    private func mapModelRisk(_ raw: String) -> SafetyRisk {
-        switch raw.lowercased() {
-        case "send": return .externalSend
-        case "delete", "quit": return .destructiveAction
-        case "shell": return .shellExecution
-        case "payment": return .financialOrAuth
-        default: return .destructiveAction
-        }
     }
 
     private func elapsedMs(since startNanos: UInt64) -> Double {

@@ -74,13 +74,13 @@ final class AmbientHUDManager {
         case liveArmed
         case edgePill
         case answer
-        case confirming
     }
 
     private let controller: AppController
     private var panel: NonActivatingPanel?
     private var hostingView: NSHostingView<AmbientHUDRootView>?
     private var currentLayout: LayoutKind = .hidden
+    private var lastAppliedSize: CGSize = .zero
     private var clickOutsideMonitor: Any?
 
     init(controller: AppController) {
@@ -106,28 +106,62 @@ final class AmbientHUDManager {
             }
         case .listening, .thinking, .acting, .error:
             nextLayout = .edgePill
-            size = CGSize(width: 410, height: 42)
+            size = CGSize(width: 340, height: 34)
             dismissOnClickAway = false
-        case .answer:
+        case .answer(let text, _):
             nextLayout = .answer
-            size = CGSize(width: 480, height: 240)
+            size = Self.measureAnswerSize(for: text)
             dismissOnClickAway = true
-        case .confirming:
-            nextLayout = .confirming
-            size = CGSize(width: 520, height: 92)
-            dismissOnClickAway = false
         }
 
-        // Fast path: same layout already visible — @Observable SwiftUI updates in place with zero AppKit churn!
+        // Fast path: same layout & size already visible — @Observable SwiftUI updates in place with zero AppKit churn!
         if currentLayout == nextLayout, let p = panel, p.isVisible {
+            let dw = abs(size.width - lastAppliedSize.width)
+            let dh = abs(size.height - lastAppliedSize.height)
+            if dw < 6 && dh < 6 {
+                return
+            }
+            resizeKeepingTopEdge(panel: p, to: size)
+            lastAppliedSize = size
             return
         }
         currentLayout = nextLayout
+        lastAppliedSize = size
         show(width: size.width, height: size.height, dismissOnClickAway: dismissOnClickAway)
+    }
+
+    /// Content-hugging height for the compact Winamp-shade answer pill (zero dead space below short replies).
+    private static func measureAnswerSize(for text: String) -> CGSize {
+        let width: CGFloat = 430
+        let contentWidth = width - 24 // 12pt horizontal padding on each side
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 2.5
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5),
+            .paragraphStyle: para,
+        ]
+        let rect = (text as NSString).boundingRect(
+            with: CGSize(width: contentWidth, height: 1200),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attrs
+        )
+        // Header strip (~26pt) + top/bottom padding & divider (~24pt) + measured text height
+        let desired = ceil(rect.height) + 54
+        let clamped = min(max(desired, 72), 320)
+        return CGSize(width: width, height: clamped)
+    }
+
+    private func resizeKeepingTopEdge(panel: NonActivatingPanel, to size: CGSize) {
+        let cur = panel.frame
+        let newOrigin = NSPoint(x: cur.midX - size.width / 2, y: cur.maxY - size.height)
+        let nextFrame = NSRect(origin: newOrigin, size: size)
+        hostingView?.frame = NSRect(origin: .zero, size: size)
+        panel.setFrame(nextFrame, display: true)
     }
 
     func hide() {
         currentLayout = .hidden
+        lastAppliedSize = .zero
         removeClickMonitor()
         panel?.orderOut(nil)
     }
@@ -201,8 +235,6 @@ private struct AmbientHUDRootView: View {
                 EdgePillView(controller: controller)
             case .answer:
                 AnswerCardView(controller: controller)
-            case .confirming:
-                ConfirmationBarView(controller: controller)
             }
         }
     }
@@ -335,45 +367,62 @@ struct EdgePillView: View {
 
 struct AnswerCardView: View {
     let controller: AppController
+    @State private var justCopied = false
+
+    private var dotColor: Color {
+        if controller.isLiveListening {
+            return controller.isLivePaused ? .orange : .green
+        }
+        return .accentColor
+    }
 
     var body: some View {
         if case .answer(let text, let isStreaming) = controller.hudState {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("⌃ ctrl")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                // Compact Winamp-shade header matching LiveArmedPillView's exact scale & controls
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                    Text("ctrl")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
                     if isStreaming {
                         ProgressView().controlSize(.mini)
                     }
-                    Spacer()
-                    Button {
+                    Spacer(minLength: 4)
+                    Button(justCopied ? "Copied" : "Copy") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(text, forType: .string)
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 11))
+                        justCopied = true
+                        Task {
+                            try? await Task.sleep(nanoseconds: 1_200_000_000)
+                            justCopied = false
+                        }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                     .help("Copy answer")
-                    Button {
+                    Button("×") {
                         controller.dismissHUD()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                     .help("Dismiss (Esc)")
                 }
 
+                Divider()
+                    .opacity(0.35)
+
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 3) {
                         ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
                             if line.trimmingCharacters(in: .whitespaces).isEmpty {
-                                Spacer().frame(height: 4)
+                                Spacer().frame(height: 3)
                             } else {
                                 Text(Self.markdownAttributed(line))
-                                    .font(.system(size: 13))
+                                    .font(.system(size: 12.5))
+                                    .lineSpacing(2.5)
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
@@ -381,56 +430,19 @@ struct AnswerCardView: View {
                     }
                 }
             }
-            .padding(14)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.14), lineWidth: 0.5))
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .strokeBorder(dotColor.opacity(0.30), lineWidth: 0.75)
+            )
         }
     }
 
     private static func markdownAttributed(_ text: String) -> AttributedString {
         (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
-    }
-}
-
-struct ConfirmationBarView: View {
-    let controller: AppController
-
-    var body: some View {
-        if case .confirming(let summary, let risk, _) = controller.hudState {
-            HStack(spacing: 12) {
-                Image(systemName: "shield.lefthalf.filled")
-                    .font(.system(size: 18))
-                    .foregroundStyle(.orange)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Confirm \(risk.rawValue.replacingOccurrences(of: "_", with: " "))")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Text(summary)
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(2)
-                        .foregroundStyle(.primary)
-                }
-
-                Spacer(minLength: 8)
-
-                Button("Cancel (Esc)") {
-                    controller.resolveConfirmation(approved: false)
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Button("Allow (↩)") {
-                    controller.resolveConfirmation(approved: true)
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.orange.opacity(0.45), lineWidth: 1))
-        }
     }
 }
 

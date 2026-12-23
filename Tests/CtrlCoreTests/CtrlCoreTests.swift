@@ -419,49 +419,9 @@ struct CtrlCoreTests {
         #expect(LiveVoiceCommand.match("open Claude and show me the review") == nil)
     }
 
-    @Test("SafetyGate gates risky menu_bar click paths and blocks excluded apps on menu/window tools")
-    func menuAndWindowSafetyGating() throws {
-        let quitMenu = SafetyContext(
-            toolName: "menu_bar",
-            arguments: ToolArguments(["action": .string("click"), "path": .string("Safari > Quit Safari")]),
-            frontmostAppName: "Safari",
-            frontmostBundleID: "com.apple.Safari"
-        )
-        if case .requireConfirmation(let risk, _) = SafetyGate.evaluate(quitMenu) {
-            #expect(risk == .destructiveAction)
-        } else {
-            Issue.record("Expected Quit menu item to require confirmation")
-        }
-
-        let sendMenu = SafetyContext(
-            toolName: "menu_bar",
-            arguments: ToolArguments(["action": .string("click"), "path": .string("Message > Send")]),
-            frontmostAppName: "Mail",
-            frontmostBundleID: "com.apple.mail"
-        )
-        if case .requireConfirmation(let risk, _) = SafetyGate.evaluate(sendMenu) {
-            #expect(risk == .externalSend)
-        } else {
-            Issue.record("Expected Send menu item to require confirmation")
-        }
-
-        let benignMenu = SafetyContext(
-            toolName: "menu_bar",
-            arguments: ToolArguments(["action": .string("click"), "path": .string("File > New Window")]),
-            frontmostAppName: "Safari",
-            frontmostBundleID: "com.apple.Safari"
-        )
-        #expect(SafetyGate.evaluate(benignMenu) == .allow)
-
-        let listMenuAllowed = SafetyContext(
-            toolName: "menu_bar",
-            arguments: ToolArguments(["action": .string("list"), "filter": .string("quit")]),
-            frontmostAppName: "Safari",
-            frontmostBundleID: "com.apple.Safari"
-        )
-        #expect(SafetyGate.evaluate(listMenuAllowed) == .allow)
-
-        // Excluded Apps must block menu_bar and windows too
+    @Test("SafetyGate enforces Excluded Apps across tools and CaptureGeometry ignores macOS Dock/system overlays")
+    func excludedAppsAndOcclusionLayerFiltering() throws {
+        // Excluded Apps must block menu_bar, windows, browser, and pointer (both origin & drag destination)
         let excludedMenu = SafetyContext(
             toolName: "menu_bar",
             arguments: ToolArguments(["action": .string("list"), "app": .string("1Password")]),
@@ -520,7 +480,7 @@ struct CtrlCoreTests {
         )
         #expect(SafetyGate.evaluate(allowedBrowserRead) == .allow)
 
-        // Phase 3: pointer targeting an Excluded App or Send button is blocked/gated
+        // Phase 3: pointer targeting or dragging into an Excluded App is hard-denied silently
         let excludedPointer = SafetyContext(
             toolName: "pointer",
             arguments: ToolArguments(["action": .string("click"), "x": .int(500), "y": .int(500)]),
@@ -535,7 +495,35 @@ struct CtrlCoreTests {
             Issue.record("Expected pointer click over 1Password to be hard-denied")
         }
 
-        // CaptureGeometry.offTarget catches an occluding window covering the target click
+        let excludedDragDest = SafetyContext(
+            toolName: "pointer",
+            arguments: ToolArguments(["action": .string("drag"), "x": .int(100), "y": .int(100), "to_x": .int(800), "to_y": .int(500)]),
+            frontmostAppName: "Finder",
+            frontmostBundleID: "com.apple.finder",
+            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs,
+            secondaryTargetBundleID: "com.1password.1password",
+            secondaryTargetAppName: "1Password"
+        )
+        if case .hardDeny(let risk, _) = SafetyGate.evaluate(excludedDragDest) {
+            #expect(risk == .excludedApp)
+        } else {
+            Issue.record("Expected drag into 1Password to be hard-denied")
+        }
+
+        // Phase 3 Blocker #1: macOS 26.6.2 system overlays (Dock layer 20, Menubar layer 24,
+        // Control Center layer 25, Window Server StatusIndicator, desktop widgets) MUST NOT occlude clicks,
+        // while real app windows (layer 0), floating panels (layer 3/8), and app popup menus (layer 101) DO.
+        #expect(!CaptureGeometry.isOccludingLayer(layer: 20, owner: "Dock"))
+        #expect(!CaptureGeometry.isOccludingLayer(layer: 24, owner: "Window Server"))
+        #expect(!CaptureGeometry.isOccludingLayer(layer: 25, owner: "Control Center"))
+        #expect(!CaptureGeometry.isOccludingLayer(layer: 2_147_483_630, owner: "Window Server"))
+        #expect(!CaptureGeometry.isOccludingLayer(layer: -2_147_483_601, owner: "Notification Center"))
+        #expect(CaptureGeometry.isOccludingLayer(layer: 0, owner: "Safari"))
+        #expect(CaptureGeometry.isOccludingLayer(layer: 3, owner: "1Password"))
+        #expect(CaptureGeometry.isOccludingLayer(layer: 8, owner: "Finder"))
+        #expect(CaptureGeometry.isOccludingLayer(layer: 101, owner: "Google Chrome"))
+
+        // CaptureGeometry.offTarget catches an occluding floating/normal window covering the target click
         let clickEvs = EventPlanner.clickGlobal(x: 200, y: 200)
         let occludedStack = [
             StackedWindow(x: 100, y: 100, w: 300, h: 300, isTarget: false, owner: "1Password"),

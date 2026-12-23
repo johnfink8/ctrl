@@ -6,25 +6,6 @@ import Foundation
 public enum ToolRegistry {
     public static let tier1Tools: [ToolDefinition] = [
         ToolDefinition(
-            name: "ask_confirmation",
-            description: "Ask the user for explicit approval BEFORE executing any destructive, irreversible, shell-executing, financial, or external-sending action (e.g. sending Mail/Slack, deleting files, emptying trash, submitting terminal commands). Never call for harmless UI clicks, navigation, or read-only actions. Never narrate a confirmation question in prose — always call this tool.",
-            parameters: [
-                "type": "object",
-                "properties": [
-                    "summary": [
-                        "type": "string",
-                        "description": "Concise, concrete description of the exact action awaiting approval (including recipient/target/command).",
-                    ],
-                    "risk": [
-                        "type": "string",
-                        "enum": ["send", "delete", "shell", "payment", "quit", "other"],
-                        "description": "Risk category.",
-                    ],
-                ],
-                "required": ["summary", "risk"],
-            ]
-        ),
-        ToolDefinition(
             name: "ax_press",
             description: "Press a button, tab, link, checkbox, or menu item listed in the Accessibility (AX) table using its table_id and #N element_id. Preferred over pixel clicking whenever the element is listed.",
             parameters: [

@@ -275,7 +275,7 @@ public enum Apps {
         NSWorkspace.shared.frontmostApplication
     }
 
-    /// On-screen normal windows (layer 0) for a given PID, in Quartz global points.
+    /// On-screen normal windows (layer 0) for a given PID in front-to-back order, in Quartz global points.
     public static func windowBounds(pid: pid_t) -> [(x: Double, y: Double, w: Double, h: Double)] {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
@@ -288,7 +288,17 @@ public enum Apps {
         }
     }
 
-    /// All on-screen windows front-to-back as `StackedWindow`s for click-safety checks.
+    /// Frontmost real normal window (layer 0, >= 64x64 pt) for a given PID, in Quartz global points.
+    /// Avoids unioning multiple side-by-side windows of the same app into a giant full-screen crop.
+    public static func activeWindowBounds(pid: pid_t) -> (x: Double, y: Double, w: Double, h: Double)? {
+        let all = windowBounds(pid: pid)
+        return all.first(where: { $0.w >= 64 && $0.h >= 64 }) ?? all.first
+    }
+
+    /// Occluding on-screen windows front-to-back as `StackedWindow`s for click-safety checks.
+    /// Excludes macOS system overlays (such as the Dock's invisible full-screen layer-20 window,
+    /// Menubar, Control Center, and desktop widgets) while retaining normal windows, floating
+    /// panels/modals, and app popup menus.
     public static func windowStack(targetPID: pid_t, excludingOwnPID own: pid_t = ProcessInfo.processInfo.processIdentifier) -> [StackedWindow] {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
@@ -297,16 +307,39 @@ public enum Apps {
         for w in info {
             guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
             if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0 { continue }
-            let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
-            if owner == own { continue }
+            let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let ownerName = w[kCGWindowOwnerName as String] as? String
+            guard CaptureGeometry.isOccludingLayer(layer: layer, owner: ownerName) else { continue }
+            let ownerPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+            if ownerPID == own { continue }
             out.append(StackedWindow(
                 x: Double(b["X"] ?? 0),
                 y: Double(b["Y"] ?? 0),
                 w: Double(b["Width"] ?? 0),
                 h: Double(b["Height"] ?? 0),
-                isTarget: owner == targetPID,
-                owner: w[kCGWindowOwnerName as String] as? String
+                isTarget: ownerPID == targetPID,
+                owner: ownerName
             ))
+        }
+        return out
+    }
+
+    /// Front-to-back owning PID + bounds of occluding windows at capture time (used for full-display occlusion checks).
+    public static func occludingWindowsSnapshot(excludingOwnPID own: pid_t = ProcessInfo.processInfo.processIdentifier) -> [(pid: pid_t, owner: String?, rect: CGRect)] {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var out: [(pid: pid_t, owner: String?, rect: CGRect)] = []
+        for w in info {
+            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+                  let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pid != own else { continue }
+            if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0 { continue }
+            let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let ownerName = w[kCGWindowOwnerName as String] as? String
+            guard CaptureGeometry.isOccludingLayer(layer: layer, owner: ownerName) else { continue }
+            let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            out.append((pid, ownerName, rect))
         }
         return out
     }
@@ -316,9 +349,12 @@ public enum Apps {
             return nil
         }
         for w in info {
-            guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
-                  let pid = w[kCGWindowOwnerPID as String] as? pid_t, !excluding.contains(pid),
+            let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let ownerName = w[kCGWindowOwnerName as String] as? String
+            guard CaptureGeometry.isOccludingLayer(layer: layer, owner: ownerName),
+                  let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, !excluding.contains(pid),
                   let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0 { continue }
             let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
             if r.contains(p) { return pid }
         }

@@ -13,7 +13,6 @@ public enum HUDState: Equatable {
     case thinking(status: String)
     case acting(status: String)
     case answer(text: String, isStreaming: Bool)
-    case confirming(summary: String, risk: SafetyRisk, source: String)
     case error(String)
 }
 
@@ -38,8 +37,6 @@ final class AppController {
     /// H8: Ref-counted active turns so overlapping/queued turns never drop takeover protection early.
     private var activeTurnCount: Int = 0
     var isTurnRunning: Bool { activeTurnCount > 0 }
-    /// B1/B2: True while a confirmation bar is open and awaiting user Allow/Cancel.
-    private(set) var isAwaitingConfirmation: Bool = false
     var hotkeysActive: Bool = false
     var hotkeysError: String?
 
@@ -87,7 +84,6 @@ final class AppController {
     private var eosDetector: LocalEOSDetector
     private let clock = SessionClock()
     private var pillDismissTask: Task<Void, Never>?
-    private var confirmationContinuation: CheckedContinuation<ConfirmationOutcome, Never>?
     private var pttActive = false
     private var liveSessionStarted = false
     private var liveHasTranscript = false
@@ -157,7 +153,6 @@ final class AppController {
         finalizeTask = nil
         stopLiveListening(disablePersisted: false)
         cancelVoiceCapture()
-        resolveConfirmation(approved: false, reason: "app quitting")
         inputMonitor.stop()
         if let coord = coordinator {
             Task { await coord.cancelAllTurns(reason: "app quitting") }
@@ -339,10 +334,6 @@ final class AppController {
             let result = await coord.runTurn(
                 userText: text,
                 captureAX: true,
-                confirmationHandler: { [weak self] summary, risk, source in
-                    guard let self else { return .denied(reason: "app unavailable") }
-                    return await self.requestUserConfirmation(summary: summary, risk: risk, source: source)
-                },
                 onEvent: { [weak self] event in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -356,8 +347,6 @@ final class AppController {
                             self.setHUD(.acting(status: Self.friendlyToolStatus(name)))
                         case .toolFinished(_, _, _):
                             break
-                        case .confirmationRequired(let summary, let risk, let source):
-                            self.setHUD(.confirming(summary: summary, risk: risk, source: source))
                         case .status(let s):
                             self.setHUD(.acting(status: s))
                         case .reasoning(let s):
@@ -383,8 +372,6 @@ final class AppController {
             case .cancelled:
                 self.setHUD(.acting(status: "Stopped"))
                 self.scheduleAutoDismiss(after: 1.0)
-            case .awaitingConfirmation:
-                break
             case .failed, .limitReached, .stuckAborted:
                 self.setHUD(.error(result.error ?? "Action failed"))
                 self.scheduleAutoDismiss(after: 3.0)
@@ -392,61 +379,9 @@ final class AppController {
         }
     }
 
-    func resolveConfirmation(approved: Bool, reason: String = "Cancelled by user") {
-        // Security: never allow synthetic input posted by ctrl to approve its own confirmation bar!
-        if approved && InjectedInput.shared.posting {
-            CtrlLogger.shared.warn("safety", "Rejected confirmation click while synthetic input was in flight")
-            return
-        }
-        guard let cont = confirmationContinuation else { return }
-        confirmationContinuation = nil
-        isAwaitingConfirmation = false
-        if approved {
-            setHUD(.acting(status: "Allowed…"), force: true)
-            cont.resume(returning: .approved)
-        } else {
-            setHUD(.acting(status: "Cancelled"), force: true)
-            scheduleAutoDismiss(after: 1.0)
-            cont.resume(returning: .denied(reason: reason))
-        }
-    }
-
     func dismissHUD() {
         pillDismissTask?.cancel()
-        if confirmationContinuation != nil {
-            resolveConfirmation(approved: false)
-            return
-        }
         setHUD(.idle)
-    }
-
-    /// B2: Cancellation-safe confirmation prompt. If the turn task is cancelled (timeout, `Esc Esc`,
-    /// or shutdown), `withTaskCancellationHandler` immediately resolves the continuation as denied
-    /// so the turn slot is NEVER deadlocked.
-    private func requestUserConfirmation(summary: String, risk: SafetyRisk, source: String) async -> ConfirmationOutcome {
-        if Task.isCancelled {
-            return .denied(reason: "Cancelled before confirmation")
-        }
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { cont in
-                // Defensive: if a prior continuation somehow lingered, deny it so it can never leak.
-                if let prior = self.confirmationContinuation {
-                    self.confirmationContinuation = nil
-                    prior.resume(returning: .denied(reason: "Superseded"))
-                }
-                self.confirmationContinuation = cont
-                self.isAwaitingConfirmation = true
-                self.pillDismissTask?.cancel()
-                self.setHUD(.confirming(summary: summary, risk: risk, source: source), force: true)
-                if Task.isCancelled {
-                    self.resolveConfirmation(approved: false, reason: "Cancelled")
-                }
-            }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.resolveConfirmation(approved: false, reason: "Cancelled")
-            }
-        }
     }
 
     // MARK: - Voice Input: Push-to-Talk (`⌃ Control`) & Hands-Free Live Mode
@@ -965,11 +900,7 @@ final class AppController {
     private func wireInputMonitor() {
         inputMonitor.agentBusy = { [weak self] in
             guard let self else { return false }
-            return MainActor.assumeIsolated { self.isTurnRunning && !self.isAwaitingConfirmation }
-        }
-        inputMonitor.awaitingConfirmation = { [weak self] in
-            guard let self else { return false }
-            return MainActor.assumeIsolated { self.isAwaitingConfirmation }
+            return MainActor.assumeIsolated { self.isTurnRunning }
         }
         inputMonitor.onPTTBeginPreCapture = { [weak self] in
             Task { @MainActor [weak self] in self?.handlePTTBeginPreCapture() }
@@ -991,39 +922,29 @@ final class AppController {
                 guard let self else { return }
                 if case .answer = self.hudState {
                     self.dismissHUD()
-                } else if self.isAwaitingConfirmation {
-                    self.resolveConfirmation(approved: false)
                 }
-            }
-        }
-        inputMonitor.onConfirmApprove = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.isAwaitingConfirmation else { return }
-                self.resolveConfirmation(approved: true)
             }
         }
         inputMonitor.onKillSwitch = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let wasLive = self.isLiveListening
-                // B3: Bump generation, cancel finalizing speech, stop Live, deny confirmation, and flush ALL queued turns!
+                // B3: Bump generation, cancel finalizing speech, stop Live, and flush ALL queued turns!
                 self.voiceGeneration &+= 1
                 self.finalizeTask?.cancel()
                 self.finalizeTask = nil
                 self.stopLiveListening(disablePersisted: true)
                 self.cancelVoiceCapture()
-                self.resolveConfirmation(approved: false, reason: "Esc Esc kill switch")
                 if let coord = self.coordinator {
                     await coord.cancelAllTurns(reason: "Esc Esc kill switch")
                 }
-                self.setHUD(.acting(status: wasLive ? "Live listening off (Esc Esc)" : "Stopped (Esc Esc)"), force: true)
+                self.setHUD(.acting(status: wasLive ? "Live listening off (Esc Esc)" : "Stopped (Esc Esc)"))
                 self.scheduleAutoDismiss(after: 1.2)
             }
         }
         inputMonitor.onUserTakeover = { [weak self] in
             Task { @MainActor [weak self] in
-                // B1: Never trigger takeover while the user is clicking Allow/Cancel on a confirmation bar!
-                guard let self, self.isTurnRunning, !self.isAwaitingConfirmation else { return }
+                guard let self, self.isTurnRunning else { return }
                 if let coord = self.coordinator {
                     await coord.cancelCurrentTurn(reason: "user takeover")
                 }
@@ -1031,11 +952,7 @@ final class AppController {
         }
     }
 
-    private func setHUD(_ next: HUDState, force: Bool = false) {
-        // B2: Never allow background HUD transitions (listening, auto-dismiss, etc.) to overwrite a pending confirmation!
-        if isAwaitingConfirmation && !force {
-            return
-        }
+    private func setHUD(_ next: HUDState) {
         hudGeneration &+= 1
         hudState = next
         onHUDStateChanged?(next)
@@ -1048,7 +965,7 @@ final class AppController {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard let self, self.hudGeneration == expectedGen, !self.isAwaitingConfirmation else { return }
+                guard let self, self.hudGeneration == expectedGen else { return }
                 self.setHUD(.idle)
             }
         }

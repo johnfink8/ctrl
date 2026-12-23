@@ -456,7 +456,7 @@ private struct SafetySettingsPane: View {
                     Text("Assistive (ignores minor drift)").tag(PointerTolerance.assistive)
                 }
 
-                Text("Destructive actions, shell command submits, external sends (Mail/Slack/Messages), URL exfiltration, and permanent memory writes always require explicit Allow clicks. Press Esc twice at any time to kill all activity.")
+                Text("Excluded Apps, password fields, system lock/logout chords, and URL secret leaks are blocked silently. Moving your mouse, typing, or pressing Esc twice interrupts ctrl immediately.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
