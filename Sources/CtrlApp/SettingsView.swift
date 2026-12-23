@@ -6,22 +6,50 @@ import CtrlSystem
 import SwiftUI
 
 /// Comprehensive 4-pane native macOS Settings window controlling EVERYTHING in `ctrl`.
-/// Zero hand-written config files, zero env vars, instant live-apply on every control.
+/// Uses a standard macOS System Settings sidebar + grouped Form layout (avoids macOS 26 TabView overflow).
 struct SettingsRootView: View {
+    enum Pane: String, CaseIterable, Identifiable {
+        case server = "Server"
+        case voice = "Interaction & Voice"
+        case safety = "Safety & Permissions"
+        case memory = "Memory & System"
+
+        var id: String { rawValue }
+        var icon: String {
+            switch self {
+            case .server: return "server.rack"
+            case .voice: return "waveform"
+            case .safety: return "shield"
+            case .memory: return "brain"
+            }
+        }
+    }
+
     let controller: AppController
+    @State private var selection: Pane = .server
 
     var body: some View {
-        TabView {
-            ServerSettingsPane(controller: controller)
-                .tabItem { Label("Server", systemImage: "server.rack") }
-            InteractionSettingsPane(controller: controller)
-                .tabItem { Label("Interaction & Voice", systemImage: "waveform") }
-            SafetySettingsPane(controller: controller)
-                .tabItem { Label("Safety & Permissions", systemImage: "shield") }
-            MemorySettingsPane(controller: controller)
-                .tabItem { Label("Memory & System", systemImage: "brain") }
+        HStack(spacing: 0) {
+            List(Pane.allCases, selection: $selection) { pane in
+                Label(pane.rawValue, systemImage: pane.icon)
+                    .tag(pane)
+            }
+            .listStyle(.sidebar)
+            .frame(width: 195)
+
+            Divider()
+
+            Group {
+                switch selection {
+                case .server: ServerSettingsPane(controller: controller)
+                case .voice: InteractionSettingsPane(controller: controller)
+                case .safety: SafetySettingsPane(controller: controller)
+                case .memory: MemorySettingsPane(controller: controller)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 600, height: 500)
+        .frame(minWidth: 700, minHeight: 520)
         .onAppear {
             controller.refreshPermissionsAndDevices()
             controller.reloadMemorySnapshots()

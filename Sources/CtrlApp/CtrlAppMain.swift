@@ -141,12 +141,13 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func handleSettings() {
         if settingsWindow == nil {
             let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
-                styleMask: [.titled, .closable, .miniaturizable],
+                contentRect: NSRect(x: 0, y: 0, width: 720, height: 540),
+                styleMask: [.titled, .closable, .resizable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
             win.title = "ctrl Settings"
+            win.minSize = NSSize(width: 680, height: 480)
             win.isReleasedWhenClosed = false
             win.center()
             win.contentView = NSHostingView(rootView: SettingsRootView(controller: controller))
