@@ -256,4 +256,24 @@ public struct ToolArguments: Equatable, Sendable {
         }
         return b
     }
+
+    public func optionalStringArray(_ key: String) throws -> [String]? {
+        guard let v = raw[key], v != .null else { return nil }
+        switch v {
+        case .array(let items):
+            var out: [String] = []
+            for item in items {
+                guard let s = item.coercedString else {
+                    throw ToolArgError.invalidType(field: key, expected: "array of strings", got: v)
+                }
+                out.append(s)
+            }
+            return out
+        case .string(let single):
+            let trimmed = single.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? [] : [trimmed]
+        default:
+            throw ToolArgError.invalidType(field: key, expected: "array of strings", got: v)
+        }
+    }
 }

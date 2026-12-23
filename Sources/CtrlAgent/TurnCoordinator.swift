@@ -942,7 +942,7 @@ public struct CompactionResult: Equatable, Sendable {
     public var threadSummary: String
     public var episodicEntriesInserted: Int
     public var hotwordsLearned: Int
-    public var candidateRulesSaved: Int
+    public var skillsUpdated: Int
 }
 
 public struct AgentLimits: Sendable {
@@ -977,6 +977,7 @@ public actor TurnCoordinator {
     public let inference: InferenceBackend
     public let environment: DesktopEnvironment
     public let store: CtrlStore
+    public let skillStore: SkillStore
     public let tools: [ToolDefinition]
     public let limits: AgentLimits
 
@@ -985,6 +986,8 @@ public actor TurnCoordinator {
     private let systemPrompt: String
     private let compactionPrompt: String?
     private let inventory: SystemInventory?
+    private var skillsIndexSnapshot: [SkillMetadata] = []
+    private var loadedSkillsInThread: Set<String> = []
 
     // Explicit FIFO turn serialization (Swift actors are reentrant across `await`!).
     private var turnInProgress = false
@@ -1005,6 +1008,7 @@ public actor TurnCoordinator {
         inference: InferenceBackend,
         environment: DesktopEnvironment,
         store: CtrlStore,
+        skillStore: SkillStore = SkillStore(),
         config: CtrlConfig = CtrlConfig(),
         systemPrompt: String,
         compactionPrompt: String? = nil,
@@ -1015,6 +1019,7 @@ public actor TurnCoordinator {
         self.inference = inference
         self.environment = environment
         self.store = store
+        self.skillStore = skillStore
         self.config = config
         self.systemPrompt = systemPrompt
         self.compactionPrompt = compactionPrompt
@@ -1025,10 +1030,16 @@ public actor TurnCoordinator {
         // Fail loudly on database read errors instead of silently treating a broken DB as "no rules".
         let profile = try store.loadProfile()
         let globalRules = try store.listAppRules(globalOnly: true).map(\.ruleText)
+        let scan = skillStore.listIndex()
+        for diag in scan.diagnostics {
+            CtrlLogger.shared.warn("skills", diag)
+        }
+        self.skillsIndexSnapshot = scan.skills
         let session = ThreadSession(
             systemPrompt: systemPrompt,
             profileText: profile,
             inventory: inventory,
+            skillsIndex: scan.skills,
             globalRules: globalRules,
             ttsEnabled: config.ttsEnabled
         )
@@ -1084,10 +1095,17 @@ public actor TurnCoordinator {
         _ = try store.indexThreadIfNeeded(threadID: previousThreadID)
         let profile = try store.loadProfile()
         let globalRules = try store.listAppRules(globalOnly: true).map(\.ruleText)
+        let scan = skillStore.listIndex()
+        for diag in scan.diagnostics {
+            CtrlLogger.shared.warn("skills", diag)
+        }
+        self.skillsIndexSnapshot = scan.skills
+        self.loadedSkillsInThread.removeAll()
         let session = ThreadSession(
             systemPrompt: systemPrompt,
             profileText: profile,
             inventory: inventory,
+            skillsIndex: scan.skills,
             globalRules: globalRules,
             ttsEnabled: config.ttsEnabled
         )
@@ -1108,14 +1126,17 @@ public actor TurnCoordinator {
             let term: String
             let heard_as: String?
         }
-        struct CandidateRule: Decodable {
-            let bundle_id: String?
-            let rule_text: String
+        struct SkillUpdate: Decodable {
+            let name: String
+            let description: String?
+            let category: String?
+            let bundle_ids: [String]?
+            let notes: [String]
         }
         let thread_summary: String
         let episodic_entries: [EpisodicEntry]?
         let learned_hotwords: [LearnedHotword]?
-        let candidate_rules: [CandidateRule]?
+        let skill_updates: [SkillUpdate]?
     }
 
     /// Phase 4 in-thread tail compaction and reflection:
@@ -1194,31 +1215,83 @@ public actor TurnCoordinator {
 
         let isDryRun = await environment.isDryRun
         let profile = try store.loadProfile()
-        let existingRules = try store.listAppRules()
-        var seenRules = Set(existingRules.map { "\($0.bundleID ?? "")::\($0.ruleText.lowercased())" })
-        var newRulesToSave: [(bundleID: String?, ruleText: String)] = []
-        for cand in payload.candidate_rules ?? [] {
-            let cleanRule = ThreadSession.sanitizeRule(cand.rule_text)
-            guard !cleanRule.isEmpty else { continue }
-            let bid = cand.bundle_id?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalizedBID = (bid?.isEmpty == true) ? nil : bid
-            let key = "\(normalizedBID ?? "")::\(cleanRule.lowercased())"
-            guard seenRules.insert(key).inserted else { continue }
-            newRulesToSave.append((normalizedBID, cleanRule))
+        let globalRules = try store.listAppRules(globalOnly: true).map(\.ruleText)
+        let currentScan = skillStore.listIndex()
+        for diag in currentScan.diagnostics {
+            CtrlLogger.shared.warn("skills", diag)
         }
 
-        let combinedGlobalRules = existingRules.filter { $0.bundleID == nil }.map(\.ruleText)
-            + newRulesToSave.filter { $0.bundleID == nil }.map(\.ruleText)
+        // Pre-validate candidate skill updates and compute the anticipated Zone 1 index before warming,
+        // so cancellation mid-flight leaves both disk and SQLite 100% untouched.
+        struct PreparedSkillUpdate {
+            let name: String
+            let description: String
+            let category: SkillCategory?
+            let bundleIDs: [String]
+            let notes: [String]
+        }
+        var preparedUpdates: [PreparedSkillUpdate] = []
+        var previewSkillsByName = Dictionary(uniqueKeysWithValues: currentScan.skills.map { ($0.name, $0) })
+        for upd in payload.skill_updates ?? [] {
+            let notes = upd.notes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard !notes.isEmpty else { continue }
+            let slug: String
+            do {
+                slug = try SkillStore.validateSlug(upd.name)
+            } catch {
+                CtrlLogger.shared.warn("compaction", "Skipping invalid skill_update name '\(upd.name)': \(error)")
+                continue
+            }
+            let rawBundles = (upd.bundle_ids ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if let excluded = rawBundles.first(where: { SafetyGate.isExcluded(bundleID: $0, appName: nil, excludedBundleIDs: config.excludedBundleIDs) }) {
+                CtrlLogger.shared.warn("compaction", "Skipping skill_update '\(slug)' targeting Excluded App '\(excluded)'.")
+                continue
+            }
+            let parsedCategory = upd.category.flatMap { SkillCategory(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+            let fallbackDesc = previewSkillsByName[slug]?.description
+                ?? upd.description?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? "Learned notes for \(slug)."
+            let validDesc: String
+            do {
+                validDesc = try SkillStore.validateDescription(fallbackDesc)
+            } catch {
+                CtrlLogger.shared.warn("compaction", "Skipping skill_update '\(slug)' with invalid description: \(error)")
+                continue
+            }
+            preparedUpdates.append(PreparedSkillUpdate(
+                name: slug,
+                description: validDesc,
+                category: parsedCategory,
+                bundleIDs: rawBundles,
+                notes: notes
+            ))
+            if let existing = previewSkillsByName[slug] {
+                var merged = existing
+                let combined = Array(Set(existing.bundleIDs + rawBundles)).sorted()
+                merged.bundleIDs = combined
+                previewSkillsByName[slug] = merged
+            } else {
+                previewSkillsByName[slug] = SkillMetadata(
+                    name: slug,
+                    description: validDesc,
+                    category: parsedCategory ?? (!rawBundles.isEmpty ? .app : .preference),
+                    bundleIDs: rawBundles
+                )
+            }
+        }
+
+        let previewIndex = previewSkillsByName.values.sorted { $0.name < $1.name }
         var newSession = ThreadSession(
             systemPrompt: systemPrompt,
             profileText: profile,
             inventory: inventory,
-            globalRules: combinedGlobalRules,
+            skillsIndex: isDryRun ? currentScan.skills : previewIndex,
+            globalRules: globalRules,
             ttsEnabled: config.ttsEnabled
         )
 
-        // Run optional warm-up BEFORE committing to SQLite or swapping `thread`, so cancellation
-        // mid-flight leaves both SQLite and the live thread's KV cache 100% untouched.
+        // Run optional warm-up BEFORE committing to SQLite/skills or swapping `thread`, so cancellation
+        // mid-flight leaves disk, SQLite, and the live thread's KV cache 100% untouched.
         if warmNewThread {
             let seedMessages = newSession.fullMessages + [
                 .userText(
@@ -1249,7 +1322,7 @@ public actor TurnCoordinator {
         }
 
         var learnedHotwords = 0
-        var savedRules = 0
+        var updatedSkills = 0
         if !isDryRun {
             try store.replaceHistoryForThread(
                 threadID: oldThreadID,
@@ -1264,13 +1337,28 @@ public actor TurnCoordinator {
                 try store.upsertHotword(term: term, source: "learned_stt", pinned: false)
                 learnedHotwords += 1
             }
-            for rule in newRulesToSave {
-                try store.addAppRule(bundleID: rule.bundleID, ruleText: rule.ruleText)
-                savedRules += 1
+            for upd in preparedUpdates {
+                do {
+                    if try skillStore.mergeCompactionNotes(
+                        name: upd.name,
+                        description: upd.description,
+                        category: upd.category,
+                        bundleIDs: upd.bundleIDs,
+                        notes: upd.notes,
+                        excludedBundleIDs: config.excludedBundleIDs
+                    ) != nil {
+                        updatedSkills += 1
+                    }
+                } catch {
+                    CtrlLogger.shared.warn("compaction", "Failed to merge skill_update '\(upd.name)': \(error)")
+                }
             }
             try store.ensureThread(id: newSession.id)
         }
 
+        let refreshedScan = skillStore.listIndex()
+        self.skillsIndexSnapshot = refreshedScan.skills
+        self.loadedSkillsInThread.removeAll()
         self.thread = newSession
         self.activeShotsByHash.removeAll()
         self.userTurnsInThread = 0
@@ -1281,7 +1369,7 @@ public actor TurnCoordinator {
             threadSummary: cleanSummary,
             episodicEntriesInserted: entries.count,
             hotwordsLearned: learnedHotwords,
-            candidateRulesSaved: savedRules
+            skillsUpdated: updatedSkills
         )
     }
 
@@ -1487,11 +1575,16 @@ public actor TurnCoordinator {
             excludedBundleIDs: config.excludedBundleIDs
         )
         var axContext: CapturedAXContext? = nil
+        let initialMatchingSkills = SkillStore
+            .matchingSkills(forBundleID: initialFront?.bundleID, in: skillsIndexSnapshot)
+            .map(\.name)
+            .filter { !loadedSkillsInThread.contains($0) }
         var observation = DesktopObservation(
             appName: initialFront?.name,
             bundleID: initialFront?.bundleID,
             pid: initialFront?.pid,
-            runningApps: runningApps
+            runningApps: runningApps,
+            matchingSkills: initialMatchingSkills
         )
         if captureAX && !initialFrontExcluded {
             axContext = await environment.captureFrontmostAX(limit: ElementOrdering.defaultLimit)
@@ -1507,6 +1600,10 @@ public actor TurnCoordinator {
                 } else {
                     appRules = []
                 }
+                let matched = SkillStore
+                    .matchingSkills(forBundleID: ax.bundleID ?? initialFront?.bundleID, in: skillsIndexSnapshot)
+                    .map(\.name)
+                    .filter { !loadedSkillsInThread.contains($0) }
                 observation = DesktopObservation(
                     appName: ax.appName,
                     bundleID: ax.bundleID,
@@ -1515,7 +1612,8 @@ public actor TurnCoordinator {
                     tableID: ax.tableID,
                     elements: ax.elements,
                     truncated: ax.truncated,
-                    appRules: appRules
+                    appRules: appRules,
+                    matchingSkills: matched
                 )
             }
         }
@@ -1591,6 +1689,7 @@ public actor TurnCoordinator {
         let threadBeforeTurn = thread
         let userTurnsBeforeTurn = userTurnsInThread
         let activeShotsBeforeTurn = activeShotsByHash
+        let loadedSkillsBeforeTurn = loadedSkillsInThread
 
         let userMsg = thread.appendUserTurn(
             userText: userText,
@@ -1756,6 +1855,7 @@ public actor TurnCoordinator {
                         self.thread = threadBeforeTurn
                         self.userTurnsInThread = userTurnsBeforeTurn
                         self.activeShotsByHash = activeShotsBeforeTurn
+                        self.loadedSkillsInThread = loadedSkillsBeforeTurn
                         return finishTurn(
                             traceID: traceID, status: .ignored, userText: userText, frontApp: initialFront?.name,
                             answer: "", speakText: "", printText: "",
@@ -2640,26 +2740,127 @@ public actor TurnCoordinator {
                 }
                 return DispatchOutcome(ok: true, detail: "Found \(merged.count) history entries", json: encodeToolJSON(out))
 
-            case "remember":
-                let rawRule = try call.arguments.requireString("rule")
-                let checked = ThreadSession.sanitizeRuleCheckingLength(rawRule)
-                guard !checked.text.isEmpty else {
-                    return DispatchOutcome(ok: false, detail: "Empty rule after sanitization", json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string("Rule text cannot be empty")]))
+            case "skill":
+                let action = (try call.arguments.requireString("action")).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                switch action {
+                case "list":
+                    let scan = skillStore.listIndex()
+                    let items: [JSONValue] = scan.skills.map { s in
+                        .object([
+                            "name": .string(s.name),
+                            "category": .string(s.category.rawValue),
+                            "bundle_ids": .array(s.bundleIDs.map(JSONValue.string)),
+                            "description": .string(s.description),
+                            "updated": s.updatedAt.map(JSONValue.string) ?? .null,
+                        ])
+                    }
+                    var out: [String: JSONValue] = [
+                        "ok": .bool(true),
+                        "skills": .array(items),
+                    ]
+                    if !scan.diagnostics.isEmpty {
+                        out["diagnostics"] = .array(scan.diagnostics.map(JSONValue.string))
+                    }
+                    return DispatchOutcome(ok: true, detail: "Listed \(scan.skills.count) skill(s)", json: encodeToolJSON(out))
+
+                case "read":
+                    let name = try call.arguments.requireString("name")
+                    do {
+                        let doc = try skillStore.readSkill(name: name)
+                        loadedSkillsInThread.insert(doc.metadata.name)
+                        let out: [String: JSONValue] = [
+                            "ok": .bool(true),
+                            "name": .string(doc.metadata.name),
+                            "category": .string(doc.metadata.category.rawValue),
+                            "bundle_ids": .array(doc.metadata.bundleIDs.map(JSONValue.string)),
+                            "description": .string(doc.metadata.description),
+                            "updated": doc.metadata.updatedAt.map(JSONValue.string) ?? .null,
+                            "content": .string(doc.body),
+                        ]
+                        return DispatchOutcome(ok: true, detail: "Read skill '\(doc.metadata.name)' (\(doc.body.count) chars)", json: encodeToolJSON(out))
+                    } catch let err as SkillError {
+                        let msg = "\(err)"
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
+                    }
+
+                case "write":
+                    let name = try call.arguments.requireString("name")
+                    let description = try call.arguments.requireString("description")
+                    let content = try call.arguments.requireString("content")
+                    let rawCategory = try call.arguments.optionalString("category")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    var parsedCategory: SkillCategory? = nil
+                    if let rawCategory, !rawCategory.isEmpty {
+                        guard let cat = SkillCategory(rawValue: rawCategory) else {
+                            let msg = "Invalid skill category '\(rawCategory)'; expected app, preference, or workflow."
+                            return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
+                        }
+                        parsedCategory = cat
+                    }
+                    let bundleIDs = (try call.arguments.optionalStringArray("bundle_ids")) ?? []
+
+                    // Strictly validate BEFORE dry-run check so invalid writes fail loudly in every mode.
+                    do {
+                        let slug = try SkillStore.validateSlug(name)
+                        _ = try SkillStore.validateDescription(description)
+                        let trimmedBody = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmedBody.isEmpty else { throw SkillError.emptyBody }
+                        guard trimmedBody.count <= SkillStore.maxBodyLength else {
+                            throw SkillError.bodyTooLong(length: trimmedBody.count, max: SkillStore.maxBodyLength)
+                        }
+                        for bid in bundleIDs {
+                            if SafetyGate.isExcluded(bundleID: bid, appName: nil, excludedBundleIDs: config.excludedBundleIDs) {
+                                throw SkillError.excludedApp(bid)
+                            }
+                        }
+
+                        if await environment.isDryRun {
+                            let msg = "Dry-run: would save skill '\(slug)'"
+                            return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "via": .string("dry-run"), "saved": .string(slug)]))
+                        }
+
+                        let doc = try skillStore.writeSkill(
+                            name: slug,
+                            description: description,
+                            category: parsedCategory,
+                            bundleIDs: bundleIDs,
+                            body: trimmedBody,
+                            excludedBundleIDs: config.excludedBundleIDs
+                        )
+                        loadedSkillsInThread.insert(doc.metadata.name)
+                        let note = "Saved skill '\(doc.metadata.name)'. Its index entry will refresh in Zone 1 on the next thread."
+                        let out: [String: JSONValue] = [
+                            "ok": .bool(true),
+                            "saved": .string(doc.metadata.name),
+                            "path": .string(doc.metadata.filePath),
+                            "note": .string(note),
+                        ]
+                        return DispatchOutcome(ok: true, detail: "Saved skill '\(doc.metadata.name)'", json: encodeToolJSON(out))
+                    } catch let err as SkillError {
+                        let msg = "\(err)"
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
+                    }
+
+                case "delete":
+                    let name = try call.arguments.requireString("name")
+                    do {
+                        let slug = try SkillStore.validateSlug(name)
+                        _ = try skillStore.readSkill(name: slug)
+                        if await environment.isDryRun {
+                            let msg = "Dry-run: would delete skill '\(slug)'"
+                            return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "via": .string("dry-run"), "deleted": .string(slug)]))
+                        }
+                        try skillStore.deleteSkill(name: slug)
+                        loadedSkillsInThread.remove(slug)
+                        return DispatchOutcome(ok: true, detail: "Deleted skill '\(slug)' (backup kept in .history/)", json: encodeToolJSON(["ok": .bool(true), "deleted": .string(slug)]))
+                    } catch let err as SkillError {
+                        let msg = "\(err)"
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
+                    }
+
+                default:
+                    let msg = "Unknown skill action '\(action)'; expected read, write, list, or delete."
+                    return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
                 }
-                if checked.exceededLimit {
-                    let msg = "Rule is too long (\(checked.originalLength) chars; max \(ThreadSession.maxRuleLength)). Shorten it to a concise preference and call remember again."
-                    return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("rule_too_long"), "detail": .string(msg)]))
-                }
-                let sanitized = checked.text
-                let rawBundleID = try call.arguments.optionalString("bundle_id")?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let bundleID = (rawBundleID?.isEmpty == true) ? nil : rawBundleID
-                // BLOCKER 5 FIX: Never write to SQLite in dry-run mode!
-                if await environment.isDryRun {
-                    let msg = "Dry-run: would save rule \"\(sanitized)\""
-                    return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "via": .string("dry-run"), "saved": .string(sanitized)]))
-                }
-                let id = try store.addAppRule(bundleID: bundleID, ruleText: sanitized)
-                return DispatchOutcome(ok: true, detail: "Saved rule #\(id)", json: encodeToolJSON(["ok": .bool(true), "rule_id": .int(Int(id)), "saved": .string(sanitized)]))
 
             default:
                 let msg = "Unknown tool '\(call.name)'. Use one of the declared tools."

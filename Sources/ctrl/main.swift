@@ -29,6 +29,8 @@ struct CtrlCLI {
                 try await runAsk(rest)
             case "trace":
                 try await runTrace(rest)
+            case "skills":
+                try runSkills(rest)
             case "eval":
                 try await runEval(rest)
             case "-h", "--help", "help":
@@ -54,6 +56,7 @@ struct CtrlCLI {
           ctrl snap  [--scope window|display] [--app <name>] [--max-edge <px>] [--out <file.jpg>]
           ctrl ask   [--dry-run | --live] [--persist] [--live-mic] [--url <base>] [--model <id>] [--no-ax] [--] "<prompt>"
           ctrl trace list [--limit <n>] | show <trace_id> | replay <trace_id> [--url <base>] [--model <id>]
+          ctrl skills [list | show <name>]
           ctrl eval  [--url <base>] [--model <id>] [<suite.json>]
         """)
     }
@@ -263,10 +266,12 @@ struct CtrlCLI {
         let store = try persist ? CtrlStore() : CtrlStore(path: ":memory:")
         let client = SfnxClient(baseURL: config.serverBaseURL)
         let env = LiveDesktopEnvironment(dryRun: dryRun)
+        let skillStore = SkillStore()
         let coordinator = try TurnCoordinator(
             inference: client,
             environment: env,
             store: store,
+            skillStore: skillStore,
             config: config,
             systemPrompt: systemPrompt,
             inventory: SystemInventory.capture()
@@ -389,6 +394,42 @@ struct CtrlCLI {
 
         default:
             fputs("USAGE: ctrl trace list [--limit <n>] | show <trace_id> | replay <trace_id>\n", stderr)
+            exit(2)
+        }
+    }
+
+    // MARK: - ctrl skills
+
+    static func runSkills(_ args: [String]) throws {
+        let skillStore = SkillStore()
+        let sub = args.first ?? "list"
+        let subRest = Array(args.dropFirst())
+
+        switch sub {
+        case "list":
+            let scan = skillStore.listIndex()
+            if scan.skills.isEmpty {
+                print("No skills found in \(skillStore.rootDirectory.path).")
+            } else {
+                for s in scan.skills {
+                    let bundles = s.bundleIDs.isEmpty ? "" : " [\(s.bundleIDs.joined(separator: ", "))]"
+                    print("\(s.name)  (\(s.category.rawValue))\(bundles)  — \(s.description)")
+                }
+            }
+            for d in scan.diagnostics {
+                fputs("WARNING: \(d)\n", stderr)
+            }
+
+        case "show":
+            guard let name = subRest.first else {
+                fputs("USAGE: ctrl skills show <name>\n", stderr)
+                exit(2)
+            }
+            let doc = try skillStore.readSkill(name: name)
+            print(SkillStore.serialize(metadata: doc.metadata, body: doc.body))
+
+        default:
+            fputs("USAGE: ctrl skills [list | show <name>]\n", stderr)
             exit(2)
         }
     }

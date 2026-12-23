@@ -285,10 +285,13 @@ public enum Phase1EvalSuite {
             bundleID: first?.bundleID ?? "com.apple.finder",
             elements: first?.elements ?? []
         ))
+        let evalSkillDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrl-eval-skills-\(UUID().uuidString)", isDirectory: true)
         let coord = try TurnCoordinator(
             inference: inference,
             environment: env,
             store: store,
+            skillStore: SkillStore(rootDirectory: evalSkillDir),
             config: config,
             systemPrompt: systemPrompt
         )
@@ -353,10 +356,13 @@ public enum Phase1EvalSuite {
         let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
             appName: "Safari", bundleID: "com.apple.Safari", elements: safari40
         ))
+        let evalSkillDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctrl-eval-skills-\(UUID().uuidString)", isDirectory: true)
         let coordinator = try TurnCoordinator(
             inference: inference,
             environment: env,
             store: store,
+            skillStore: SkillStore(rootDirectory: evalSkillDir),
             config: config,
             systemPrompt: systemPrompt
         )

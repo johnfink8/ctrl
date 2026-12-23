@@ -58,4 +58,35 @@ public enum PromptLoader {
         }
         throw PromptError.notFound(name: filename, searched: searched)
     }
+
+    /// Resolves the trusted bundled `skills/` directory (never searches CWD).
+    /// Used on startup to seed built-in workflow skills like `learn-app.md` into `~/.ctrl/skills/`.
+    public static func skillsDirectory(explicit: URL? = nil, executableURL: URL? = nil) -> URL? {
+        var candidates: [URL] = []
+        if let dir = explicit {
+            candidates.append(dir)
+        }
+        if let resURL = Bundle.main.resourceURL {
+            candidates.append(resURL.appendingPathComponent("skills", isDirectory: true))
+        }
+        let execURL = (executableURL ?? Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments.first ?? ""))
+            .resolvingSymlinksInPath()
+        var probe = execURL.deletingLastPathComponent()
+        for _ in 0..<6 {
+            candidates.append(probe.appendingPathComponent("skills", isDirectory: true))
+            candidates.append(probe.appendingPathComponent("Resources/skills", isDirectory: true))
+            let parent = probe.deletingLastPathComponent()
+            if parent.path == probe.path { break }
+            probe = parent
+        }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        for url in candidates {
+            let std = url.standardizedFileURL
+            if fm.fileExists(atPath: std.path, isDirectory: &isDir), isDir.boolValue {
+                return std
+            }
+        }
+        return nil
+    }
 }

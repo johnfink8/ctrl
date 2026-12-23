@@ -1,3 +1,4 @@
+
 import CtrlCore
 import CtrlInference
 import CtrlSystem
@@ -21,6 +22,8 @@ public struct DesktopObservation: Sendable {
     public var elements: [AXElementInfo]
     public var truncated: Bool
     public var appRules: [String]
+    /// Slugs of indexed skills matching the frontmost app's bundle ID that have not yet been read in this thread.
+    public var matchingSkills: [String]
     public var timestamp: Date
 
     public init(
@@ -32,6 +35,7 @@ public struct DesktopObservation: Sendable {
         elements: [AXElementInfo] = [],
         truncated: Bool = false,
         appRules: [String] = [],
+        matchingSkills: [String] = [],
         timestamp: Date = Date()
     ) {
         self.appName = appName
@@ -42,6 +46,7 @@ public struct DesktopObservation: Sendable {
         self.elements = elements
         self.truncated = truncated
         self.appRules = appRules
+        self.matchingSkills = matchingSkills
         self.timestamp = timestamp
     }
 }
@@ -75,6 +80,7 @@ public struct ThreadSession: Sendable {
         systemPrompt: String,
         profileText: String = "",
         inventory: SystemInventory? = nil,
+        skillsIndex: [SkillMetadata] = [],
         globalRules: [String] = [],
         ttsEnabled: Bool = true
     ) {
@@ -88,6 +94,10 @@ public struct ThreadSession: Sendable {
         }
         if let inventory {
             zone1Parts.append("## System\n\(inventory.formattedPromptBlock())")
+        }
+        let skillsBlock = SkillStore.formatZone1Index(skillsIndex)
+        if !skillsBlock.isEmpty {
+            zone1Parts.append(skillsBlock)
         }
         let cleanRules = globalRules.map(Self.sanitizeRule).filter { !$0.isEmpty }
         if !cleanRules.isEmpty {
@@ -232,6 +242,9 @@ public struct ThreadSession: Sendable {
             }
             if !obs.runningApps.isEmpty {
                 header += " | Running: \(obs.runningApps.joined(separator: ", "))"
+            }
+            if !obs.matchingSkills.isEmpty {
+                header += " | Matching skill: \(obs.matchingSkills.joined(separator: ", "))"
             }
             sections.append(header)
 

@@ -717,8 +717,6 @@ private struct SafetySettingsPane: View {
 private struct MemorySettingsPane: View {
     let controller: AppController
     @State private var profileDraft = ""
-    @State private var newRuleBundle = ""
-    @State private var newRuleText = ""
     @State private var newHotword = ""
     @State private var historyQuery = ""
 
@@ -743,34 +741,70 @@ private struct MemorySettingsPane: View {
                 }
             }
 
-            Section("Remembered App & Global Rules (\(controller.appRules.count))") {
-                ForEach(controller.appRules, id: \.id) { rule in
-                    HStack {
+            Section("Skills (~/.ctrl/skills/ — \(controller.skills.count) indexed)") {
+                HStack {
+                    Text("Only names & descriptions load into Zone 1; full bodies load on demand. Ask ctrl to \"learn <App>\" to author a playbook.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reload") { controller.reloadSkills() }
+                        .controlSize(.small)
+                    Button("Open Folder") { controller.openSkillsFolder() }
+                        .controlSize(.small)
+                }
+
+                if !controller.skillDiagnostics.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(controller.skillDiagnostics, id: \.self) { diag in
+                            Label(diag, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+
+                if controller.skills.isEmpty {
+                    Text("No skills found yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                ForEach(controller.skills, id: \.name) { skill in
+                    HStack(alignment: .top, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(rule.ruleText)
-                            Text(rule.bundleID ?? "Global")
+                            HStack(spacing: 6) {
+                                Text(skill.name)
+                                    .font(.system(.body, design: .monospaced).weight(.medium))
+                                Text(skill.category.rawValue)
+                                    .font(.caption2)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.secondary.opacity(0.15), in: Capsule())
+                                if !skill.bundleIDs.isEmpty {
+                                    Text(skill.bundleIDs.joined(separator: ", "))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Text(skill.description)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
+                        Button {
+                            controller.openSkillFile(skill)
+                        } label: {
+                            Image(systemName: "doc.text")
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open markdown file")
                         Button(role: .destructive) {
-                            controller.deleteRule(id: rule.id)
+                            controller.deleteSkill(name: skill.name)
                         } label: {
                             Image(systemName: "trash")
                         }
                         .buttonStyle(.plain)
-                    }
-                }
-                HStack {
-                    TextField("Rule text", text: $newRuleText)
-                        .textFieldStyle(.roundedBorder)
-                    TextField("Bundle ID (optional)", text: $newRuleBundle)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 150)
-                    Button("Add") {
-                        controller.addRule(bundleID: newRuleBundle, text: newRuleText)
-                        newRuleText = ""
-                        newRuleBundle = ""
+                        .help("Delete skill (backs up to .history/)")
                     }
                 }
             }

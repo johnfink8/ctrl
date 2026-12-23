@@ -73,13 +73,15 @@ final class AppController {
 
     // Memory & traces inspector snapshots
     var profileText: String = ""
-    var appRules: [AppRuleRecord] = []
+    var skills: [SkillMetadata] = []
+    var skillDiagnostics: [String] = []
     var hotwords: [HotwordRecord] = []
     var traces: [TraceRecord] = []
     var historyResults: [HistoryEntryRecord] = []
 
     // Backing services
     let configStore = CtrlConfigStore()
+    let skillStore = SkillStore()
     let replyLog = ReplyLogWriter()
     let speaker = SpeechSpeaker()
     private(set) var store: CtrlStore?
@@ -135,6 +137,27 @@ final class AppController {
         do {
             let db = try CtrlStore()
             self.store = db
+            if let builtInSkillsDir = PromptLoader.skillsDirectory() {
+                do {
+                    let seeded = try skillStore.seedBuiltInSkills(from: builtInSkillsDir)
+                    if !seeded.isEmpty {
+                        CtrlLogger.shared.info("skills", "Seeded built-in skill(s): \(seeded.joined(separator: ", "))")
+                    }
+                } catch {
+                    CtrlLogger.shared.warn("skills", "Failed to seed built-in skills from \(builtInSkillsDir.path): \(error)")
+                }
+            }
+            do {
+                let migrated = try skillStore.migrateLegacyAppRules(
+                    from: db,
+                    excludedBundleIDs: initialConfig.excludedBundleIDs
+                )
+                if migrated > 0 {
+                    CtrlLogger.shared.info("skills", "Migrated \(migrated) legacy SQLite app_rule(s) into \(skillStore.rootDirectory.path)")
+                }
+            } catch {
+                CtrlLogger.shared.warn("skills", "Legacy app_rules migration failed: \(error)")
+            }
             reloadMemorySnapshots()
         } catch {
             self.serverStatusText = "DB error: \(error)"
@@ -548,6 +571,7 @@ final class AppController {
             )
 
             self.reloadTraces()
+            self.reloadSkills()
             self.scheduleIdleCompaction()
 
             switch result.status {
@@ -1335,12 +1359,10 @@ final class AppController {
     // MARK: - Memory & Traces Management (Settings UI)
 
     func reloadMemorySnapshots() {
+        reloadSkills()
         guard let store else { return }
         do { profileText = try store.loadProfile() } catch {
             CtrlLogger.shared.error("db", "Failed to load profile: \(error)")
-        }
-        do { appRules = try store.listAppRules() } catch {
-            CtrlLogger.shared.error("db", "Failed to load app rules: \(error)")
         }
         do { hotwords = try store.rankedHotwords(limit: 200) } catch {
             CtrlLogger.shared.error("db", "Failed to load hotwords: \(error)")
@@ -1349,6 +1371,31 @@ final class AppController {
             CtrlLogger.shared.error("db", "Failed to load traces: \(error)")
         }
         searchHistory(lastHistoryQuery)
+    }
+
+    func reloadSkills() {
+        let scan = skillStore.listIndex()
+        skills = scan.skills
+        skillDiagnostics = scan.diagnostics
+    }
+
+    func openSkillsFolder() {
+        try? FileManager.default.createDirectory(at: skillStore.rootDirectory, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(skillStore.rootDirectory)
+    }
+
+    func openSkillFile(_ meta: SkillMetadata) {
+        guard !meta.filePath.isEmpty else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: meta.filePath))
+    }
+
+    func deleteSkill(name: String) {
+        do {
+            try skillStore.deleteSkill(name: name)
+            reloadSkills()
+        } catch {
+            CtrlLogger.shared.error("skills", "Failed to delete skill '\(name)': \(error)")
+        }
     }
 
     func reloadTraces() {
@@ -1362,19 +1409,6 @@ final class AppController {
     func saveProfile(_ newText: String) {
         profileText = newText
         try? store?.saveProfile(newText)
-    }
-
-    func addRule(bundleID: String?, text: String) {
-        let clean = ThreadSession.sanitizeRule(text)
-        guard !clean.isEmpty else { return }
-        let bid = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        _ = try? store?.addAppRule(bundleID: (bid?.isEmpty == true) ? nil : bid, ruleText: clean)
-        reloadMemorySnapshots()
-    }
-
-    func deleteRule(id: Int64) {
-        try? store?.deleteAppRule(id: id)
-        reloadMemorySnapshots()
     }
 
     func addHotword(term: String, pinned: Bool = true) {
@@ -1436,7 +1470,7 @@ final class AppController {
                 if let res = try await coord.compactAndReflect() {
                     CtrlLogger.shared.info(
                         "compaction",
-                        "Compacted \(res.oldThreadID) -> \(res.newThreadID): entries=\(res.episodicEntriesInserted) hotwords=\(res.hotwordsLearned) rules=\(res.candidateRulesSaved)"
+                        "Compacted \(res.oldThreadID) -> \(res.newThreadID): entries=\(res.episodicEntriesInserted) hotwords=\(res.hotwordsLearned) skills=\(res.skillsUpdated)"
                     )
                     self.reloadMemorySnapshots()
                 }
@@ -1460,6 +1494,7 @@ final class AppController {
                 inference: client,
                 environment: env,
                 store: store,
+                skillStore: skillStore,
                 config: config,
                 systemPrompt: systemPrompt,
                 inventory: inventory
@@ -1574,7 +1609,7 @@ final class AppController {
         case "read_clipboard": return "Reading clipboard…"
         case "set_clipboard": return "Copying to clipboard…"
         case "search_history": return "Searching history…"
-        case "remember": return "Saving preference…"
+        case "skill": return "Using skills…"
         default: return "Running \(name)…"
         }
     }

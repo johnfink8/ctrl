@@ -21,10 +21,14 @@ if [[ ! -x "$BIN_PATH" ]]; then
 fi
 
 echo "==> Updating $APP_DIR in place (preserving bundle inode for macOS TCC / Local Network)..."
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/prompts"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/prompts" "$RESOURCES_DIR/skills"
 cp "$BIN_PATH" "$MACOS_DIR/CtrlApp"
 rm -f "$RESOURCES_DIR/prompts/"*.md
 cp "$ROOT_DIR/prompts/"*.md "$RESOURCES_DIR/prompts/"
+rm -f "$RESOURCES_DIR/skills/"*.md
+if compgen -G "$ROOT_DIR/skills/*.md" >/dev/null; then
+  cp "$ROOT_DIR/skills/"*.md "$RESOURCES_DIR/skills/"
+fi
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
