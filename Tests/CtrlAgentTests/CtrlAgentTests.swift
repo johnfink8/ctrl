@@ -11,6 +11,7 @@ final class ScriptedInferenceBackend: InferenceBackend, @unchecked Sendable {
     private var responses: [ChatResponse]
     private let delayMs: UInt64
     public private(set) var recordedRequests: [[ChatMessage]] = []
+    public private(set) var recordedOptions: [ChatRequestOptions] = []
 
     init(_ responses: [ChatResponse], delayMs: UInt64 = 0) {
         self.responses = responses
@@ -24,6 +25,7 @@ final class ScriptedInferenceBackend: InferenceBackend, @unchecked Sendable {
     ) -> AsyncThrowingStream<ChatStreamEvent, Error> {
         lock.lock()
         recordedRequests.append(messages)
+        recordedOptions.append(options)
         let next = responses.isEmpty
             ? ChatResponse(content: "Done.", finishReason: "stop", usage: TokenUsage(promptTokens: 100, completionTokens: 2, totalTokens: 102, cachedTokens: 90), ttftMs: 5, totalMs: 10)
             : responses.removeFirst()
@@ -478,20 +480,36 @@ struct CtrlAgentTests {
         }
     }
 
-    @Test("TurnCoordinator aborts stuck identical tool loops cleanly and balances history")
+    @Test("TurnCoordinator escalates first loop to a thinking+planning recovery turn and aborts only if it still loops")
     func stuckDetectionAborts() async throws {
         let repeatCall = try ToolCall.parse(id: "c1", name: "open_app", rawArguments: "{\"app\":\"Ghostty\"}")
-        let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "", toolCalls: [repeatCall], finishReason: "tool_calls"),
-            ChatResponse(content: "", toolCalls: [repeatCall], finishReason: "tool_calls"),
-            ChatResponse(content: "", toolCalls: [repeatCall], finishReason: "tool_calls"),
-        ])
-        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Finder", bundleID: "com.apple.finder", elements: []))
-        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
 
-        let res = await coord.runTurn(userText: "Open Ghostty")
-        #expect(res.status == .stuckAborted)
-        #expect(res.error?.contains("stuck loop") == true)
+        // 1. Recovery succeeds: 3 identical calls -> system note + enableThinking=true on step 4 -> model recovers!
+        let mockRecover = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [repeatCall], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [repeatCall], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [repeatCall], finishReason: "tool_calls"),
+            ChatResponse(content: "Ghostty is already open.", finishReason: "stop"),
+        ])
+        let env1 = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Finder", bundleID: "com.apple.finder", elements: []))
+        let coord1 = try TurnCoordinator(inference: mockRecover, environment: env1, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        let recovered = await coord1.runTurn(userText: "Open Ghostty")
+        #expect(recovered.status == .completed)
+        #expect(recovered.answerText == "Ghostty is already open.")
+        #expect(mockRecover.recordedOptions.count == 4)
+        #expect(mockRecover.recordedOptions[0].enableThinking == false)
+        #expect(mockRecover.recordedOptions[3].enableThinking == true)
+
+        // 2. If it STILL repeats 3x after the thinking recovery turn, abort cleanly as stuckAborted!
+        let mockStillStuck = ScriptedInferenceBackend(
+            Array(repeating: ChatResponse(content: "", toolCalls: [repeatCall], finishReason: "tool_calls"), count: 6)
+        )
+        let env2 = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Finder", bundleID: "com.apple.finder", elements: []))
+        let coord2 = try TurnCoordinator(inference: mockStillStuck, environment: env2, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        let aborted = await coord2.runTurn(userText: "Open Ghostty")
+        #expect(aborted.status == .stuckAborted)
+        #expect(aborted.error?.contains("stuck loop") == true)
+        #expect(mockStillStuck.recordedOptions[3].enableThinking == true)
     }
 
     @Test("Tier 0 stop command releases held input immediately")
@@ -647,21 +665,22 @@ struct CtrlAgentTests {
         #expect(await env.executedActions.isEmpty)
     }
 
-    @Test("Zero-progress AX loop guard aborts alternating get_ax_elements + random key_chord guessing")
+    @Test("Zero-progress AX loop guard escalates to thinking first, then aborts if still unchanged")
     func unchangedAXLoopGuardAbortsAlternatingChords() async throws {
         let getAX = try ToolCall.parse(id: "g", name: "get_ax_elements", rawArguments: "{}")
-        let chords = ["cmd+k", "cmd+l", "cmd+i", "cmd+shift+a", "cmd+shift+p"]
+        let chords = ["cmd+k", "cmd+l", "cmd+i", "cmd+shift+a", "cmd+shift+p", "cmd+shift+b", "cmd+shift+c", "cmd+shift+d", "cmd+shift+e"]
         var scripted: [ChatResponse] = []
         for (i, ch) in chords.enumerated() {
             let k = try ToolCall.parse(id: "k\(i)", name: "key_chord", rawArguments: "{\"keys\":\"\(ch)\"}")
             scripted.append(ChatResponse(content: "", toolCalls: [getAX], finishReason: "tool_calls"))
             scripted.append(ChatResponse(content: "", toolCalls: [k], finishReason: "tool_calls"))
         }
+        let mock = ScriptedInferenceBackend(scripted)
         let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
             appName: "OpaqueApp", bundleID: "com.example.opaque", elements: []
         ))
         let coord = try TurnCoordinator(
-            inference: ScriptedInferenceBackend(scripted),
+            inference: mock,
             environment: env,
             store: try CtrlStore(path: ":memory:"),
             systemPrompt: "System."
@@ -669,6 +688,6 @@ struct CtrlAgentTests {
         let res = await coord.runTurn(userText: "Type hello", captureAX: true)
         #expect(res.status == .stuckAborted)
         #expect(res.error?.contains("AX tree unchanged") == true)
-        #expect(res.steps < 10)
+        #expect(mock.recordedOptions.contains(where: { $0.enableThinking == true }))
     }
 }

@@ -331,6 +331,8 @@ public typealias ConfirmationHandler = @Sendable (_ summary: String, _ risk: Saf
 
 public enum TurnEvent: Sendable {
     case status(String)
+    /// Emitted when a step runs with `enable_thinking: true` (e.g. stuck recovery, escalation, or Always On).
+    case reasoning(status: String)
     case textDelta(String)
     case toolStarted(name: String, args: String)
     case toolFinished(name: String, ok: Bool, detail: String)
@@ -708,6 +710,8 @@ public actor TurnCoordinator {
         var totalCallCounts: [String: Int] = [:]
         var lastAXTableHash: String? = axContext.map { ElementOrdering.tableHash(of: $0.elements) }
         var unchangedAXStreak = 0
+        var stuckRecoveryAttempts = 0
+        var forceThinkingNextStep = false
         var lastStepHadFailure = false
 
         // 3. Bounded Tier 1 loop
@@ -721,12 +725,17 @@ public actor TurnCoordinator {
                 )
             }
 
-            let shouldThink = config.thinkingMode == .on ||
+            let isRecoveryStep = forceThinkingNextStep
+            forceThinkingNextStep = false
+            let shouldThink = isRecoveryStep || config.thinkingMode == .on ||
                 (config.thinkingMode == .escalate && (step >= 4 || lastStepHadFailure))
+            if shouldThink {
+                onEvent?(.reasoning(status: isRecoveryStep ? "Reasoning through another approach…" : "Reasoning…"))
+            }
             let opts = ChatRequestOptions(
                 model: config.modelID,
                 enableThinking: shouldThink,
-                maxTokens: 1024,
+                maxTokens: shouldThink ? 2048 : 1024,
                 temperature: 0.0,
                 timeoutSeconds: shouldThink ? config.visionTimeoutSeconds : config.actionTimeoutSeconds
             )
@@ -841,6 +850,26 @@ public actor TurnCoordinator {
                 let cycleHit = isCycleCapped && totalCallCounts[sig, default: 0] >= max(limits.maxRepeatedIdenticalCalls, 3)
                 if repeatedCallCount >= limits.maxRepeatedIdenticalCalls || cycleHit {
                     let count = max(repeatedCallCount, totalCallCounts[sig, default: 0])
+                    if stuckRecoveryAttempts == 0 {
+                        // First loop signal: send one thinking+planning recovery turn with a system note
+                        // instead of aborting immediately so the model can reason its way out!
+                        stuckRecoveryAttempts += 1
+                        forceThinkingNextStep = true
+                        repeatedCallCount = 0
+                        lastCallSignature = nil
+                        totalCallCounts.removeAll()
+                        let note = "System note: you seem to be repeating '\(call.name)' (\(count)x) without making progress. Stop repeating this call — step back, reason about why it didn't work, and either try a different tool (such as menu_bar, windows, scroll, open_app, or query_app) or explain concisely to the user what you see."
+                        let payload = encodeToolJSON([
+                            "ok": .bool(false),
+                            "error": .string("loop_detected"),
+                            "system_note": .string(note),
+                        ])
+                        invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: "loop_detected: escalating to thinking recovery"))
+                        onEvent?(.toolFinished(name: call.name, ok: false, detail: "Rethinking approach…"))
+                        appendAndPersistTool(call: call, json: payload, redactDisk: false)
+                        balanceSkippedTools(Array(remaining.dropFirst()), reason: "paused batch for thinking recovery after repeated \(call.name)")
+                        break
+                    }
                     balanceSkippedTools(remaining, reason: "stuck loop: repeated \(call.name) \(count)x")
                     return finishTurn(
                         traceID: traceID, status: .stuckAborted, userText: userText, frontApp: initialFront?.name,
@@ -1029,31 +1058,58 @@ public actor TurnCoordinator {
                     recentSensitiveRead = true
                 }
 
-                invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: dispatched.ok, detail: dispatched.detail))
-                onEvent?(.toolFinished(name: call.name, ok: dispatched.ok, detail: dispatched.detail))
-                appendAndPersistTool(call: call, json: dispatched.json, redactDisk: dispatched.redactDiskPersistence)
-
-                // Zero-progress loop guard: if repeated `get_ax_elements` calls keep returning the
-                // exact same unchanged AX table (even while alternating with blind key_chord guesses),
-                // abort cleanly instead of spinning through random shortcuts!
+                // Zero-progress AX loop guard: if repeated `get_ax_elements` calls keep returning the
+                // exact same unchanged AX table, first escalate to ONE thinking+planning recovery turn
+                // with a clear system note; only abort if it STILL loops after thinking!
+                var toolJSONToPersist = dispatched.json
+                var abortUnchangedAX = false
+                var breakForThinkingRecovery = false
                 if let h = dispatched.axTableHash {
                     if h == lastAXTableHash {
                         unchangedAXStreak += 1
                         if unchangedAXStreak >= 4 {
-                            balanceSkippedTools(Array(remaining.dropFirst()), reason: "stuck loop: AX tree unchanged across \(unchangedAXStreak) inspections")
-                            return finishTurn(
-                                traceID: traceID, status: .stuckAborted, userText: userText, frontApp: liveFrontBefore?.name ?? initialFront?.name,
-                                answer: "Stopped: the app's UI did not change across repeated inspections.",
-                                invocations: invocations, pending: nil, steps: step,
-                                prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                                ttft: firstTTFT, startNanos: tStart, error: "stuck loop: AX tree unchanged \(unchangedAXStreak)x",
-                                hadNarration: hadPreToolNarration
-                            )
+                            if stuckRecoveryAttempts == 0 {
+                                stuckRecoveryAttempts += 1
+                                forceThinkingNextStep = true
+                                unchangedAXStreak = 0
+                                breakForThinkingRecovery = true
+                                let note = "System note: the app's Accessibility tree has not changed across 4 consecutive inspections. Stop repeating the same shortcut/inspection cycle — step back, reason about what's happening, and either try a different tool (like menu_bar, windows, scroll, or query_app) or tell the user clearly what you found."
+                                if let data = dispatched.json.data(using: .utf8),
+                                   var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                                    obj["system_note"] = note
+                                    if let updated = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+                                       let str = String(data: updated, encoding: .utf8) {
+                                        toolJSONToPersist = str
+                                    }
+                                }
+                            } else {
+                                abortUnchangedAX = true
+                            }
                         }
                     } else {
                         lastAXTableHash = h
                         unchangedAXStreak = 0
                     }
+                }
+
+                invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: dispatched.ok, detail: dispatched.detail))
+                onEvent?(.toolFinished(name: call.name, ok: dispatched.ok, detail: dispatched.detail))
+                appendAndPersistTool(call: call, json: toolJSONToPersist, redactDisk: dispatched.redactDiskPersistence)
+
+                if breakForThinkingRecovery {
+                    balanceSkippedTools(Array(remaining.dropFirst()), reason: "paused batch for thinking recovery after unchanged AX")
+                    break
+                }
+                if abortUnchangedAX {
+                    balanceSkippedTools(Array(remaining.dropFirst()), reason: "stuck loop: AX tree unchanged across \(unchangedAXStreak) inspections")
+                    return finishTurn(
+                        traceID: traceID, status: .stuckAborted, userText: userText, frontApp: liveFrontBefore?.name ?? initialFront?.name,
+                        answer: "Stopped: the app's UI did not change across repeated inspections.",
+                        invocations: invocations, pending: nil, steps: step,
+                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
+                        ttft: firstTTFT, startNanos: tStart, error: "stuck loop: AX tree unchanged \(unchangedAXStreak)x",
+                        hadNarration: hadPreToolNarration
+                    )
                 }
             }
         }

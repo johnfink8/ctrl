@@ -10,6 +10,7 @@ import Observation
 public enum HUDState: Equatable {
     case idle
     case listening(transcript: String, level: Double, liveMode: Bool)
+    case thinking(status: String)
     case acting(status: String)
     case answer(text: String, isStreaming: Bool)
     case confirming(summary: String, risk: SafetyRisk, source: String)
@@ -357,6 +358,8 @@ final class AppController {
                             self.setHUD(.confirming(summary: summary, risk: risk, source: source))
                         case .status(let s):
                             self.setHUD(.acting(status: s))
+                        case .reasoning(let s):
+                            self.setHUD(.thinking(status: s))
                         }
                     }
                 }

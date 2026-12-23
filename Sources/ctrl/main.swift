@@ -304,6 +304,8 @@ struct CtrlCLI {
                     fputs("  → \(name)(\(rawArgs))\n", stderr)
                 case .toolFinished(let name, let ok, let detail):
                     fputs("    [\(ok ? "OK" : "ERR")] \(name): \(detail)\n", stderr)
+                case .reasoning(let s):
+                    fputs("  ✦ \(s)\n", stderr)
                 case .confirmationRequired(let summary, let risk, let source):
                     fputs("  ! [GATE \(source)/\(risk.rawValue)] \(summary)\n", stderr)
                 default:

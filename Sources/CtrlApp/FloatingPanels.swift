@@ -104,7 +104,7 @@ final class AmbientHUDManager {
                 hide()
                 return
             }
-        case .listening, .acting, .error:
+        case .listening, .thinking, .acting, .error:
             nextLayout = .edgePill
             size = CGSize(width: 410, height: 42)
             dismissOnClickAway = false
@@ -197,7 +197,7 @@ private struct AmbientHUDRootView: View {
                 } else {
                     EmptyView()
                 }
-            case .listening, .acting, .error:
+            case .listening, .thinking, .acting, .error:
                 EdgePillView(controller: controller)
             case .answer:
                 AnswerCardView(controller: controller)
@@ -262,6 +262,11 @@ struct LiveArmedPillView: View {
 struct EdgePillView: View {
     let controller: AppController
 
+    private var isThinking: Bool {
+        if case .thinking = controller.hudState { return true }
+        return false
+    }
+
     var body: some View {
         HStack(spacing: 10) {
             switch controller.hudState {
@@ -283,6 +288,17 @@ struct EdgePillView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
+            case .thinking(let status):
+                Image(systemName: "brain")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.purple)
+                ProgressView()
+                    .controlSize(.small)
+                Text(status)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(.primary)
             case .acting(let status):
                 ProgressView()
                     .controlSize(.small)
@@ -308,7 +324,12 @@ struct EdgePillView: View {
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.primary.opacity(0.12), lineWidth: 0.5))
+        .overlay(
+            Capsule().strokeBorder(
+                isThinking ? Color.purple.opacity(0.45) : Color.primary.opacity(0.12),
+                lineWidth: isThinking ? 1.0 : 0.5
+            )
+        )
     }
 }
 
