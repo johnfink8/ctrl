@@ -62,14 +62,14 @@ public enum LiveVoiceCommand: Equatable, Sendable {
             .joined(separator: " ")
 
         switch normalized {
-        case "pause control", "pause ctrl", "pause c t r l", "pause see tee arr ell",
+        case "pause control", "pause ctrl", "pause c t r l",
              "pause listening", "pause live listening", "pause live mode":
             return .pause
-        case "resume control", "resume ctrl", "resume c t r l", "resume see tee arr ell",
+        case "resume control", "resume ctrl", "resume c t r l",
              "resume listening", "resume live listening", "resume live mode",
              "unpause control", "unpause ctrl", "unpause listening", "unpause":
             return .resume
-        case "mute control", "mute ctrl", "mute c t r l", "mute see tee arr ell",
+        case "mute control", "mute ctrl", "mute c t r l",
              "stop listening", "stop live listening", "stop live mode",
              "turn off live listening", "turn off live mode", "disable live mode",
              "go quiet":

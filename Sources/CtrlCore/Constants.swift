@@ -51,7 +51,7 @@ public enum STTBackendChoice: String, Codable, CaseIterable, Equatable, Sendable
     public var displayName: String {
         switch self {
         case .appleDictation: return "Apple On-Device (ANE)"
-        case .sfnx: return "sfnx Server (/v1/audio/transcriptions)"
+        case .sfnx: return "Inference Server (/v1/audio/transcriptions)"
         }
     }
 }

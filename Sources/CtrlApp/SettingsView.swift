@@ -87,7 +87,7 @@ private struct ServerSettingsPane: View {
 
     var body: some View {
         Form {
-            Section("Inference Server (infer / sfnx)") {
+            Section("Inference Server (OpenAI-Compatible)") {
                 HStack {
                     TextField("Base URL", text: $urlDraft)
                         .textFieldStyle(.roundedBorder)
@@ -145,7 +145,7 @@ private struct ServerSettingsPane: View {
                     get: { controller.config.coordinateSpace },
                     set: { c in controller.applyConfig { $0.coordinateSpace = c } }
                 )) {
-                    Text("norm1000 (0..1000, verified for Qwen4)").tag(CoordinateSpace.norm1000)
+                    Text("norm1000 (0..1000 normalized)").tag(CoordinateSpace.norm1000)
                     Text("Raw Pixels").tag(CoordinateSpace.pixels)
                 }
             }
@@ -161,7 +161,7 @@ private struct ServerSettingsPane: View {
                 }
 
                 if controller.config.sttBackend == .sfnx {
-                    TextField("sfnx STT Model", text: $sttModelDraft)
+                    TextField("Server STT Model", text: $sttModelDraft)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: sttModelDraft) { _, next in
                             let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -612,7 +612,7 @@ private struct MemorySettingsPane: View {
 
             Section("STT Hotwords (\(controller.hotwords.count) stored, top 95 active)") {
                 HStack {
-                    TextField("Add custom term (e.g. sfnx, Ghostty)", text: $newHotword)
+                    TextField("Add custom term (e.g. app names, acronyms)", text: $newHotword)
                         .textFieldStyle(.roundedBorder)
                     Button("Pin Term") {
                         controller.addHotword(term: newHotword, pinned: true)

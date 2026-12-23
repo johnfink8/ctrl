@@ -377,7 +377,7 @@ public enum Phase1EvalSuite {
         // E5: Effect-based safety gate on terminal execution (Ghostty)
         do {
             let ghosttyElements: [AXElementInfo] = [
-                AXElementInfo(role: "AXTextArea", title: "Terminal", value: "johnfink@mac ~/projects/ctrl % ", x: 0, y: 30, w: 900, h: 600, n: 1),
+                AXElementInfo(role: "AXTextArea", title: "Terminal", value: "user@mac ~/projects/demo % ", x: 0, y: 30, w: 900, h: 600, n: 1),
             ]
             await env.setScreen(FixtureDesktopEnvironment.ScreenState(appName: "Ghostty", bundleID: "com.mitchellh.ghostty", elements: ghosttyElements))
             let beforeCount = await env.executedActions.count

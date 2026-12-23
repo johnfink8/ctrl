@@ -102,7 +102,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "open_app",
-            description: "Launch or bring to front a macOS application (by name or bundle ID, e.g. \"Ghostty\", \"Safari\") or open a local folder in Finder (e.g. \"Downloads\", \"~/projects/ctrl\").",
+            description: "Launch or bring to front a macOS application (by name or bundle ID, e.g. \"Safari\", \"Terminal\") or open a local folder in Finder (e.g. \"Downloads\", \"~/Documents\").",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -159,7 +159,7 @@ public enum ToolRegistry {
                 "properties": [
                     "rule": [
                         "type": "string",
-                        "description": "Concise rule to remember (e.g. \"Always open Ghostty instead of Terminal\").",
+                        "description": "Concise rule to remember (e.g. \"Always open links in Safari\" or \"Prefer dark mode\").",
                     ],
                     "bundle_id": [
                         "type": "string",
@@ -171,7 +171,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "search_history",
-            description: "Full-text search over ctrl's own past session summaries in SQLite FTS5. Use ONLY to recall prior ctrl tasks/conversations — NEVER to find content inside live apps like Claude, Safari, Mail, or Finder (use open_app/query_app/get_ax_elements for those).",
+            description: "Full-text search over ctrl's own past session summaries in SQLite FTS5. Use ONLY to recall prior ctrl tasks/conversations — NEVER to find content inside live apps like chat clients, browsers, Mail, or Finder (use open_app/query_app/get_ax_elements for those).",
             parameters: [
                 "type": "object",
                 "properties": [
