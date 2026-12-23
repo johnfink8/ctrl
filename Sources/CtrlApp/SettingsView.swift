@@ -26,16 +26,22 @@ struct SettingsRootView: View {
     }
 
     let controller: AppController
-    @State private var selection: Pane = .server
+    @Binding var selection: Pane
 
     var body: some View {
         HStack(spacing: 0) {
             List(Pane.allCases, selection: $selection) { pane in
-                Label(pane.rawValue, systemImage: pane.icon)
-                    .tag(pane)
+                HStack {
+                    Label(pane.rawValue, systemImage: pane.icon)
+                    if pane == .safety && controller.needsRequiredPermissions {
+                        Spacer()
+                        Circle().fill(.orange).frame(width: 7, height: 7)
+                    }
+                }
+                .tag(pane)
             }
             .listStyle(.sidebar)
-            .frame(width: 195)
+            .frame(width: 205)
 
             Divider()
 
@@ -49,7 +55,7 @@ struct SettingsRootView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 700, minHeight: 520)
+        .frame(minWidth: 720, minHeight: 520)
         .onAppear {
             controller.refreshPermissionsAndDevices()
             controller.reloadMemorySnapshots()
@@ -332,49 +338,63 @@ private struct InteractionSettingsPane: View {
 private struct SafetySettingsPane: View {
     let controller: AppController
     @State private var newExcludedBundle = ""
+    @State private var pollTask: Task<Void, Never>?
 
     var body: some View {
         Form {
             Section("macOS Permissions") {
                 permissionRow(
-                    title: "Accessibility (AX + Hotkeys + Input)",
+                    title: "Accessibility",
+                    subtitle: "Required for ⌃ Control Push-to-Talk, hotkeys, and reading/clicking UI controls.",
                     granted: controller.hasAccessibility,
-                    buttonTitle: "Request / Open Settings"
-                ) {
-                    _ = AXPermission.check(prompt: true)
-                    openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-                }
+                    requestTitle: "Prompt",
+                    onRequest: {
+                        // Registers ctrl in the Accessibility list and pops macOS's native prompt.
+                        _ = AXPermission.check(prompt: true)
+                    },
+                    onOpenSettings: {
+                        openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                    }
+                )
 
                 permissionRow(
-                    title: "Screen Recording (Vision on Demand)",
-                    granted: controller.hasScreenRecording,
-                    buttonTitle: "Open Settings"
-                ) {
-                    openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-                }
-
-                permissionRow(
-                    title: "Microphone (Voice Input)",
+                    title: "Microphone",
+                    subtitle: "Required for local on-device voice commands.",
                     granted: controller.micPermission == .authorized,
-                    buttonTitle: controller.micPermission == .notDetermined ? "Request" : "Open Settings"
-                ) {
-                    if controller.micPermission == .notDetermined {
+                    requestTitle: controller.micPermission == .notDetermined ? "Grant Access" : nil,
+                    onRequest: {
                         AVCaptureDevice.requestAccess(for: .audio) { _ in
                             Task { @MainActor in controller.refreshPermissionsAndDevices() }
                         }
-                    } else {
+                    },
+                    onOpenSettings: {
                         openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
                     }
-                }
+                )
 
-                LabeledContent("Global Hotkey Tap") {
-                    Text(controller.hotkeysActive ? "Active" : (controller.hotkeysError ?? "Inactive"))
+                permissionRow(
+                    title: "Screen Recording",
+                    subtitle: "Used on demand for visual queries and screenshots (Phase 3).",
+                    granted: controller.hasScreenRecording,
+                    requestTitle: "Register & Prompt",
+                    onRequest: {
+                        // Must call CGRequestScreenCaptureAccess() so macOS adds ctrl to the Screen Recording list!
+                        _ = ScreenCapturer.requestPermission()
+                        controller.refreshPermissionsAndDevices()
+                    },
+                    onOpenSettings: {
+                        openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                    }
+                )
+
+                LabeledContent("Global Hotkey Tap (⌃ Control)") {
+                    Text(controller.hotkeysActive ? "Active" : (controller.hotkeysError ?? "Waiting for Accessibility…"))
                         .foregroundStyle(controller.hotkeysActive ? .green : .orange)
                 }
 
-                Button("Re-check Permissions") {
-                    controller.refreshPermissionsAndDevices()
-                }
+                Text("Permission status updates automatically every 1.5 s while this pane is open.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Takeover & Safety Policy") {
@@ -420,20 +440,53 @@ private struct SafetySettingsPane: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            controller.refreshPermissionsAndDevices()
+            pollTask?.cancel()
+            pollTask = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard !Task.isCancelled else { break }
+                    await MainActor.run { controller.refreshPermissionsAndDevices() }
+                }
+            }
+        }
+        .onDisappear {
+            pollTask?.cancel()
+            pollTask = nil
+        }
     }
 
     @ViewBuilder
-    private func permissionRow(title: String, granted: Bool, buttonTitle: String, action: @escaping () -> Void) -> some View {
-        HStack {
+    private func permissionRow(
+        title: String,
+        subtitle: String,
+        granted: Bool,
+        requestTitle: String?,
+        onRequest: @escaping () -> Void,
+        onOpenSettings: @escaping () -> Void
+    ) -> some View {
+        HStack(alignment: .center, spacing: 10) {
             Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                 .foregroundStyle(granted ? .green : .orange)
-            Text(title)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Spacer()
-            if !granted {
-                Button(buttonTitle, action: action)
-                    .controlSize(.small)
-            } else {
+            if granted {
                 Text("Granted").foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 6) {
+                    if let requestTitle {
+                        Button(requestTitle, action: onRequest)
+                            .controlSize(.small)
+                    }
+                    Button("System Settings", action: onOpenSettings)
+                        .controlSize(.small)
+                }
             }
         }
     }

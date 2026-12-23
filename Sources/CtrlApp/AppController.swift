@@ -43,6 +43,19 @@ final class AppController {
     var availableMicrophones: [AudioInputDevice] = []
     var inventory: SystemInventory
 
+    /// True when core permissions needed for `⌃ Control` Push-to-Talk are still missing.
+    var needsRequiredPermissions: Bool {
+        !hasAccessibility || micPermission != .authorized
+    }
+
+    /// Human-readable summary of missing required permissions for the `⌃` menu.
+    var missingRequiredPermissionsSummary: String? {
+        var missing: [String] = []
+        if !hasAccessibility { missing.append("Accessibility") }
+        if micPermission != .authorized { missing.append("Microphone") }
+        return missing.isEmpty ? nil : missing.joined(separator: " & ")
+    }
+
     // Memory & traces inspector snapshots
     var profileText: String = ""
     var appRules: [AppRuleRecord] = []

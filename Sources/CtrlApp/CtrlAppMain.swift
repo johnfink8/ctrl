@@ -11,8 +11,10 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem!
     private var statusLineItem: NSMenuItem!
+    private var setupNeededItem: NSMenuItem!
     private var liveToggleItem: NSMenuItem!
     private var settingsWindow: NSWindow?
+    private var settingsPaneState = SettingsPaneSelection()
     private var tracesWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -35,6 +37,13 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
         controller.start()
         refreshMenuState()
+
+        // If required permissions (Accessibility or Microphone) aren't granted yet, open Settings
+        // straight to Safety & Permissions so the user never has to hunt for them. Once granted,
+        // Ctrl.app launches completely invisibly in the menu bar.
+        if controller.needsRequiredPermissions {
+            openSettings(pane: .safety)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -51,6 +60,11 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         statusLineItem = NSMenuItem(title: "Connecting…", action: nil, keyEquivalent: "")
         statusLineItem.isEnabled = false
         menu.addItem(statusLineItem)
+
+        setupNeededItem = NSMenuItem(title: "Setup Required: Grant Permissions…", action: #selector(handleOpenPermissions), keyEquivalent: "")
+        setupNeededItem.target = self
+        setupNeededItem.isHidden = true
+        menu.addItem(setupNeededItem)
 
         menu.addItem(.separator())
 
@@ -98,9 +112,20 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshMenuState() {
+        controller.refreshPermissionsAndDevices()
         statusLineItem?.title = controller.serverStatusText
+        if let missing = controller.missingRequiredPermissionsSummary {
+            setupNeededItem?.title = "Setup Needed: Grant \(missing)…"
+            setupNeededItem?.isHidden = false
+        } else {
+            setupNeededItem?.isHidden = true
+        }
         liveToggleItem?.state = controller.isLiveListening ? .on : .off
         liveToggleItem?.title = controller.isLiveListening ? "Live Listening (On)" : "Toggle Live Listening"
+    }
+
+    @objc private func handleOpenPermissions() {
+        openSettings(pane: .safety)
     }
 
     @objc private func handleCommandBar() {
@@ -139,18 +164,23 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleSettings() {
+        openSettings(pane: controller.needsRequiredPermissions ? .safety : .server)
+    }
+
+    private func openSettings(pane: SettingsRootView.Pane) {
+        settingsPaneState.selection = pane
         if settingsWindow == nil {
             let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 720, height: 540),
+                contentRect: NSRect(x: 0, y: 0, width: 740, height: 540),
                 styleMask: [.titled, .closable, .resizable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
             win.title = "ctrl Settings"
-            win.minSize = NSSize(width: 680, height: 480)
+            win.minSize = NSSize(width: 700, height: 480)
             win.isReleasedWhenClosed = false
             win.center()
-            win.contentView = NSHostingView(rootView: SettingsRootView(controller: controller))
+            win.contentView = NSHostingView(rootView: SettingsHostView(controller: controller, state: settingsPaneState))
             settingsWindow = win
         }
         controller.refreshPermissionsAndDevices()
@@ -167,6 +197,21 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 extension CtrlAppDelegate: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         refreshMenuState()
+    }
+}
+
+@MainActor
+@Observable
+final class SettingsPaneSelection {
+    var selection: SettingsRootView.Pane = .server
+}
+
+private struct SettingsHostView: View {
+    let controller: AppController
+    @Bindable var state: SettingsPaneSelection
+
+    var body: some View {
+        SettingsRootView(controller: controller, selection: $state.selection)
     }
 }
 

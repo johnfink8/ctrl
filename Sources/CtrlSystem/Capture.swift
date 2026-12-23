@@ -67,6 +67,13 @@ public final class ScreenCapturer: @unchecked Sendable {
         CGPreflightScreenCaptureAccess()
     }
 
+    /// Registers `ctrl` in System Settings > Screen & System Audio Recording and shows the
+    /// native macOS permission prompt if not yet decided.
+    @discardableResult
+    public static func requestPermission() -> Bool {
+        CGRequestScreenCaptureAccess()
+    }
+
     public func capture(
         scope: CaptureScope = .frontmostWindow,
         maxEdge: Int = 1280,
