@@ -22,8 +22,12 @@ public struct DesktopObservation: Sendable {
     public var elements: [AXElementInfo]
     public var truncated: Bool
     public var appRules: [String]
-    /// Slugs of indexed skills matching the frontmost app's bundle ID that have not yet been read in this thread.
+    /// Slugs of indexed skills matching the frontmost app's bundle ID that have not yet been read (or changed on disk).
     public var matchingSkills: [String]
+    /// Slugs of pending skill drafts awaiting user approval (`~/.ctrl/skills/.pending/`).
+    public var pendingSkills: [String]
+    /// Notices about previously loaded skills that changed or were deleted on disk mid-session.
+    public var skillNotices: [String]
     public var timestamp: Date
 
     public init(
@@ -36,6 +40,8 @@ public struct DesktopObservation: Sendable {
         truncated: Bool = false,
         appRules: [String] = [],
         matchingSkills: [String] = [],
+        pendingSkills: [String] = [],
+        skillNotices: [String] = [],
         timestamp: Date = Date()
     ) {
         self.appName = appName
@@ -47,6 +53,8 @@ public struct DesktopObservation: Sendable {
         self.truncated = truncated
         self.appRules = appRules
         self.matchingSkills = matchingSkills
+        self.pendingSkills = pendingSkills
+        self.skillNotices = skillNotices
         self.timestamp = timestamp
     }
 }
@@ -80,6 +88,7 @@ public struct ThreadSession: Sendable {
         systemPrompt: String,
         profileText: String = "",
         inventory: SystemInventory? = nil,
+        inlinePreferences: [SkillDocument] = [],
         skillsIndex: [SkillMetadata] = [],
         globalRules: [String] = [],
         ttsEnabled: Bool = true
@@ -94,6 +103,10 @@ public struct ThreadSession: Sendable {
         }
         if let inventory {
             zone1Parts.append("## System\n\(inventory.formattedPromptBlock())")
+        }
+        let inlinePrefsBlock = SkillStore.formatZone1InlinePreferences(inlinePreferences)
+        if !inlinePrefsBlock.isEmpty {
+            zone1Parts.append(inlinePrefsBlock)
         }
         let skillsBlock = SkillStore.formatZone1Index(skillsIndex)
         if !skillsBlock.isEmpty {
@@ -246,7 +259,15 @@ public struct ThreadSession: Sendable {
             if !obs.matchingSkills.isEmpty {
                 header += " | Matching skill: \(obs.matchingSkills.joined(separator: ", "))"
             }
+            if !obs.pendingSkills.isEmpty {
+                header += " | Pending skill approval: \(obs.pendingSkills.joined(separator: ", "))"
+            }
             sections.append(header)
+
+            if !obs.skillNotices.isEmpty {
+                let noticeLines = obs.skillNotices.map { "- \($0)" }.joined(separator: "\n")
+                sections.append("<skill_updates>\n\(noticeLines)\n</skill_updates>")
+            }
 
             let cleanAppRules = obs.appRules.map(Self.sanitizeRule).filter { !$0.isEmpty }
             if !cleanAppRules.isEmpty {

@@ -271,7 +271,16 @@ public struct ToolArguments: Equatable, Sendable {
             return out
         case .string(let single):
             let trimmed = single.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? [] : [trimmed]
+            guard !trimmed.isEmpty else { return [] }
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]"),
+               let data = trimmed.data(using: .utf8),
+               let parsed = try? JSONDecoder().decode([String].self, from: data) {
+                return parsed
+            }
+            if trimmed.contains(",") {
+                return trimmed.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            }
+            return [trimmed]
         default:
             throw ToolArgError.invalidType(field: key, expected: "array of strings", got: v)
         }

@@ -741,9 +741,57 @@ private struct MemorySettingsPane: View {
                 }
             }
 
+            if !controller.pendingSkills.isEmpty {
+                Section("Pending Skill Approvals (\(controller.pendingSkills.count))") {
+                    Text("Drafted after reading screen/app content — review before activating (or say \"save it\" / \"discard\" hands-free).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(controller.pendingSkills, id: \.document.metadata.name) { pending in
+                        let meta = pending.document.metadata
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(meta.name)
+                                        .font(.system(.body, design: .monospaced).weight(.medium))
+                                    Text("pending")
+                                        .font(.caption2)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.orange.opacity(0.2), in: Capsule())
+                                    if !meta.bundleIDs.isEmpty {
+                                        Text(meta.bundleIDs.joined(separator: ", "))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Text(meta.description)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                controller.openSkillFile(meta)
+                            } label: {
+                                Image(systemName: "doc.text")
+                            }
+                            .buttonStyle(.plain)
+                            .help("Inspect pending markdown draft")
+                            Button("Approve") {
+                                controller.approvePendingSkill(name: meta.name)
+                            }
+                            .controlSize(.small)
+                            Button("Discard", role: .destructive) {
+                                controller.rejectPendingSkill(name: meta.name)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
             Section("Skills (~/.ctrl/skills/ — \(controller.skills.count) indexed)") {
                 HStack {
-                    Text("Only names & descriptions load into Zone 1; full bodies load on demand. Ask ctrl to \"learn <App>\" to author a playbook.")
+                    Text("Preference skills load directly into Zone 1; app & workflow skills load on demand. Start a New Thread to refresh cached Zone 1 after editing.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -751,6 +799,10 @@ private struct MemorySettingsPane: View {
                         .controlSize(.small)
                     Button("Open Folder") { controller.openSkillsFolder() }
                         .controlSize(.small)
+                    Button("Apply to New Thread") {
+                        Task { await controller.resetThreadAndWarmUp() }
+                    }
+                    .controlSize(.small)
                 }
 
                 if !controller.skillDiagnostics.isEmpty {
@@ -804,7 +856,37 @@ private struct MemorySettingsPane: View {
                             Image(systemName: "trash")
                         }
                         .buttonStyle(.plain)
-                        .help("Delete skill (backs up to .history/)")
+                        .help("Delete skill (backs up to .history/\(skill.name)/)")
+                    }
+                }
+            }
+
+            if !controller.legacyAppRules.isEmpty {
+                Section("Unmigrated Legacy SQLite Rules (\(controller.legacyAppRules.count))") {
+                    HStack {
+                        Text("These older rules could not be migrated automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Retry Migration") { controller.retryLegacyMigration() }
+                            .controlSize(.small)
+                    }
+                    ForEach(controller.legacyAppRules, id: \.id) { rule in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rule.ruleText)
+                                Text(rule.bundleID ?? "Global")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                controller.deleteLegacyRule(id: rule.id)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
             }

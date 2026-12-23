@@ -943,6 +943,25 @@ public struct CompactionResult: Equatable, Sendable {
     public var episodicEntriesInserted: Int
     public var hotwordsLearned: Int
     public var skillsUpdated: Int
+    public var failedSkillUpdates: [String]
+
+    public init(
+        oldThreadID: String,
+        newThreadID: String,
+        threadSummary: String,
+        episodicEntriesInserted: Int,
+        hotwordsLearned: Int,
+        skillsUpdated: Int,
+        failedSkillUpdates: [String] = []
+    ) {
+        self.oldThreadID = oldThreadID
+        self.newThreadID = newThreadID
+        self.threadSummary = threadSummary
+        self.episodicEntriesInserted = episodicEntriesInserted
+        self.hotwordsLearned = hotwordsLearned
+        self.skillsUpdated = skillsUpdated
+        self.failedSkillUpdates = failedSkillUpdates
+    }
 }
 
 public struct AgentLimits: Sendable {
@@ -986,8 +1005,15 @@ public actor TurnCoordinator {
     private let systemPrompt: String
     private let compactionPrompt: String?
     private let inventory: SystemInventory?
+    /// All indexed skills captured at thread start (kept for fallback if disk is empty).
     private var skillsIndexSnapshot: [SkillMetadata] = []
-    private var loadedSkillsInThread: Set<String> = []
+    /// Maps loaded skill slug -> SHA-256 content fingerprint at the time it entered Zone 1/2
+    /// so mid-session edits or deletes on disk are surfaced immediately in Zone 3 (#13).
+    private var loadedSkillFingerprints: [String: String] = [:]
+    /// Bundle IDs observed in this thread so compaction knows which app skills to include for consolidation (#9).
+    private var touchedBundleIDsInThread: Set<String> = []
+    /// True once ANY untrusted screen/AX/browser/mail/clipboard content entered this thread (#1).
+    private var threadObservedUntrustedContent: Bool = false
 
     // Explicit FIFO turn serialization (Swift actors are reentrant across `await`!).
     private var turnInProgress = false
@@ -1030,16 +1056,22 @@ public actor TurnCoordinator {
         // Fail loudly on database read errors instead of silently treating a broken DB as "no rules".
         let profile = try store.loadProfile()
         let globalRules = try store.listAppRules(globalOnly: true).map(\.ruleText)
-        let scan = skillStore.listIndex()
-        for diag in scan.diagnostics {
+        let zone1Skills = skillStore.loadZone1Context()
+        for diag in zone1Skills.diagnostics {
             CtrlLogger.shared.warn("skills", diag)
         }
-        self.skillsIndexSnapshot = scan.skills
+        self.skillsIndexSnapshot = zone1Skills.allSkills
+        var initialFingerprints: [String: String] = [:]
+        for pref in zone1Skills.inlinePreferences {
+            initialFingerprints[pref.metadata.name] = pref.metadata.fingerprint
+        }
+        self.loadedSkillFingerprints = initialFingerprints
         let session = ThreadSession(
             systemPrompt: systemPrompt,
             profileText: profile,
             inventory: inventory,
-            skillsIndex: scan.skills,
+            inlinePreferences: zone1Skills.inlinePreferences,
+            skillsIndex: zone1Skills.indexedSkills,
             globalRules: globalRules,
             ttsEnabled: config.ttsEnabled
         )
@@ -1095,17 +1127,24 @@ public actor TurnCoordinator {
         _ = try store.indexThreadIfNeeded(threadID: previousThreadID)
         let profile = try store.loadProfile()
         let globalRules = try store.listAppRules(globalOnly: true).map(\.ruleText)
-        let scan = skillStore.listIndex()
-        for diag in scan.diagnostics {
+        let zone1Skills = skillStore.loadZone1Context()
+        for diag in zone1Skills.diagnostics {
             CtrlLogger.shared.warn("skills", diag)
         }
-        self.skillsIndexSnapshot = scan.skills
-        self.loadedSkillsInThread.removeAll()
+        self.skillsIndexSnapshot = zone1Skills.allSkills
+        var initialFingerprints: [String: String] = [:]
+        for pref in zone1Skills.inlinePreferences {
+            initialFingerprints[pref.metadata.name] = pref.metadata.fingerprint
+        }
+        self.loadedSkillFingerprints = initialFingerprints
+        self.touchedBundleIDsInThread.removeAll()
+        self.threadObservedUntrustedContent = false
         let session = ThreadSession(
             systemPrompt: systemPrompt,
             profileText: profile,
             inventory: inventory,
-            skillsIndex: scan.skills,
+            inlinePreferences: zone1Skills.inlinePreferences,
+            skillsIndex: zone1Skills.indexedSkills,
             globalRules: globalRules,
             ttsEnabled: config.ttsEnabled
         )
@@ -1116,27 +1155,29 @@ public actor TurnCoordinator {
         try store.ensureThread(id: session.id)
     }
 
-    private struct CompactionPayload: Decodable {
-        struct EpisodicEntry: Decodable {
+    private struct CompactionPayload {
+        struct EpisodicEntry {
             let summary: String
-            let apps: [String]?
-            let tags: [String]?
+            let apps: [String]
+            let tags: [String]
         }
-        struct LearnedHotword: Decodable {
+        struct LearnedHotword {
             let term: String
             let heard_as: String?
         }
-        struct SkillUpdate: Decodable {
+        struct SkillUpdate {
             let name: String
             let description: String?
             let category: String?
-            let bundle_ids: [String]?
+            let bundle_ids: [String]
+            let content: String?
             let notes: [String]
         }
         let thread_summary: String
-        let episodic_entries: [EpisodicEntry]?
-        let learned_hotwords: [LearnedHotword]?
-        let skill_updates: [SkillUpdate]?
+        let episodic_entries: [EpisodicEntry]
+        let learned_hotwords: [LearnedHotword]
+        let skill_updates: [SkillUpdate]
+        let skippedUpdateWarnings: [String]
     }
 
     /// Phase 4 in-thread tail compaction and reflection:
@@ -1158,12 +1199,19 @@ public actor TurnCoordinator {
     ) async throws -> CompactionResult? {
         guard userTurnsInThread > 0 else { return nil }
 
-        let promptText: String
+        let basePromptText: String
         if let explicit = reflectionPrompt ?? compactionPrompt {
-            promptText = explicit
+            basePromptText = explicit
         } else {
-            promptText = try PromptLoader.load("compact_and_reflect.md")
+            basePromptText = try PromptLoader.load("compact_and_reflect.md")
         }
+
+        // #9: Provide current skill text for preference skills & skills touched in this thread so
+        // compaction consolidates cleanly into full `"content"` replacements instead of blindly appending.
+        let consolidationContext = buildCompactionSkillsContext()
+        let promptText = consolidationContext.isEmpty
+            ? basePromptText
+            : "\(consolidationContext)\n\n\(basePromptText)"
 
         // #18: Keep the exact same `tools` list as normal turns so `sfnx` reuses 95%+ of the cached Zone 0 + Zone 2 prefix!
         // #17: Raise compaction cap to 2048 tokens and explicitly handle `finish_reason == "length"` or stray tool calls with a retry.
@@ -1198,17 +1246,20 @@ public actor TurnCoordinator {
         }
 
         let payload = try Self.decodeCompactionPayload(resp.content)
+        for warning in payload.skippedUpdateWarnings {
+            CtrlLogger.shared.warn("compaction", warning)
+        }
         let oldThreadID = thread.id
         let now = Date().timeIntervalSince1970
 
-        var entries: [HistoryEntryRecord] = (payload.episodic_entries ?? []).compactMap { item in
+        var entries: [HistoryEntryRecord] = payload.episodic_entries.compactMap { item in
             let summary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !summary.isEmpty else { return nil }
-            let apps = (item.apps ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: ", ")
-            let tags = (item.tags ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: ", ")
+            let apps = item.apps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: ", ")
+            let tags = item.tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: ", ")
             return HistoryEntryRecord(summary: summary, apps: apps, tags: tags, threadID: oldThreadID, createdAt: now)
         }
-        let cleanSummary = payload.thread_summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleanSummary = payload.thread_summary.trimmingCharacters(in: .whitespacesAndNewlines)
         if entries.isEmpty && !cleanSummary.isEmpty {
             entries.append(HistoryEntryRecord(summary: cleanSummary, apps: "", tags: "session", threadID: oldThreadID, createdAt: now))
         }
@@ -1220,78 +1271,129 @@ public actor TurnCoordinator {
         for diag in currentScan.diagnostics {
             CtrlLogger.shared.warn("skills", diag)
         }
+        let existingByName = Dictionary(uniqueKeysWithValues: currentScan.skills.map { ($0.name, $0) })
 
-        // Pre-validate candidate skill updates and compute the anticipated Zone 1 index before warming,
-        // so cancellation mid-flight leaves both disk and SQLite 100% untouched.
+        // #4: Normalize names (auto-slugify), clamp/default descriptions, filter bad bundle IDs leniently,
+        // and apply updates BEFORE building/warming `newSession`? Wait: keep cancellation-safe by
+        // validating first, committing on disk only if not cancelled, then building `newSession` from
+        // the REAL on-disk `skillStore.loadZone1Context()` so a failed write can NEVER create a ghost Zone 1 entry!
         struct PreparedSkillUpdate {
             let name: String
             let description: String
             let category: SkillCategory?
             let bundleIDs: [String]
+            let content: String?
             let notes: [String]
         }
         var preparedUpdates: [PreparedSkillUpdate] = []
-        var previewSkillsByName = Dictionary(uniqueKeysWithValues: currentScan.skills.map { ($0.name, $0) })
-        for upd in payload.skill_updates ?? [] {
+        var failedSkillUpdates: [String] = payload.skippedUpdateWarnings
+
+        for upd in payload.skill_updates {
+            let trimmedContent = upd.content?.trimmingCharacters(in: .whitespacesAndNewlines)
             let notes = upd.notes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            guard !notes.isEmpty else { continue }
-            let slug: String
-            do {
-                slug = try SkillStore.validateSlug(upd.name)
-            } catch {
-                CtrlLogger.shared.warn("compaction", "Skipping invalid skill_update name '\(upd.name)': \(error)")
+            guard (trimmedContent?.isEmpty == false) || !notes.isEmpty else { continue }
+
+            // #4: Auto-slugify names like "Slack" or "user_preferences" instead of dropping the note!
+            let slug = SkillStore.slugify(upd.name)
+
+            // Validate bundle_ids leniently (drop only invalid entries with a warning instead of losing the note).
+            var validBundles: [String] = []
+            for rawBid in upd.bundle_ids {
+                if let parsed = try? SkillStore.parseAndValidateBundleIDs([rawBid]) {
+                    validBundles.append(contentsOf: parsed)
+                } else {
+                    CtrlLogger.shared.warn("compaction", "Ignoring invalid bundle_id '\(rawBid)' on skill_update '\(slug)'.")
+                }
+            }
+            if let excluded = validBundles.first(where: { SafetyGate.isExcluded(bundleID: $0, appName: nil, excludedBundleIDs: config.excludedBundleIDs) }) {
+                let msg = "Skipped skill_update '\(slug)' targeting Excluded App '\(excluded)'."
+                CtrlLogger.shared.warn("compaction", msg)
+                failedSkillUpdates.append(msg)
                 continue
             }
-            let rawBundles = (upd.bundle_ids ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            if let excluded = rawBundles.first(where: { SafetyGate.isExcluded(bundleID: $0, appName: nil, excludedBundleIDs: config.excludedBundleIDs) }) {
-                CtrlLogger.shared.warn("compaction", "Skipping skill_update '\(slug)' targeting Excluded App '\(excluded)'.")
-                continue
-            }
+
             let parsedCategory = upd.category.flatMap { SkillCategory(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
-            let fallbackDesc = previewSkillsByName[slug]?.description
-                ?? upd.description?.trimmingCharacters(in: .whitespacesAndNewlines)
-                ?? "Learned notes for \(slug)."
-            let validDesc: String
-            do {
-                validDesc = try SkillStore.validateDescription(fallbackDesc)
-            } catch {
-                CtrlLogger.shared.warn("compaction", "Skipping skill_update '\(slug)' with invalid description: \(error)")
-                continue
-            }
+            // #4: Clamp or default descriptions cleanly so an empty/overlong description never discards a learned note.
+            let validDesc = SkillStore.clampDescription(
+                existingByName[slug]?.description ?? upd.description,
+                fallback: "Learned notes for \(slug)."
+            )
+
             preparedUpdates.append(PreparedSkillUpdate(
                 name: slug,
                 description: validDesc,
                 category: parsedCategory,
-                bundleIDs: rawBundles,
+                bundleIDs: Array(Set(validBundles)).sorted(),
+                content: (trimmedContent?.isEmpty == false) ? trimmedContent : nil,
                 notes: notes
             ))
-            if let existing = previewSkillsByName[slug] {
-                var merged = existing
-                let combined = Array(Set(existing.bundleIDs + rawBundles)).sorted()
-                merged.bundleIDs = combined
-                previewSkillsByName[slug] = merged
-            } else {
-                previewSkillsByName[slug] = SkillMetadata(
-                    name: slug,
-                    description: validDesc,
-                    category: parsedCategory ?? (!rawBundles.isEmpty ? .app : .preference),
-                    bundleIDs: rawBundles
-                )
+        }
+
+        try Task.checkCancellation()
+
+        var learnedHotwords = 0
+        var updatedSkills = 0
+        var unappliedNotesForSummary: [String] = []
+
+        if !isDryRun {
+            for upd in preparedUpdates {
+                do {
+                    if let fullContent = upd.content {
+                        let existing = existingByName[upd.name]
+                        let mergedBundles: [String]? = upd.bundleIDs.isEmpty
+                            ? nil
+                            : Array(Set((existing?.bundleIDs ?? []) + upd.bundleIDs)).sorted()
+                        _ = try skillStore.writeSkill(
+                            name: upd.name,
+                            description: upd.description,
+                            category: upd.category ?? existing?.category,
+                            bundleIDs: mergedBundles,
+                            body: fullContent,
+                            excludedBundleIDs: config.excludedBundleIDs
+                        )
+                        updatedSkills += 1
+                    } else if try skillStore.mergeCompactionNotes(
+                        name: upd.name,
+                        description: upd.description,
+                        category: upd.category,
+                        bundleIDs: upd.bundleIDs,
+                        notes: upd.notes,
+                        excludedBundleIDs: config.excludedBundleIDs
+                    ) != nil {
+                        updatedSkills += 1
+                    }
+                } catch {
+                    let notePreview = upd.notes.isEmpty ? String((upd.content ?? "").prefix(160)) : upd.notes.joined(separator: "; ")
+                    let msg = "Could not save skill '\(upd.name)': \(error) (notes: \(notePreview))"
+                    CtrlLogger.shared.warn("compaction", msg)
+                    failedSkillUpdates.append(msg)
+                    unappliedNotesForSummary.append("[\(upd.name)] \(notePreview)")
+                }
             }
         }
 
-        let previewIndex = previewSkillsByName.values.sorted { $0.name < $1.name }
+        // #4: Carry any failed skill notes into the new thread's continuity summary so nothing you taught ctrl is lost!
+        if !unappliedNotesForSummary.isEmpty {
+            let carry = "Unapplied skill notes (file full or unparseable — please trim/review):\n"
+                + unappliedNotesForSummary.map { "- \($0)" }.joined(separator: "\n")
+            cleanSummary = cleanSummary.isEmpty ? carry : "\(cleanSummary)\n\n\(carry)"
+        }
+
+        // #4: Build `newSession` from the REAL post-write on-disk Zone 1 context (never a stale/ghost preview!).
+        let refreshedZone1 = skillStore.loadZone1Context()
+        for diag in refreshedZone1.diagnostics {
+            CtrlLogger.shared.warn("skills", diag)
+        }
         var newSession = ThreadSession(
             systemPrompt: systemPrompt,
             profileText: profile,
             inventory: inventory,
-            skillsIndex: isDryRun ? currentScan.skills : previewIndex,
+            inlinePreferences: refreshedZone1.inlinePreferences,
+            skillsIndex: refreshedZone1.indexedSkills,
             globalRules: globalRules,
             ttsEnabled: config.ttsEnabled
         )
 
-        // Run optional warm-up BEFORE committing to SQLite/skills or swapping `thread`, so cancellation
-        // mid-flight leaves disk, SQLite, and the live thread's KV cache 100% untouched.
         if warmNewThread {
             let seedMessages = newSession.fullMessages + [
                 .userText(
@@ -1321,8 +1423,6 @@ public actor TurnCoordinator {
             newSession.appendCompactionSeed(summary: cleanSummary, replyText: newSession.silentSeedReply)
         }
 
-        var learnedHotwords = 0
-        var updatedSkills = 0
         if !isDryRun {
             try store.replaceHistoryForThread(
                 threadID: oldThreadID,
@@ -1331,34 +1431,23 @@ public actor TurnCoordinator {
                 summarySource: "reflected",
                 indexedTraceCount: userTurnsInThread
             )
-            for hw in payload.learned_hotwords ?? [] {
+            for hw in payload.learned_hotwords {
                 let term = hw.term.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !term.isEmpty else { continue }
                 try store.upsertHotword(term: term, source: "learned_stt", pinned: false)
                 learnedHotwords += 1
             }
-            for upd in preparedUpdates {
-                do {
-                    if try skillStore.mergeCompactionNotes(
-                        name: upd.name,
-                        description: upd.description,
-                        category: upd.category,
-                        bundleIDs: upd.bundleIDs,
-                        notes: upd.notes,
-                        excludedBundleIDs: config.excludedBundleIDs
-                    ) != nil {
-                        updatedSkills += 1
-                    }
-                } catch {
-                    CtrlLogger.shared.warn("compaction", "Failed to merge skill_update '\(upd.name)': \(error)")
-                }
-            }
             try store.ensureThread(id: newSession.id)
         }
 
-        let refreshedScan = skillStore.listIndex()
-        self.skillsIndexSnapshot = refreshedScan.skills
-        self.loadedSkillsInThread.removeAll()
+        self.skillsIndexSnapshot = refreshedZone1.allSkills
+        var newFingerprints: [String: String] = [:]
+        for pref in refreshedZone1.inlinePreferences {
+            newFingerprints[pref.metadata.name] = pref.metadata.fingerprint
+        }
+        self.loadedSkillFingerprints = newFingerprints
+        self.touchedBundleIDsInThread.removeAll()
+        self.threadObservedUntrustedContent = false
         self.thread = newSession
         self.activeShotsByHash.removeAll()
         self.userTurnsInThread = 0
@@ -1369,10 +1458,38 @@ public actor TurnCoordinator {
             threadSummary: cleanSummary,
             episodicEntriesInserted: entries.count,
             hotwordsLearned: learnedHotwords,
-            skillsUpdated: updatedSkills
+            skillsUpdated: updatedSkills,
+            failedSkillUpdates: failedSkillUpdates
         )
     }
 
+    /// #9: Builds a bounded snapshot of existing relevant skills (preference skills + app skills touched
+    /// in this thread) so compaction can return consolidated full `"content"` replacements.
+    private func buildCompactionSkillsContext() -> String {
+        let scan = skillStore.listIndex()
+        let relevant = scan.skills.filter { meta in
+            if meta.category == .preference { return true }
+            if loadedSkillFingerprints[meta.name] != nil { return true }
+            return meta.bundleIDs.contains { bid in
+                touchedBundleIDsInThread.contains(bid.lowercased())
+            }
+        }
+        guard !relevant.isEmpty else { return "" }
+        var blocks: [String] = []
+        var totalChars = 0
+        for meta in relevant {
+            guard let res = try? skillStore.readSkillBounded(name: meta.name, maxChars: 2400) else { continue }
+            let block = "### \(meta.name) (\(meta.category.rawValue), bundles: \(meta.bundleIDs.joined(separator: ", ")))\n\(res.document.body)"
+            if totalChars + block.count > 6000 { break }
+            totalChars += block.count
+            blocks.append(block)
+        }
+        guard !blocks.isEmpty else { return "" }
+        return "<existing_skills_for_consolidation>\n\(blocks.joined(separator: "\n\n"))\n</existing_skills_for_consolidation>"
+    }
+
+    /// #7: Lenient per-entry decoding for compaction JSON so one malformed `skill_updates` entry
+    /// (e.g. `"notes": "single string"` or missing field) never aborts the entire compaction!
     private static func decodeCompactionPayload(_ rawContent: String) throws -> CompactionPayload {
         var trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("```") {
@@ -1388,10 +1505,100 @@ public actor TurnCoordinator {
         guard let data = trimmed.data(using: .utf8), !data.isEmpty else {
             throw CompactionError.invalidJSON("empty reflection response")
         }
+        let rootVal: JSONValue
         do {
-            return try JSONDecoder().decode(CompactionPayload.self, from: data)
+            rootVal = try JSONDecoder().decode(JSONValue.self, from: data)
         } catch {
             throw CompactionError.invalidJSON("\(error)")
+        }
+        guard case .object(let root) = rootVal else {
+            throw CompactionError.invalidJSON("top-level reflection value must be a JSON object")
+        }
+        guard let summary = root["thread_summary"]?.stringValue else {
+            throw CompactionError.invalidJSON("missing required 'thread_summary' string")
+        }
+
+        var episodic: [CompactionPayload.EpisodicEntry] = []
+        if case .array(let arr) = root["episodic_entries"] {
+            for item in arr {
+                guard case .object(let obj) = item, let s = obj["summary"]?.coercedString else { continue }
+                let apps = Self.coerceStringList(obj["apps"])
+                let tags = Self.coerceStringList(obj["tags"])
+                episodic.append(.init(summary: s, apps: apps, tags: tags))
+            }
+        }
+
+        var hotwords: [CompactionPayload.LearnedHotword] = []
+        if case .array(let arr) = root["learned_hotwords"] {
+            for item in arr {
+                if case .object(let obj) = item, let term = obj["term"]?.coercedString {
+                    hotwords.append(.init(term: term, heard_as: obj["heard_as"]?.coercedString))
+                } else if let term = item.coercedString {
+                    hotwords.append(.init(term: term, heard_as: nil))
+                }
+            }
+        }
+
+        var skillUpdates: [CompactionPayload.SkillUpdate] = []
+        var skippedWarnings: [String] = []
+        if let rawUpdates = root["skill_updates"], rawUpdates != .null {
+            let items: [JSONValue]
+            switch rawUpdates {
+            case .array(let a): items = a
+            case .object: items = [rawUpdates]
+            default:
+                items = []
+                skippedWarnings.append("Ignored non-array skill_updates value in compaction reflection.")
+            }
+            for (idx, item) in items.enumerated() {
+                guard case .object(let obj) = item else {
+                    skippedWarnings.append("Skipped non-object skill_updates[\(idx)].")
+                    continue
+                }
+                guard let name = obj["name"]?.coercedString?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !name.isEmpty else {
+                    skippedWarnings.append("Skipped skill_updates[\(idx)] with missing 'name'.")
+                    continue
+                }
+                let desc = obj["description"]?.coercedString
+                let cat = obj["category"]?.coercedString
+                let bundles = Self.coerceStringList(obj["bundle_ids"])
+                let content = obj["content"]?.coercedString
+                let notes = Self.coerceStringList(obj["notes"])
+                if (content?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) && notes.isEmpty {
+                    skippedWarnings.append("Skipped skill_updates[\(idx)] ('\(name)') with neither 'content' nor 'notes'.")
+                    continue
+                }
+                skillUpdates.append(.init(
+                    name: name,
+                    description: desc,
+                    category: cat,
+                    bundle_ids: bundles,
+                    content: content,
+                    notes: notes
+                ))
+            }
+        }
+
+        return CompactionPayload(
+            thread_summary: summary,
+            episodic_entries: episodic,
+            learned_hotwords: hotwords,
+            skill_updates: skillUpdates,
+            skippedUpdateWarnings: skippedWarnings
+        )
+    }
+
+    private static func coerceStringList(_ value: JSONValue?) -> [String] {
+        guard let value, value != .null else { return [] }
+        switch value {
+        case .array(let items):
+            return items.compactMap { $0.coercedString?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        case .string(let single):
+            let t = single.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? [] : [t]
+        default:
+            return []
         }
     }
 
@@ -1574,21 +1781,55 @@ public actor TurnCoordinator {
             appName: initialFront?.name,
             excludedBundleIDs: config.excludedBundleIDs
         )
+        // #13: Re-scan live skills on disk (<1 ms) to detect mid-session edits or deletions of loaded skills,
+        // and check pending approval drafts (#1).
+        let liveSkillScan = skillStore.listIndex()
+        let liveSkillsByName = Dictionary(uniqueKeysWithValues: liveSkillScan.skills.map { ($0.name, $0) })
+        let pendingSkillNames = skillStore.listPendingSkills().map(\.document.metadata.name)
+        var skillNotices: [String] = []
+        var deletedLoadedSlugs: [String] = []
+        var changedLoadedSlugs = Set<String>()
+        for (slug, loadedFP) in loadedSkillFingerprints.sorted(by: { $0.key < $1.key }) {
+            guard let current = liveSkillsByName[slug] else {
+                skillNotices.append("Skill '\(slug)' was deleted on disk — stop following its earlier instructions.")
+                deletedLoadedSlugs.append(slug)
+                continue
+            }
+            if !loadedFP.isEmpty && current.fingerprint != loadedFP {
+                changedLoadedSlugs.insert(slug)
+                skillNotices.append("Skill '\(slug)' was edited on disk — call skill(action=\"read\", name=\"\(slug)\") before relying on it.")
+            }
+        }
+
         var axContext: CapturedAXContext? = nil
-        let initialMatchingSkills = SkillStore
-            .matchingSkills(forBundleID: initialFront?.bundleID, in: skillsIndexSnapshot)
-            .map(\.name)
-            .filter { !loadedSkillsInThread.contains($0) }
+        let activeSkillPool = liveSkillScan.skills
+        func computeMatchingSkills(for bundleID: String?) -> [String] {
+            SkillStore.matchingSkills(forBundleID: bundleID, in: activeSkillPool)
+                .map(\.name)
+                .filter { slug in
+                    // Re-hint if never loaded OR if edited on disk since last read (#13).
+                    loadedSkillFingerprints[slug] == nil || changedLoadedSlugs.contains(slug)
+                }
+        }
+
+        if let bid = initialFront?.bundleID, !bid.isEmpty {
+            touchedBundleIDsInThread.insert(bid.lowercased())
+        }
         var observation = DesktopObservation(
             appName: initialFront?.name,
             bundleID: initialFront?.bundleID,
             pid: initialFront?.pid,
             runningApps: runningApps,
-            matchingSkills: initialMatchingSkills
+            matchingSkills: computeMatchingSkills(for: initialFront?.bundleID),
+            pendingSkills: pendingSkillNames,
+            skillNotices: skillNotices
         )
         if captureAX && !initialFrontExcluded {
             axContext = await environment.captureFrontmostAX(limit: ElementOrdering.defaultLimit)
             if let ax = axContext {
+                if let bid = ax.bundleID, !bid.isEmpty {
+                    touchedBundleIDsInThread.insert(bid.lowercased())
+                }
                 let appRules: [String]
                 if let bid = ax.bundleID {
                     do {
@@ -1600,10 +1841,6 @@ public actor TurnCoordinator {
                 } else {
                     appRules = []
                 }
-                let matched = SkillStore
-                    .matchingSkills(forBundleID: ax.bundleID ?? initialFront?.bundleID, in: skillsIndexSnapshot)
-                    .map(\.name)
-                    .filter { !loadedSkillsInThread.contains($0) }
                 observation = DesktopObservation(
                     appName: ax.appName,
                     bundleID: ax.bundleID,
@@ -1613,7 +1850,9 @@ public actor TurnCoordinator {
                     elements: ax.elements,
                     truncated: ax.truncated,
                     appRules: appRules,
-                    matchingSkills: matched
+                    matchingSkills: computeMatchingSkills(for: ax.bundleID ?? initialFront?.bundleID),
+                    pendingSkills: pendingSkillNames,
+                    skillNotices: skillNotices
                 )
             }
         }
@@ -1689,7 +1928,18 @@ public actor TurnCoordinator {
         let threadBeforeTurn = thread
         let userTurnsBeforeTurn = userTurnsInThread
         let activeShotsBeforeTurn = activeShotsByHash
-        let loadedSkillsBeforeTurn = loadedSkillsInThread
+        let loadedFingerprintsBeforeTurn = loadedSkillFingerprints
+        let observedUntrustedBeforeTurn = threadObservedUntrustedContent
+
+        // Apply deletion/stale-fingerprint state updates for this turn (rolled back if `.ignored`).
+        for slug in deletedLoadedSlugs {
+            loadedSkillFingerprints.removeValue(forKey: slug)
+        }
+        // #1: Mark untrusted content observed if this turn captured AX elements or an auto-screenshot.
+        if (axContext != nil && !(axContext?.elements.isEmpty ?? true)) || initialScreenshot != nil {
+            threadObservedUntrustedContent = true
+        }
+        var stagedPendingInThisTurn = Set<String>()
 
         let userMsg = thread.appendUserTurn(
             userText: userText,
@@ -1855,7 +2105,8 @@ public actor TurnCoordinator {
                         self.thread = threadBeforeTurn
                         self.userTurnsInThread = userTurnsBeforeTurn
                         self.activeShotsByHash = activeShotsBeforeTurn
-                        self.loadedSkillsInThread = loadedSkillsBeforeTurn
+                        self.loadedSkillFingerprints = loadedFingerprintsBeforeTurn
+                        self.threadObservedUntrustedContent = observedUntrustedBeforeTurn
                         return finishTurn(
                             traceID: traceID, status: .ignored, userText: userText, frontApp: initialFront?.name,
                             answer: "", speakText: "", printText: "",
@@ -2132,8 +2383,15 @@ public actor TurnCoordinator {
                 }
 
                 // Dispatch tool execution — all errors become structured JSON ToolResults!
-                let dispatched = await dispatchTool(call)
+                let dispatched = await dispatchTool(
+                    call,
+                    currentUserText: userText,
+                    stagedPendingInThisTurn: &stagedPendingInThisTurn
+                )
                 if !dispatched.ok { lastStepHadFailure = true }
+                if dispatched.readUntrustedScreen {
+                    threadObservedUntrustedContent = true
+                }
                 if let clip = dispatched.clipboardRead {
                     recentClipboardText = clip
                     recentSensitiveRead = true
@@ -2263,6 +2521,7 @@ public actor TurnCoordinator {
         var detail: String
         var json: String
         var readSensitive: Bool = false
+        var readUntrustedScreen: Bool = false
         var observedURLs: Set<String> = []
         var clipboardRead: String? = nil
         var redactDiskPersistence: Bool = false
@@ -2322,7 +2581,11 @@ public actor TurnCoordinator {
         return nil
     }
 
-    private func dispatchTool(_ call: ToolCall) async -> DispatchOutcome {
+    private func dispatchTool(
+        _ call: ToolCall,
+        currentUserText: String,
+        stagedPendingInThisTurn: inout Set<String>
+    ) async -> DispatchOutcome {
         do {
             switch call.name {
             case "look_at_screen":
@@ -2362,6 +2625,7 @@ public actor TurnCoordinator {
                             detail: "Reused unchanged screenshot \(existingID)",
                             json: payload,
                             readSensitive: sensitive,
+                            readUntrustedScreen: true,
                             reusedScreenshot: true
                         )
                     }
@@ -2383,6 +2647,7 @@ public actor TurnCoordinator {
                         detail: "Captured screenshot \(shot.shotID) (\(shot.width)x\(shot.height)) in \(shot.captureMs)ms",
                         json: payload,
                         readSensitive: sensitive,
+                        readUntrustedScreen: true,
                         visionAttachment: (shot.shotID, shot.jpeg, caption, shot.frameHash)
                     )
                 }
@@ -2433,6 +2698,7 @@ public actor TurnCoordinator {
                     detail: res.ok ? res.output : (res.error ?? "query_app failed"),
                     json: payload,
                     readSensitive: sensitive,
+                    readUntrustedScreen: res.ok,
                     observedURLs: urls
                 )
 
@@ -2467,7 +2733,12 @@ public actor TurnCoordinator {
                         payloadObj["note"] = .string("Menu scan stopped early (item cap or time limit); pass a more specific filter if a menu item is missing.")
                     }
                     let payload = encodeToolJSON(payloadObj)
-                    return DispatchOutcome(ok: true, detail: "Listed \(res.items.count) menu items for \(res.appName)\(res.truncated ? " (truncated)" : "")", json: payload)
+                    return DispatchOutcome(
+                        ok: true,
+                        detail: "Listed \(res.items.count) menu items for \(res.appName)\(res.truncated ? " (truncated)" : "")",
+                        json: payload,
+                        readUntrustedScreen: true
+                    )
                 }
 
             case "windows":
@@ -2492,7 +2763,7 @@ public actor TurnCoordinator {
                         "count": .int(windows.count),
                         "windows": .string(formatted),
                     ])
-                    return DispatchOutcome(ok: true, detail: "Listed \(windows.count) windows", json: payload)
+                    return DispatchOutcome(ok: true, detail: "Listed \(windows.count) windows", json: payload, readUntrustedScreen: !windows.isEmpty)
                 }
 
             case "browser":
@@ -2528,6 +2799,7 @@ public actor TurnCoordinator {
                     detail: res.ok ? res.output : (res.error ?? "browser action failed"),
                     json: payload,
                     readSensitive: sensitive,
+                    readUntrustedScreen: res.ok && (action == "read_page" || action == "tabs"),
                     observedURLs: urls
                 )
 
@@ -2561,6 +2833,7 @@ public actor TurnCoordinator {
                     detail: "Captured \(snap.elements.count) elements for \(snap.appName)" + (filter.map { " (filter=\"\($0)\")" } ?? ""),
                     json: encodeToolJSON(["ok": .bool(true), "table_id": .string(snap.tableID), "ax_table": .string(tableText)]),
                     readSensitive: sensitive,
+                    readUntrustedScreen: !snap.elements.isEmpty,
                     observedURLs: urls,
                     axTableHash: tableHash
                 )
@@ -2613,6 +2886,7 @@ public actor TurnCoordinator {
                         detail: res.detail,
                         json: payload,
                         readSensitive: true,
+                        readUntrustedScreen: res.ok && !truncated.isEmpty,
                         clipboardRead: truncated,
                         redactDiskPersistence: true
                     )
@@ -2629,6 +2903,7 @@ public actor TurnCoordinator {
                     detail: res.detail,
                     json: payload,
                     readSensitive: true,
+                    readUntrustedScreen: res.ok && !truncated.isEmpty,
                     clipboardRead: truncated,
                     redactDiskPersistence: true
                 )
@@ -2754,21 +3029,42 @@ public actor TurnCoordinator {
                             "updated": s.updatedAt.map(JSONValue.string) ?? .null,
                         ])
                     }
+                    let pending = skillStore.listPendingSkills().map(\.document.metadata.name)
                     var out: [String: JSONValue] = [
                         "ok": .bool(true),
                         "skills": .array(items),
+                        "pending_approvals": .array(pending.map(JSONValue.string)),
                     ]
                     if !scan.diagnostics.isEmpty {
                         out["diagnostics"] = .array(scan.diagnostics.map(JSONValue.string))
                     }
                     return DispatchOutcome(ok: true, detail: "Listed \(scan.skills.count) skill(s)", json: encodeToolJSON(out))
 
+                case "list_pending":
+                    let pending = skillStore.listPendingSkills()
+                    let items: [JSONValue] = pending.map { p in
+                        .object([
+                            "name": .string(p.document.metadata.name),
+                            "category": .string(p.document.metadata.category.rawValue),
+                            "bundle_ids": .array(p.document.metadata.bundleIDs.map(JSONValue.string)),
+                            "description": .string(p.document.metadata.description),
+                            "reason": .string(p.reason),
+                            "content": .string(p.document.body),
+                        ])
+                    }
+                    return DispatchOutcome(
+                        ok: true,
+                        detail: "Listed \(pending.count) pending skill draft(s)",
+                        json: encodeToolJSON(["ok": .bool(true), "pending": .array(items)])
+                    )
+
                 case "read":
                     let name = try call.arguments.requireString("name")
                     do {
-                        let doc = try skillStore.readSkill(name: name)
-                        loadedSkillsInThread.insert(doc.metadata.name)
-                        let out: [String: JSONValue] = [
+                        let res = try skillStore.readSkillBounded(name: name)
+                        let doc = res.document
+                        loadedSkillFingerprints[doc.metadata.name] = doc.metadata.fingerprint
+                        var out: [String: JSONValue] = [
                             "ok": .bool(true),
                             "name": .string(doc.metadata.name),
                             "category": .string(doc.metadata.category.rawValue),
@@ -2776,8 +3072,12 @@ public actor TurnCoordinator {
                             "description": .string(doc.metadata.description),
                             "updated": doc.metadata.updatedAt.map(JSONValue.string) ?? .null,
                             "content": .string(doc.body),
+                            "truncated": .bool(res.truncated),
                         ]
-                        return DispatchOutcome(ok: true, detail: "Read skill '\(doc.metadata.name)' (\(doc.body.count) chars)", json: encodeToolJSON(out))
+                        if res.truncated {
+                            out["original_length"] = .int(res.originalBodyLength)
+                        }
+                        return DispatchOutcome(ok: true, detail: "Read skill '\(doc.metadata.name)' (\(doc.body.count) chars\(res.truncated ? ", truncated" : ""))", json: encodeToolJSON(out))
                     } catch let err as SkillError {
                         let msg = "\(err)"
                         return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
@@ -2796,45 +3096,136 @@ public actor TurnCoordinator {
                         }
                         parsedCategory = cat
                     }
-                    let bundleIDs = (try call.arguments.optionalStringArray("bundle_ids")) ?? []
+                    // #6: Distinguish omitted `bundle_ids` (nil -> preserve existing) from explicit `[]` (clear).
+                    let rawBundleIDs = try call.arguments.optionalStringArray("bundle_ids")
 
-                    // Strictly validate BEFORE dry-run check so invalid writes fail loudly in every mode.
+                    // Strictly validate BEFORE dry-run / staging so bad slugs, bundle IDs, excluded apps,
+                    // or >3,200-char bodies fail loudly in every mode (#6, #14).
                     do {
                         let slug = try SkillStore.validateSlug(name)
                         _ = try SkillStore.validateDescription(description)
+                        let validatedBundles: [String]?
+                        if let rawBundleIDs {
+                            validatedBundles = try SkillStore.parseAndValidateBundleIDs(rawBundleIDs)
+                        } else {
+                            validatedBundles = nil
+                        }
                         let trimmedBody = content.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmedBody.isEmpty else { throw SkillError.emptyBody }
                         guard trimmedBody.count <= SkillStore.maxBodyLength else {
                             throw SkillError.bodyTooLong(length: trimmedBody.count, max: SkillStore.maxBodyLength)
                         }
-                        for bid in bundleIDs {
+                        for bid in validatedBundles ?? [] {
                             if SafetyGate.isExcluded(bundleID: bid, appName: nil, excludedBundleIDs: config.excludedBundleIDs) {
                                 throw SkillError.excludedApp(bid)
                             }
                         }
 
+                        // #1: If this thread observed untrusted screen/AX/browser/mail/clipboard text,
+                        // stage the draft as PENDING APPROVAL instead of saving straight to active skills!
+                        let requiresApproval = threadObservedUntrustedContent
                         if await environment.isDryRun {
-                            let msg = "Dry-run: would save skill '\(slug)'"
-                            return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "via": .string("dry-run"), "saved": .string(slug)]))
+                            let msg = requiresApproval
+                                ? "Dry-run: would stage skill '\(slug)' as pending approval"
+                                : "Dry-run: would save skill '\(slug)'"
+                            let statusVal = requiresApproval ? "pending_approval" : "saved"
+                            return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON([
+                                "ok": .bool(true),
+                                "via": .string("dry-run"),
+                                "status": .string(statusVal),
+                                "saved": .string(slug),
+                            ]))
+                        }
+
+                        if requiresApproval {
+                            let pending = try skillStore.stagePendingSkill(
+                                name: slug,
+                                description: description,
+                                category: parsedCategory,
+                                bundleIDs: validatedBundles,
+                                body: trimmedBody,
+                                reason: "Drafted after reading screen/app content; awaiting user confirmation.",
+                                excludedBundleIDs: config.excludedBundleIDs
+                            )
+                            stagedPendingInThisTurn.insert(slug)
+                            let note = "Skill '\(slug)' was staged as PENDING APPROVAL (not active yet) because this session read screen/app content. Show the user the drafted content in `print` and ask them aloud to say 'save it' to approve or 'discard' to drop it."
+                            let out: [String: JSONValue] = [
+                                "ok": .bool(true),
+                                "status": .string("pending_approval"),
+                                "pending_name": .string(pending.document.metadata.name),
+                                "note": .string(note),
+                            ]
+                            return DispatchOutcome(ok: true, detail: "Staged pending skill '\(slug)' (awaiting user approval)", json: encodeToolJSON(out))
                         }
 
                         let doc = try skillStore.writeSkill(
                             name: slug,
                             description: description,
                             category: parsedCategory,
-                            bundleIDs: bundleIDs,
+                            bundleIDs: validatedBundles,
                             body: trimmedBody,
                             excludedBundleIDs: config.excludedBundleIDs
                         )
-                        loadedSkillsInThread.insert(doc.metadata.name)
-                        let note = "Saved skill '\(doc.metadata.name)'. Its index entry will refresh in Zone 1 on the next thread."
+                        loadedSkillFingerprints[doc.metadata.name] = doc.metadata.fingerprint
+                        let note = "Saved skill '\(doc.metadata.name)'. Zone 1 will refresh on the next thread."
                         let out: [String: JSONValue] = [
                             "ok": .bool(true),
+                            "status": .string("saved"),
                             "saved": .string(doc.metadata.name),
+                            "bundle_ids": .array(doc.metadata.bundleIDs.map(JSONValue.string)),
                             "path": .string(doc.metadata.filePath),
                             "note": .string(note),
                         ]
                         return DispatchOutcome(ok: true, detail: "Saved skill '\(doc.metadata.name)'", json: encodeToolJSON(out))
+                    } catch let err as SkillError {
+                        let msg = "\(err)"
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
+                    }
+
+                case "approve":
+                    let name = try call.arguments.requireString("name")
+                    do {
+                        let slug = try SkillStore.validateSlug(name)
+                        // #1: Hard harness gate — cannot self-approve a skill drafted in the SAME turn,
+                        // and cannot approve unless the user's own utterance explicitly consents!
+                        if stagedPendingInThisTurn.contains(slug) {
+                            let msg = "Refused self-approval: skill '\(slug)' was just drafted in this turn. Present the draft to the user and wait for their explicit approval in the next turn."
+                            return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("approval_required"), "detail": .string(msg)]))
+                        }
+                        guard Self.userTextHasSkillApprovalIntent(currentUserText) else {
+                            let msg = "Refused approval for pending skill '\(slug)': the user's message did not explicitly ask to approve or save the pending skill."
+                            return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("approval_required"), "detail": .string(msg)]))
+                        }
+                        _ = try skillStore.readPendingSkill(name: slug)
+                        if await environment.isDryRun {
+                            let msg = "Dry-run: would approve pending skill '\(slug)'"
+                            return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "via": .string("dry-run"), "approved": .string(slug)]))
+                        }
+                        let doc = try skillStore.approvePendingSkill(name: slug, excludedBundleIDs: config.excludedBundleIDs)
+                        loadedSkillFingerprints[doc.metadata.name] = doc.metadata.fingerprint
+                        let out: [String: JSONValue] = [
+                            "ok": .bool(true),
+                            "approved": .string(doc.metadata.name),
+                            "path": .string(doc.metadata.filePath),
+                            "note": .string("Approved and saved skill '\(doc.metadata.name)'. Zone 1 will refresh on the next thread."),
+                        ]
+                        return DispatchOutcome(ok: true, detail: "Approved skill '\(doc.metadata.name)'", json: encodeToolJSON(out))
+                    } catch let err as SkillError {
+                        let msg = "\(err)"
+                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
+                    }
+
+                case "reject":
+                    let name = try call.arguments.requireString("name")
+                    do {
+                        let slug = try SkillStore.validateSlug(name)
+                        _ = try skillStore.readPendingSkill(name: slug)
+                        if await environment.isDryRun {
+                            let msg = "Dry-run: would discard pending skill '\(slug)'"
+                            return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "via": .string("dry-run"), "rejected": .string(slug)]))
+                        }
+                        try skillStore.rejectPendingSkill(name: slug)
+                        return DispatchOutcome(ok: true, detail: "Discarded pending skill '\(slug)'", json: encodeToolJSON(["ok": .bool(true), "rejected": .string(slug)]))
                     } catch let err as SkillError {
                         let msg = "\(err)"
                         return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
@@ -2850,15 +3241,15 @@ public actor TurnCoordinator {
                             return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "via": .string("dry-run"), "deleted": .string(slug)]))
                         }
                         try skillStore.deleteSkill(name: slug)
-                        loadedSkillsInThread.remove(slug)
-                        return DispatchOutcome(ok: true, detail: "Deleted skill '\(slug)' (backup kept in .history/)", json: encodeToolJSON(["ok": .bool(true), "deleted": .string(slug)]))
+                        loadedSkillFingerprints.removeValue(forKey: slug)
+                        return DispatchOutcome(ok: true, detail: "Deleted skill '\(slug)' (backup kept in .history/\(slug)/)", json: encodeToolJSON(["ok": .bool(true), "deleted": .string(slug)]))
                     } catch let err as SkillError {
                         let msg = "\(err)"
                         return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
                     }
 
                 default:
-                    let msg = "Unknown skill action '\(action)'; expected read, write, list, or delete."
+                    let msg = "Unknown skill action '\(action)'; expected read, write, list, delete, list_pending, approve, or reject."
                     return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
                 }
 
@@ -3084,5 +3475,25 @@ public actor TurnCoordinator {
 
     private static func newTraceID() -> String {
         "tr_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+    }
+
+    /// #1: Deterministic check on the user's raw utterance (`userText`, never screen text) to verify
+    /// explicit consent before `skill(action="approve")` promotes a screen-derived pending draft.
+    public static func userTextHasSkillApprovalIntent(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let rejectPhrases = ["don't save", "do not save", "don't approve", "do not approve", "don't keep", "do not keep", "discard", "reject", "cancel", "never mind", "nevermind"]
+        if rejectPhrases.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        let approvePhrases = [
+            "looks good", "sounds good", "go ahead", "do it", "save it", "keep it", "lock it in",
+        ]
+        if approvePhrases.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        let words = Set(lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+        let approveWords: Set<String> = ["approve", "approved", "save", "keep", "confirm", "accept", "yes", "yeah", "yep", "sure", "commit", "apply"]
+        return !words.isDisjoint(with: approveWords)
     }
 }

@@ -74,7 +74,10 @@ final class AppController {
     // Memory & traces inspector snapshots
     var profileText: String = ""
     var skills: [SkillMetadata] = []
+    var pendingSkills: [PendingSkillDocument] = []
     var skillDiagnostics: [String] = []
+    var legacyAppRules: [AppRuleRecord] = []
+    private var migrationDiagnostics: [String] = []
     var hotwords: [HotwordRecord] = []
     var traces: [TraceRecord] = []
     var historyResults: [HistoryEntryRecord] = []
@@ -148,15 +151,21 @@ final class AppController {
                 }
             }
             do {
-                let migrated = try skillStore.migrateLegacyAppRules(
+                let migration = try skillStore.migrateLegacyAppRules(
                     from: db,
                     excludedBundleIDs: initialConfig.excludedBundleIDs
                 )
-                if migrated > 0 {
-                    CtrlLogger.shared.info("skills", "Migrated \(migrated) legacy SQLite app_rule(s) into \(skillStore.rootDirectory.path)")
+                if migration.migratedCount > 0 {
+                    CtrlLogger.shared.info("skills", "Migrated \(migration.migratedCount) legacy SQLite app_rule(s) into \(skillStore.rootDirectory.path)")
+                }
+                self.migrationDiagnostics = migration.failures
+                for fail in migration.failures {
+                    CtrlLogger.shared.warn("skills", "Legacy rule migration issue: \(fail)")
                 }
             } catch {
-                CtrlLogger.shared.warn("skills", "Legacy app_rules migration failed: \(error)")
+                let msg = "Legacy app_rules migration failed: \(error)"
+                self.migrationDiagnostics = [msg]
+                CtrlLogger.shared.warn("skills", msg)
             }
             reloadMemorySnapshots()
         } catch {
@@ -1364,6 +1373,9 @@ final class AppController {
         do { profileText = try store.loadProfile() } catch {
             CtrlLogger.shared.error("db", "Failed to load profile: \(error)")
         }
+        do { legacyAppRules = try store.listAppRules() } catch {
+            CtrlLogger.shared.error("db", "Failed to load legacy app rules: \(error)")
+        }
         do { hotwords = try store.rankedHotwords(limit: 200) } catch {
             CtrlLogger.shared.error("db", "Failed to load hotwords: \(error)")
         }
@@ -1374,19 +1386,40 @@ final class AppController {
     }
 
     func reloadSkills() {
-        let scan = skillStore.listIndex()
-        skills = scan.skills
-        skillDiagnostics = scan.diagnostics
+        let zone1 = skillStore.loadZone1Context()
+        skills = zone1.allSkills
+        pendingSkills = skillStore.listPendingSkills()
+        skillDiagnostics = migrationDiagnostics + zone1.diagnostics
     }
 
     func openSkillsFolder() {
-        try? FileManager.default.createDirectory(at: skillStore.rootDirectory, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(skillStore.rootDirectory)
+        let resolved = skillStore.resolvedRootDirectory
+        try? FileManager.default.createDirectory(at: resolved, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(resolved)
     }
 
     func openSkillFile(_ meta: SkillMetadata) {
         guard !meta.filePath.isEmpty else { return }
         NSWorkspace.shared.open(URL(fileURLWithPath: meta.filePath))
+    }
+
+    func approvePendingSkill(name: String) {
+        do {
+            _ = try skillStore.approvePendingSkill(name: name, excludedBundleIDs: config.excludedBundleIDs)
+            reloadSkills()
+        } catch {
+            CtrlLogger.shared.error("skills", "Failed to approve pending skill '\(name)': \(error)")
+            skillDiagnostics.append("Failed to approve '\(name)': \(error)")
+        }
+    }
+
+    func rejectPendingSkill(name: String) {
+        do {
+            try skillStore.rejectPendingSkill(name: name)
+            reloadSkills()
+        } catch {
+            CtrlLogger.shared.error("skills", "Failed to discard pending skill '\(name)': \(error)")
+        }
     }
 
     func deleteSkill(name: String) {
@@ -1396,6 +1429,23 @@ final class AppController {
         } catch {
             CtrlLogger.shared.error("skills", "Failed to delete skill '\(name)': \(error)")
         }
+    }
+
+    func retryLegacyMigration() {
+        guard let store else { return }
+        do {
+            let res = try skillStore.migrateLegacyAppRules(from: store, excludedBundleIDs: config.excludedBundleIDs)
+            migrationDiagnostics = res.failures
+            reloadMemorySnapshots()
+        } catch {
+            migrationDiagnostics = ["Legacy migration failed: \(error)"]
+            reloadMemorySnapshots()
+        }
+    }
+
+    func deleteLegacyRule(id: Int64) {
+        try? store?.deleteAppRule(id: id)
+        reloadMemorySnapshots()
     }
 
     func reloadTraces() {
@@ -1470,8 +1520,21 @@ final class AppController {
                 if let res = try await coord.compactAndReflect() {
                     CtrlLogger.shared.info(
                         "compaction",
-                        "Compacted \(res.oldThreadID) -> \(res.newThreadID): entries=\(res.episodicEntriesInserted) hotwords=\(res.hotwordsLearned) skills=\(res.skillsUpdated)"
+                        "Compacted \(res.oldThreadID) -> \(res.newThreadID): entries=\(res.episodicEntriesInserted) hotwords=\(res.hotwordsLearned) skills=\(res.skillsUpdated) failedSkills=\(res.failedSkillUpdates.count)"
                     )
+                    if !res.failedSkillUpdates.isEmpty {
+                        for fail in res.failedSkillUpdates {
+                            CtrlLogger.shared.warn("compaction", "Unapplied skill note: \(fail)")
+                        }
+                        self.answerDeck.finishTurn(
+                            turnID: UUID(),
+                            prompt: "Compaction skill note warning",
+                            finalText: "Some learned notes couldn't be saved to disk (carried into the new thread summary):\n"
+                                + res.failedSkillUpdates.map { "- \($0)" }.joined(separator: "\n")
+                        )
+                        self.ensureAnswerExpiryTimer()
+                        self.notifyHUDUpdated()
+                    }
                     self.reloadMemorySnapshots()
                 }
             } catch is CancellationError {
