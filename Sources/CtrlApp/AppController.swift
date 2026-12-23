@@ -141,6 +141,9 @@ final class AppController {
         wireInputMonitor()
         speaker.onSpeakingStateChanged = { [weak self] speaking in
             guard let self else { return }
+            // Keep VPIO hardware AEC un-bypassed ONLY while ctrl is actively speaking so idle mic
+            // capture retains natural unboosted gain and rejects distant TV/phone audio.
+            self.mic.setVoiceProcessingBypassed(!speaking)
             self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening || speaking)
         }
         speaker.onStatusChanged = { [weak self] status in
@@ -825,6 +828,7 @@ final class AppController {
         let ev = eosDetector.feed(rms: rms, at: now)
         switch ev {
         case .speechStarted:
+            CtrlLogger.shared.info("audio", "VAD onset (rms=\(String(format: "%.4f", rms)), floor=\(String(format: "%.4f", eosDetector.noiseFloorRMS)), thr=\(String(format: "%.4f", eosDetector.speechThresholdRMS)))")
             cancelIdleCompaction()
             liveSessionStarted = true
             liveHasTranscript = false

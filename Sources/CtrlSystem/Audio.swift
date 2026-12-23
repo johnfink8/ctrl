@@ -187,9 +187,11 @@ public final class MicStreamer: @unchecked Sendable {
         if enableVoiceProcessing {
             do {
                 try input.setVoiceProcessingEnabled(true)
-                // Disable Automatic Gain Control so VPIO never boosts distant TV/phone audio up into VAD range,
-                // while keeping hardware Acoustic Echo Cancellation (AEC) active for voice barge-in.
+                // Disable AGC and start with VPIO bypassed while idle so macOS preserves natural
+                // raw mic gain and distance falloff (ignoring distant TV/phone audio).
+                // VPIO hardware AEC is un-bypassed in real time ONLY while TTS is actively playing.
                 input.isVoiceProcessingAGCEnabled = false
+                input.isVoiceProcessingBypassed = true
                 if #available(macOS 14.0, *) {
                     input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
                         enableAdvancedDucking: false,
@@ -242,7 +244,7 @@ public final class MicStreamer: @unchecked Sendable {
         timePitch = pitch
         voiceProcessingActive = vpActive
         running = true
-        CtrlLogger.shared.info("audio", "MicStreamer started (aec=\(vpActive), agc=\(input.isVoiceProcessingAGCEnabled), sampleRate=\(Int(fmt.sampleRate))Hz, ch=\(fmt.channelCount))")
+        CtrlLogger.shared.info("audio", "MicStreamer started (aec=\(vpActive), agc=\(input.isVoiceProcessingAGCEnabled), bypassed=\(input.isVoiceProcessingBypassed), sampleRate=\(Int(fmt.sampleRate))Hz, ch=\(fmt.channelCount))")
     }
 
     public static func tapFormat(hardware: AVAudioFormat, node: AVAudioFormat) -> AVAudioFormat {
@@ -265,6 +267,16 @@ public final class MicStreamer: @unchecked Sendable {
         if let tail = chunker.flush() { onChunk?(tail) }
     }
 
+    /// Toggles VPIO bypass in real time without restarting `AVAudioEngine`.
+    /// Bypassed (`true`) while idle preserves raw mic gain/distance falloff; un-bypassed (`false`)
+    /// during TTS playback enables macOS hardware Acoustic Echo Cancellation for barge-in.
+    public func setVoiceProcessingBypassed(_ bypassed: Bool) {
+        guard running, voiceProcessingActive, let eng = engine else { return }
+        if eng.inputNode.isVoiceProcessingBypassed != bypassed {
+            eng.inputNode.isVoiceProcessingBypassed = bypassed
+        }
+    }
+
     /// Plays WAV audio through the active VPIO `AVAudioEngine` so hardware AEC cancels speaker bleed
     /// directly from the microphone input. Returns `false` if the engine isn't running or decoding fails.
     public func playWAVData(_ data: Data, rate: Float, onFinished: @escaping @Sendable () -> Void) -> Bool {
@@ -273,6 +285,11 @@ public final class MicStreamer: @unchecked Sendable {
         }
         guard let buffer = Self.decodeWAVToCanonicalFloatBuffer(data) else {
             return false
+        }
+
+        // Enable hardware AEC before the first TTS sample reaches the speaker.
+        if voiceProcessingActive && eng.inputNode.isVoiceProcessingBypassed {
+            eng.inputNode.isVoiceProcessingBypassed = false
         }
 
         let rms = Self.floatBufferRMS(buffer)

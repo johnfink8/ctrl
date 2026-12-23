@@ -34,8 +34,8 @@ public struct BargeInDetector: Sendable {
         aecConvergenceSeconds: Double = 0.16,
         requiredFramesAEC: Int = 3,
         requiredFramesNoAEC: Int = 4,
-        minimumBargeInRMSAEC: Double = 0.012,
-        minimumBargeInRMSNoAEC: Double = 0.032,
+        minimumBargeInRMSAEC: Double = 0.032,
+        minimumBargeInRMSNoAEC: Double = 0.045,
         marginMultiplier: Double = 2.5
     ) {
         self.aecEnabled = aecEnabled
