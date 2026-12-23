@@ -44,9 +44,15 @@ public struct SystemInventory: Codable, Equatable, Sendable {
         let installedApps = appSet.sorted()
 
         let projectsDir = home + "/projects"
-        let projects = ((try? fm.contentsOfDirectory(atPath: projectsDir)) ?? [])
+        let projectEntries = ((try? fm.contentsOfDirectory(atPath: projectsDir)) ?? [])
             .filter { !$0.hasPrefix(".") }
-            .sorted()
+        // Order projects by most recently modified so active workspaces are always first.
+        let projects = projectEntries.sorted { a, b in
+            let ma = (try? fm.attributesOfItem(atPath: projectsDir + "/" + a)[.modificationDate] as? Date) ?? .distantPast
+            let mb = (try? fm.attributesOfItem(atPath: projectsDir + "/" + b)[.modificationDate] as? Date) ?? .distantPast
+            if ma != mb { return ma > mb }
+            return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+        }
 
         var browserName: String?
         if let probeURL = URL(string: "https://example.com"),
@@ -64,7 +70,8 @@ public struct SystemInventory: Codable, Equatable, Sendable {
         )
     }
 
-    /// Concise prompt block for cached Zone 1 (~120–250 tokens).
+    /// Concise prompt block for cached Zone 1. Includes all projects/apps (up to generous caps)
+    /// and explicitly notes how many were omitted if a cap is ever hit.
     public func formattedPromptBlock() -> String {
         let dispDesc = displays.map {
             "\(Int($0.widthPt))x\(Int($0.heightPt))pt@\($0.scale)x"
@@ -78,10 +85,18 @@ public struct SystemInventory: Codable, Equatable, Sendable {
             lines.append("- Default browser: \(browser)")
         }
         if !projects.isEmpty {
-            lines.append("- ~/projects: \(projects.prefix(30).joined(separator: ", "))")
+            let maxProjects = 100
+            let shown = projects.prefix(maxProjects).joined(separator: ", ")
+            let omitted = max(0, projects.count - maxProjects)
+            let suffix = omitted > 0 ? " (+\(omitted) more omitted)" : ""
+            lines.append("- ~/projects: \(shown)\(suffix)")
         }
         if !installedApps.isEmpty {
-            lines.append("- Installed apps (/Applications): \(installedApps.prefix(40).joined(separator: ", "))")
+            let maxApps = 120
+            let shown = installedApps.prefix(maxApps).joined(separator: ", ")
+            let omitted = max(0, installedApps.count - maxApps)
+            let suffix = omitted > 0 ? " (+\(omitted) more omitted)" : ""
+            lines.append("- Installed apps (/Applications): \(shown)\(suffix)")
         }
         return lines.joined(separator: "\n")
     }

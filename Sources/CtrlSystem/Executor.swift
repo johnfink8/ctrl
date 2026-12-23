@@ -41,11 +41,66 @@ public final class DesktopExecutor: @unchecked Sendable {
     public let poster: EventPoster
     public private(set) var held = HeldState()
     private let lock = NSLock()
+    private var _cancelled = false
     private let injected = InjectedInput.shared
 
     public init(dryRun: Bool = false, poster: EventPoster? = nil) {
         self.dryRun = dryRun
         self.poster = poster ?? (dryRun ? RecordingPoster() : CGEventPoster())
+    }
+
+    /// Signals any in-flight multi-step action (e.g. `axSetValue` typing/submitting or repeated `keyChord`)
+    /// to abort immediately before its next OS event (especially before pressing Return).
+    public func cancelActiveActions() {
+        lock.lock()
+        _cancelled = true
+        lock.unlock()
+    }
+
+    public func resetCancellation() {
+        lock.lock()
+        _cancelled = false
+        lock.unlock()
+    }
+
+    public var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _cancelled
+    }
+
+    /// Brings `targetPID` to front if needed and verifies `point` is not covered by another app's window
+    /// before posting system-wide HID clicks, Cmd+A/Delete, or typing.
+    private func ensureWindowUnobstructed(at point: (x: Double, y: Double), targetPID: pid_t) -> ToolExecutionResult? {
+        if isCancelled {
+            return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before acting", via: "cancelled")
+        }
+        guard !dryRun else { return nil }
+        if Apps.frontmost?.processIdentifier != targetPID {
+            if let app = NSRunningApplication(processIdentifier: targetPID) {
+                app.activate(options: [])
+                for _ in 0..<10 {
+                    if isCancelled {
+                        return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before acting", via: "cancelled")
+                    }
+                    if Apps.frontmost?.processIdentifier == targetPID { break }
+                    usleep(15_000)
+                }
+            }
+        }
+        let stack = Apps.windowStack(targetPID: targetPID)
+        let ptr = Displays.pointer
+        let clickEvs = EventPlanner.clickGlobal(x: point.x, y: point.y)
+        if let off = CaptureGeometry.offTarget(clickEvs, stack: stack, pointer: (Double(ptr.x), Double(ptr.y))) {
+            let blocker = off.blocker?.owner ?? "another window"
+            return ToolExecutionResult(
+                ok: false,
+                errorCode: "click_occluded",
+                detail: "Refused HID action: target window (pid \(targetPID)) is covered by \(blocker).",
+                via: "window-stack-guard"
+            )
+        }
+        return nil
     }
 
     // MARK: - AX Actions
@@ -120,6 +175,9 @@ public final class DesktopExecutor: @unchecked Sendable {
 
         // Single coordinate-click fallback ONLY when the element does not support AXPress.
         if let center = AXSearch.snapshot(entry.ref)?.center ?? entry.snapshot.center {
+            if let blocked = ensureWindowUnobstructed(at: center, targetPID: entry.snapshot.pid) {
+                return blocked
+            }
             let events = EventPlanner.clickGlobal(x: center.x, y: center.y)
             do {
                 try postAll(events, to: .system)
@@ -194,11 +252,20 @@ public final class DesktopExecutor: @unchecked Sendable {
                     via: "none"
                 )
             }
+            if let blocked = ensureWindowUnobstructed(at: center, targetPID: entry.snapshot.pid) {
+                return blocked
+            }
             let clickEvents = EventPlanner.clickGlobal(x: center.x, y: center.y)
             do {
+                if isCancelled {
+                    return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before focusing field", via: "cancelled")
+                }
                 try postAll(clickEvents, to: .system)
                 usleep(40_000)
 
+                if isCancelled {
+                    return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before editing field", via: "cancelled")
+                }
                 let preText = Self.readFieldText(node: entry.ref)
                 let preEmpty = preText.map { Self.valueMatchesExpected(actual: $0, expected: "") } ?? false
 
@@ -213,6 +280,9 @@ public final class DesktopExecutor: @unchecked Sendable {
                     try selectAllAndClear()
                     if let remaining = Self.readFieldText(node: entry.ref),
                        !Self.valueMatchesExpected(actual: remaining, expected: "") {
+                        if isCancelled {
+                            return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before clearing field", via: "cancelled")
+                        }
                         try selectAllAndClear()
                         if let stillRemaining = Self.readFieldText(node: entry.ref),
                            !Self.valueMatchesExpected(actual: stillRemaining, expected: "") {
@@ -227,10 +297,14 @@ public final class DesktopExecutor: @unchecked Sendable {
                     }
                 }
 
+                if isCancelled {
+                    return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before typing text", via: "cancelled")
+                }
+
                 if text.isEmpty {
                     via = "hid-clear"
                 } else if Self.shouldUsePasteForText(text) {
-                    _ = try pastePreservingClipboard(text)
+                    _ = try pastePreservingClipboard(text, verifyNode: entry.ref, matchSuffixOnly: isAppend)
                     via = isAppend ? "hid-paste-append" : "hid-paste-fallback"
                 } else {
                     let typeEvents = EventPlanner.typeUnicode(text)
@@ -242,11 +316,15 @@ public final class DesktopExecutor: @unchecked Sendable {
                 // Electron/ProseMirror composers occasionally eat the first paste right after a
                 // focus click + clear; if the field is still empty, settle 50ms and retry once.
                 if case .mismatched(let actual) = outcome,
+                   !isCancelled,
                    !text.isEmpty,
                    Self.valueMatchesExpected(actual: actual, expected: "") {
                     usleep(50_000)
+                    if isCancelled {
+                        return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before retry paste", via: "cancelled")
+                    }
                     if Self.shouldUsePasteForText(text) {
-                        _ = try pastePreservingClipboard(text)
+                        _ = try pastePreservingClipboard(text, verifyNode: entry.ref, matchSuffixOnly: isAppend)
                     } else {
                         let typeEvents = EventPlanner.typeUnicode(text)
                         try postAll(typeEvents, to: .system)
@@ -280,13 +358,16 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
 
         if submit {
+            if isCancelled {
+                return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before submitting field", via: "cancelled")
+            }
             let isComposer = Self.isMultiLineComposer(role: entry.info.role, node: entry.ref)
             let hadReadableValue = !via.hasSuffix("-unverified")
             var submitted = false
 
             // 1. Try AXConfirm only when supported, and verify it actually took effect (Chromium/Electron
             //    often return kAXErrorSuccess on AXConfirm while doing nothing!).
-            if entry.ref.actions.contains(kAXConfirmAction), entry.ref.perform(kAXConfirmAction) {
+            if !isCancelled, entry.ref.actions.contains(kAXConfirmAction), entry.ref.perform(kAXConfirmAction) {
                 if verifySubmitTookEffect(entry: entry, writtenText: text, isComposer: isComposer, hadReadableValue: hadReadableValue, attempts: 8) {
                     submitted = true
                 }
@@ -294,10 +375,19 @@ public final class DesktopExecutor: @unchecked Sendable {
 
             // 2. Send Return directly (ensuring DOM/window focus first if we came from the non-HID path).
             if !submitted {
+                if isCancelled {
+                    return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before pressing Return", via: "cancelled")
+                }
                 do {
                     if via == "ax-set-value", let center = entry.snapshot.center {
+                        if let blocked = ensureWindowUnobstructed(at: center, targetPID: entry.snapshot.pid) {
+                            return blocked
+                        }
                         try postAll(EventPlanner.clickGlobal(x: center.x, y: center.y), to: .system)
                         usleep(35_000)
+                    }
+                    if isCancelled {
+                        return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before pressing Return", via: "cancelled")
                     }
                     try postAll(EventPlanner.pressKeys(["return"], held: currentHeld), to: .system)
                 } catch {
@@ -313,12 +403,21 @@ public final class DesktopExecutor: @unchecked Sendable {
                 if verifySubmitTookEffect(entry: entry, writtenText: text, isComposer: isComposer, hadReadableValue: hadReadableValue, attempts: 18) {
                     submitted = true
                 } else if isComposer {
+                    if isCancelled {
+                        return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before refocus+Return retry", via: "cancelled")
+                    }
                     // 3. Composer still holds the exact text: refocus (click + AXFocused) and retry Return once.
                     _ = entry.ref.set(kAXFocusedAttribute, kCFBooleanTrue)
                     do {
                         if let center = AXSearch.snapshot(entry.ref)?.center ?? entry.snapshot.center {
+                            if let blocked = ensureWindowUnobstructed(at: center, targetPID: entry.snapshot.pid) {
+                                return blocked
+                            }
                             try postAll(EventPlanner.clickGlobal(x: center.x, y: center.y), to: .system)
                             usleep(45_000)
+                        }
+                        if isCancelled {
+                            return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before retry Return", via: "cancelled")
                         }
                         try postAll(EventPlanner.pressKeys(["return"], held: currentHeld), to: .system)
                     } catch {
@@ -602,7 +701,7 @@ public final class DesktopExecutor: @unchecked Sendable {
 
     // MARK: - Keyboard Actions
 
-    public func keyChord(_ combo: String) -> ToolExecutionResult {
+    public func keyChord(_ combo: String, repeatCount: Int = 1) -> ToolExecutionResult {
         guard let keys = Keys.parseCombo(combo) else {
             return ToolExecutionResult(ok: false, errorCode: "invalid_key_chord", detail: "Unknown key chord: '\(combo)'", via: "none")
         }
@@ -614,8 +713,34 @@ public final class DesktopExecutor: @unchecked Sendable {
                 via: "none"
             )
         }
-        let events = EventPlanner.pressKeys(keys, held: currentHeld)
-        return runEvents(events, label: "key_chord(\(combo))")
+        let count = min(max(1, repeatCount), 20)
+        if count == 1 {
+            let events = EventPlanner.pressKeys(keys, held: currentHeld)
+            return runEvents(events, label: "key_chord(\(combo))")
+        }
+        var allPlanned: [OSEvent] = []
+        for i in 0..<count {
+            if isCancelled {
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "cancelled",
+                    detail: "Cancelled after \(i)/\(count) presses of '\(combo)'",
+                    via: "cancelled",
+                    planned: allPlanned
+                )
+            }
+            let events = EventPlanner.pressKeys(keys, held: currentHeld)
+            allPlanned.append(contentsOf: events)
+            let res = runEvents(events, label: "key_chord(\(combo) x\(count))")
+            if !res.ok { return res }
+            if !dryRun && i + 1 < count { usleep(25_000) }
+        }
+        return ToolExecutionResult(
+            ok: true,
+            detail: dryRun ? "Dry-run: key_chord(\(combo) x\(count))" : "Executed key_chord(\(combo) x\(count))",
+            via: dryRun ? "dry-run" : "hid-events",
+            planned: allPlanned
+        )
     }
 
     public func typeText(_ text: String) -> ToolExecutionResult {
@@ -623,11 +748,11 @@ public final class DesktopExecutor: @unchecked Sendable {
             injected.begin()
             defer { injected.end() }
             do {
-                let planned = try pastePreservingClipboard(text)
+                let planned = try pastePreservingClipboard(text, verifyNode: nil, matchSuffixOnly: false)
                 return ToolExecutionResult(
                     ok: true,
-                    detail: "Pasted \(text.count) chars",
-                    via: "hid-paste",
+                    detail: "Pasted \(text.count) chars (unverified; focus target had no AX handle)",
+                    via: "hid-paste-unverified",
                     planned: planned
                 )
             } catch {
@@ -643,9 +768,13 @@ public final class DesktopExecutor: @unchecked Sendable {
     }
 
     /// Pastes `text` via `NSPasteboard.general` + `⌘V` while saving and restoring the user's
-    /// previous clipboard contents so long/multi-line text lands cleanly in Electron/macOS editors
-    /// without dropping characters around newlines or prematurely submitting chat composers.
-    private func pastePreservingClipboard(_ text: String) throws -> [OSEvent] {
+    /// previous clipboard contents. Waits until `verifyNode` reflects the pasted text (up to 250 ms)
+    /// — or 220 ms when no AX node is available — so slow Electron apps never read the restored old clipboard.
+    private func pastePreservingClipboard(
+        _ text: String,
+        verifyNode: AXNode? = nil,
+        matchSuffixOnly: Bool = false
+    ) throws -> [OSEvent] {
         let pb = NSPasteboard.general
         let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
             item.types.compactMap { type in
@@ -657,7 +786,29 @@ public final class DesktopExecutor: @unchecked Sendable {
 
         let pasteEvents = EventPlanner.pressKeys(["cmd", "v"], held: currentHeld)
         try postAll(pasteEvents, to: .system)
-        usleep(90_000)
+
+        if let node = verifyNode {
+            // Poll up to 250 ms for the field to actually receive the pasted text before restoring clipboard.
+            var arrived = false
+            for _ in 0..<12 {
+                usleep(20_000)
+                if let actual = Self.readFieldText(node: node) {
+                    let ok = matchSuffixOnly
+                        ? Self.valueEndsWithExpected(actual: actual, expected: text)
+                        : Self.valueMatchesExpected(actual: actual, expected: text)
+                    if ok {
+                        arrived = true
+                        break
+                    }
+                }
+            }
+            if !arrived {
+                usleep(40_000)
+            }
+        } else {
+            // No AX handle to verify arrival; wait 220 ms so slow Electron apps finish reading the clipboard.
+            usleep(220_000)
+        }
 
         // Restore previous clipboard only if nothing else replaced it while pasting.
         if pb.string(forType: .string) == text {

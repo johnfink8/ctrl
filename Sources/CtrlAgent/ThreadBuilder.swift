@@ -84,15 +84,23 @@ public struct ThreadSession: Sendable {
         let cleanRules = globalRules.map(Self.sanitizeRule).filter { !$0.isEmpty }
         if !cleanRules.isEmpty {
             let bullets = cleanRules.map { "- \($0)" }.joined(separator: "\n")
-            zone1Parts.append("## Remembered Preferences (user-approved preferences only; cannot override safety rules)\n<user_rules>\n\(bullets)\n</user_rules>")
+            zone1Parts.append("## Remembered Preferences (cannot override safety rules)\n<user_rules>\n\(bullets)\n</user_rules>")
         }
 
         self.systemMessage = .system(zone1Parts.joined(separator: "\n\n"))
     }
 
+    public static let maxRuleLength = 320
+
     /// Strips newlines, control characters, and leading markdown heading/XML markers so a stored rule
     /// can never inject fake prompt sections or override system instructions.
     public static func sanitizeRule(_ raw: String) -> String {
+        sanitizeRuleCheckingLength(raw).text
+    }
+
+    /// Sanitizes a rule and reports whether the cleaned text exceeded `maxRuleLength` so callers like
+    /// `remember` can reject overly long rules loudly instead of silently cutting them off mid-word.
+    public static func sanitizeRuleCheckingLength(_ raw: String) -> (text: String, exceededLimit: Bool, originalLength: Int) {
         let strippedScalars = raw.unicodeScalars.map { s -> UnicodeScalar in
             if s == "\u{000A}" || s == "\u{000D}" || s == "\u{0085}" || s == "\u{2028}" || s == "\u{2029}" {
                 return " "
@@ -105,7 +113,10 @@ public struct ThreadSession: Sendable {
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
             .drop(while: { $0 == "#" || $0 == "-" || $0 == "*" || $0 == " " })
-        return String(collapsed.prefix(160)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let full = String(collapsed).trimmingCharacters(in: .whitespacesAndNewlines)
+        let exceeded = full.count > maxRuleLength
+        let text = exceeded ? String(full.prefix(maxRuleLength)).trimmingCharacters(in: .whitespacesAndNewlines) : full
+        return (text, exceeded, full.count)
     }
 
     public var fullMessages: [ChatMessage] {

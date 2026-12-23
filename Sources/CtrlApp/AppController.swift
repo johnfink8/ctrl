@@ -305,8 +305,14 @@ final class AppController {
         }
 
         if oldURL != config.serverBaseURL {
+            // #7: Cancel any active/queued turns on the old coordinator before swapping it out
+            // so Esc Esc and Stop never lose control of an orphaned turn.
+            let previousCoordinator = coordinator
             rebuildCoordinator()
-            Task { await discoverAndWarmUp() }
+            Task {
+                await previousCoordinator?.cancelAllTurns(reason: "server URL changed")
+                await discoverAndWarmUp()
+            }
         } else if let coord = coordinator {
             let latest = config
             let needsThreadReset = (oldModel != config.modelID) || (oldTTSEnabled != config.ttsEnabled)

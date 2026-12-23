@@ -12,6 +12,7 @@ final class ScriptedInferenceBackend: InferenceBackend, @unchecked Sendable {
     private var responses: [ChatResponse]
     private let delayMs: UInt64
     public private(set) var recordedRequests: [[ChatMessage]] = []
+    public private(set) var recordedTools: [[ToolDefinition]] = []
     public private(set) var recordedOptions: [ChatRequestOptions] = []
 
     init(_ responses: [ChatResponse], delayMs: UInt64 = 0) {
@@ -26,6 +27,7 @@ final class ScriptedInferenceBackend: InferenceBackend, @unchecked Sendable {
     ) -> AsyncThrowingStream<ChatStreamEvent, Error> {
         lock.lock()
         recordedRequests.append(messages)
+        recordedTools.append(tools)
         recordedOptions.append(options)
         let next = responses.isEmpty
             ? ChatResponse(content: "{\"speak\":\"\",\"print\":\"Done.\"}", finishReason: "stop", usage: TokenUsage(promptTokens: 100, completionTokens: 2, totalTokens: 102, cachedTokens: 90), ttftMs: 5, totalMs: 10)
@@ -233,14 +235,28 @@ struct CtrlAgentTests {
 
     // MARK: - High 7, 8, 10, 12 & Medium 15
 
-    @Test("Truncated finish_reason=length reply fails loudly instead of reporting completed")
+    @Test("Truncated finish_reason=length reply retries once concisely and fails loudly if still truncated (#2)")
     func finishReasonLengthFails() async throws {
-        let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "The total is $4", finishReason: "length"),
-        ])
         let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Mail", bundleID: "com.apple.mail", elements: []))
-        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
-        let res = await coord.runTurn(userText: "total?")
+
+        // Retries once and succeeds when model gives a concise JSON reply
+        let recoverMock = ScriptedInferenceBackend([
+            ChatResponse(content: "{\"speak\":\"The total is $4", finishReason: "length"),
+            ChatResponse(content: "{\"speak\":\"Total is $420.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let coordRecover = try TurnCoordinator(inference: recoverMock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        let ok = await coordRecover.runTurn(userText: "total?")
+        #expect(ok.status == .completed)
+        #expect(ok.steps == 2)
+        #expect(ok.speakText == "Total is $420.")
+
+        // Two consecutive truncations fail loudly
+        let failMock = ScriptedInferenceBackend([
+            ChatResponse(content: "The total is $4", finishReason: "length"),
+            ChatResponse(content: "Still cut off", finishReason: "length"),
+        ])
+        let coordFail = try TurnCoordinator(inference: failMock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        let res = await coordFail.runTurn(userText: "total?")
         #expect(res.status == .failed)
         #expect(res.error?.contains("truncated") == true)
     }
@@ -1040,5 +1056,143 @@ struct CtrlAgentTests {
         #expect(failRes.printText == "")
         #expect(failRes.answerText == "")
         #expect(failRes.error?.contains("invalid final output after 2 retries") == true)
+    }
+
+    // MARK: - LLM Review Hardening (#1, #3, #8, #14, #15, #17, #18, #19, #21, #23, #24)
+
+    @Test("SfnxClient default LAN configuration allows long 60s+ thinking/vision streams (#1)")
+    func sfnxClientResourceTimeoutNotCappedAt25s() {
+        let cfg = SfnxClient.makeLANConfiguration()
+        #expect(cfg.timeoutIntervalForResource >= 180)
+    }
+
+    @Test("Truncated tool call at finish_reason=length reports tool_call_truncated instead of bad JSON (#19)")
+    func truncatedToolCallReportsLengthError() async throws {
+        let cutCall = ToolCall.parseCapturingError(id: "t1", name: "ax_set_value", rawArguments: "{\"table_id\":\"e1\",\"element_id\":1,\"text\":\"very long essay...")
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [cutCall], finishReason: "length"),
+            ChatResponse(content: "{\"speak\":\"Split it up.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Notes", bundleID: "com.apple.Notes", elements: []))
+        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        let res = await coord.runTurn(userText: "Write a 2000 word essay", captureAX: false)
+        #expect(res.status == .completed)
+        let toolMsgs = (await coord.thread.messages).compactMap { msg -> String? in
+            if case .tool(_, _, let content) = msg { return content }
+            return nil
+        }
+        #expect(toolMsgs.first?.contains("tool_call_truncated") == true)
+        #expect(toolMsgs.first?.contains("smaller chunks") == true)
+    }
+
+    @Test("Oversized pointer coordinates fail cleanly without trapping, and remember enforces rule length + blank bundle_id (#8, #15, #21)")
+    func pointerOverflowAndRememberHygiene() async throws {
+        let hugePointer = try ToolCall.parse(id: "p1", name: "pointer", rawArguments: "{\"action\":\"click\",\"x\":1e20,\"y\":1e20}")
+        let tooLongRule = String(repeating: "a", count: 350)
+        let longRemember = try ToolCall.parse(id: "r1", name: "remember", rawArguments: "{\"rule\":\"\(tooLongRule)\"}")
+        let blankBundleRemember = try ToolCall.parse(id: "r2", name: "remember", rawArguments: "{\"rule\":\"Always use Ghostty\",\"bundle_id\":\"\"}")
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [hugePointer, longRemember, blankBundleRemember], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Saved.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Finder", bundleID: "com.apple.finder", elements: []))
+        let store = try CtrlStore(path: ":memory:")
+        let coord = try TurnCoordinator(inference: mock, environment: env, store: store, systemPrompt: "System.")
+        let res = await coord.runTurn(userText: "Remember my preference", captureAX: false)
+        #expect(res.status == .completed)
+        #expect(res.toolInvocations.count == 3)
+        #expect(!res.toolInvocations[0].ok) // hugePointer rejected safely
+        #expect(!res.toolInvocations[1].ok) // >320 chars refused loudly instead of silently truncated
+        #expect(res.toolInvocations[2].ok)  // blank bundle_id normalized to global nil
+        let globals = try store.listAppRules(globalOnly: true)
+        #expect(globals.count == 1)
+        #expect(globals[0].bundleID == nil)
+        #expect(globals[0].ruleText == "Always use Ghostty")
+    }
+
+    @Test("Compaction keeps tools for KV cache reuse, retries on length truncation, and auto-compacts at context ceiling (#14, #17, #18)")
+    func compactionPreservesToolsRetriesLengthAndRespectsCeiling() async throws {
+        let store = try CtrlStore(path: ":memory:")
+        let goodReflection = "{\"thread_summary\":\"Working on sfnx.\",\"episodic_entries\":[],\"learned_hotwords\":[],\"candidate_rules\":[]}"
+        let mock = ScriptedInferenceBackend([
+            // Turn 1 reports promptTokens above ceiling (1000)
+            ChatResponse(content: "{\"speak\":\"Checked.\",\"print\":\"\"}", finishReason: "stop", usage: TokenUsage(promptTokens: 1200, completionTokens: 10, totalTokens: 1210, cachedTokens: 0)),
+            // Turn 2 triggers auto-compaction first: attempt 1 hits length -> retries -> succeeds!
+            ChatResponse(content: "{\"thread_summary\":\"cut off", finishReason: "length"),
+            ChatResponse(content: goodReflection, finishReason: "stop"),
+            // Turn 2 actual response on the compacted thread
+            ChatResponse(content: "{\"speak\":\"Continued.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Ghostty", bundleID: "com.mitchellh.ghostty", elements: []))
+        let coord = try TurnCoordinator(
+            inference: mock, environment: env, store: store,
+            systemPrompt: "System.",
+            compactionPrompt: "Compact now.",
+            limits: AgentLimits(maxContextPromptTokens: 1000)
+        )
+        let firstThreadID = await coord.thread.id
+        let r1 = await coord.runTurn(userText: "Turn 1", captureAX: false)
+        #expect(r1.status == .completed)
+
+        let r2 = await coord.runTurn(userText: "Turn 2", captureAX: false)
+        #expect(r2.status == .completed)
+        #expect(r2.speakText == "Continued.")
+        // Thread rotated automatically at context ceiling!
+        #expect(await coord.thread.id != firstThreadID)
+        // #18: Compaction calls (index 1 and 2) sent the full tool list (non-empty) to keep sfnx KV cache hot!
+        #expect(mock.recordedTools.count == 4)
+        #expect(!mock.recordedTools[1].isEmpty)
+        #expect(mock.recordedTools[1] == mock.recordedTools[0])
+    }
+
+    @Test("resetThread throws CancellationError when cancelled while queued (#23) and FixtureDesktopEnvironment executes ax_set_value (#24)")
+    func resetThreadCancellationAndFixtureAxSetValue() async throws {
+        let setCall = try ToolCall.parse(id: "s1", name: "ax_set_value", rawArguments: "{\"table_id\":\"e1\",\"element_id\":1,\"text\":\"hello\",\"mode\":\"append\",\"submit\":true}")
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [setCall], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Done.\",\"print\":\"\"}", finishReason: "stop"),
+        ], delayMs: 80)
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "Safari", bundleID: "com.apple.Safari",
+            elements: [AXElementInfo(role: "AXTextField", placeholder: "Search", x: 10, y: 10, w: 200, h: 24, n: 1)]
+        ))
+        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+
+        // #24: ax_set_value with mode succeeds on FixtureDesktopEnvironment
+        let setRes = await coord.runTurn(userText: "Type hello", captureAX: true)
+        #expect(setRes.status == .completed)
+        #expect(await env.executedActions.contains("ax_set_value:e1#1:hello:submit=true:mode=append"))
+
+        // #23: resetThread queued behind a slow turn throws CancellationError when cancelAllTurns runs
+        let slowMock = ScriptedInferenceBackend([
+            ChatResponse(content: "{\"speak\":\"Slow\",\"print\":\"\"}", finishReason: "stop"),
+        ], delayMs: 300)
+        let coord2 = try TurnCoordinator(inference: slowMock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        let originalID = await coord2.thread.id
+        let running = Task { await coord2.runTurn(userText: "Slow", captureAX: false) }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let resetTask = Task { try await coord2.resetThread() }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        await coord2.cancelAllTurns(reason: "Esc Esc")
+        _ = await running.value
+        await #expect(throws: CancellationError.self) {
+            try await resetTask.value
+        }
+        #expect(await coord2.thread.id == originalID)
+    }
+
+    @Test("key_chord repeat executes multiple presses in one call (#3)")
+    func keyChordRepeatTool() async throws {
+        let undo5 = try ToolCall.parse(id: "k1", name: "key_chord", rawArguments: "{\"keys\":\"cmd+z\",\"repeat\":5}")
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [undo5], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Undid five edits.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Notes", bundleID: "com.apple.Notes", elements: []))
+        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        let res = await coord.runTurn(userText: "Undo my last five edits", captureAX: false)
+        #expect(res.status == .completed)
+        let actions = await env.executedActions
+        #expect(actions == Array(repeating: "key_chord:cmd+z", count: 5))
     }
 }

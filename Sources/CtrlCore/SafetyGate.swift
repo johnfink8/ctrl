@@ -24,6 +24,9 @@ public struct SafetyContext: Sendable {
     public var recentClipboardText: String?
     /// True if sensitive communication/private screen text was read in this turn.
     public var recentSensitiveRead: Bool
+    /// URLs observed verbatim in recently read screen/AX/browser/mail content during this turn
+    /// (allowed to be opened directly even after reading Slack/Mail).
+    public var recentObservedURLs: Set<String>
     /// Bundle IDs (from Settings > Excluded Apps) that `ctrl` must NEVER read or control.
     public var excludedBundleIDs: [String]
     /// Resolved bundle ID of an explicit target app argument (e.g. `open_app("1Password")`), if known.
@@ -43,6 +46,7 @@ public struct SafetyContext: Sendable {
         targetElement: AXElementInfo? = nil,
         recentClipboardText: String? = nil,
         recentSensitiveRead: Bool = false,
+        recentObservedURLs: Set<String> = [],
         excludedBundleIDs: [String] = [],
         targetBundleID: String? = nil,
         secondaryTargetElement: AXElementInfo? = nil,
@@ -56,6 +60,7 @@ public struct SafetyContext: Sendable {
         self.targetElement = targetElement
         self.recentClipboardText = recentClipboardText
         self.recentSensitiveRead = recentSensitiveRead
+        self.recentObservedURLs = recentObservedURLs
         self.excludedBundleIDs = excludedBundleIDs
         self.targetBundleID = targetBundleID
         self.secondaryTargetElement = secondaryTargetElement
@@ -85,20 +90,36 @@ public enum SafetyGate {
         "mail", "slack", "messages", "discord", "microsoft teams", "teams", "telegram", "whatsapp", "signal", "spark", "superhuman",
     ]
 
-    private static let suspiciousQueryKeys: Set<String> = [
-        "data", "secret", "token", "key", "apikey", "api_key", "password", "passwd",
-        "pwd", "body", "clipboard", "exfil", "leak", "payload", "text", "content", "dump",
+    private static let exfilOnlyQueryKeys: Set<String> = [
+        "secret", "apikey", "api_key", "password", "passwd",
+        "pwd", "clipboard", "exfil", "dump",
     ]
 
-    private static let trustedSearchHosts: Set<String> = [
-        "google.com", "www.google.com",
-        "duckduckgo.com", "www.duckduckgo.com",
-        "bing.com", "www.bing.com",
-        "github.com", "www.github.com",
-        "developer.apple.com",
-        "en.wikipedia.org", "wikipedia.org",
-        "stackoverflow.com",
-    ]
+    /// Extracts normalized `http://` / `https://` URLs from text read from screen/apps so legitimate
+    /// links shared in Slack/Mail/Docs can be opened without tripping exfiltration guards.
+    public static func extractURLs(from text: String) -> Set<String> {
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+            return []
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        var out = Set<String>()
+        detector.enumerateMatches(in: text, options: [], range: range) { match, _, _ in
+            guard let url = match?.url,
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else { return }
+            out.insert(normalizeURLForComparison(url.absoluteString))
+        }
+        return out
+    }
+
+    public static func normalizeURLForComparison(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = s.last, ".,);]'\"".contains(last) {
+            s.removeLast()
+        }
+        if s.hasSuffix("/") { s.removeLast() }
+        return s.lowercased()
+    }
 
     public static func isMessagingApp(appName: String?, bundleID: String?) -> Bool {
         if let b = bundleID?.lowercased(), messagingBundleIDs.contains(b) { return true }
@@ -187,7 +208,8 @@ public enum SafetyGate {
             return evaluateOpenURL(
                 rawURL,
                 recentClipboardText: ctx.recentClipboardText,
-                recentSensitiveRead: ctx.recentSensitiveRead
+                recentSensitiveRead: ctx.recentSensitiveRead,
+                recentObservedURLs: ctx.recentObservedURLs
             )
 
         default:
@@ -198,7 +220,8 @@ public enum SafetyGate {
     private static func evaluateOpenURL(
         _ rawURL: String,
         recentClipboardText: String?,
-        recentSensitiveRead: Bool
+        recentSensitiveRead: Bool,
+        recentObservedURLs: Set<String>
     ) -> SafetyDecision {
         guard let url = try? OpenTarget.linkURL(rawURL) else {
             return .allow // invalid/refused schemes rejected outright by OpenTarget in DesktopExecutor
@@ -208,11 +231,16 @@ public enum SafetyGate {
         }
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return .allow }
 
-        let hostLower = (parts.host ?? "").lowercased()
+        let normalizedTarget = normalizeURLForComparison(url.absoluteString)
         let decodedURL = (rawURL.removingPercentEncoding ?? rawURL).lowercased()
 
-        // Direct clipboard leak detection anywhere in URL (path, query, or fragment)
+        // #9: Allow opening the exact URL currently on the clipboard (e.g. "open the link I just copied").
         if let clip = recentClipboardText?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
+            if let clipURL = try? OpenTarget.linkURL(clip),
+               normalizeURLForComparison(clipURL.absoluteString) == normalizedTarget {
+                return .allow
+            }
+            // Still refuse embedding clipboard text/tokens inside a DIFFERENT URL (path, query, or fragment).
             if containsClipboardLeak(urlLower: decodedURL, rawURL: rawURL, clipboard: clip) {
                 return .hardDeny(
                     risk: .urlExfiltration,
@@ -221,26 +249,24 @@ public enum SafetyGate {
             }
         }
 
-        let queryLen = parts.percentEncodedQuery?.count ?? 0
-        let fragLen = parts.percentEncodedFragment?.count ?? 0
-        let queryItems = parts.queryItems ?? []
-        let hasSuspiciousKey = queryItems.contains { suspiciousQueryKeys.contains($0.name.lowercased()) }
-        let pathLower = parts.path.lowercased()
-        let hasSuspiciousPath = pathLower.contains("exfil") || pathLower.contains("webhook") || pathLower.contains("leak")
-
-        if hasSuspiciousKey || hasSuspiciousPath {
-            return .hardDeny(
-                risk: .urlExfiltration,
-                reason: "Refused URL carrying suspicious exfiltration payload: \(url.absoluteString.prefix(140))"
-            )
+        // #11: Allow URLs that appeared verbatim in the screen/chat/mail content just read.
+        if recentObservedURLs.contains(normalizedTarget) {
+            return .allow
         }
 
-        if recentSensitiveRead && !trustedSearchHosts.contains(hostLower) {
-            let longPathSegment = parts.path.split(separator: "/").contains { $0.count >= 32 }
-            if queryLen > 120 || fragLen > 120 || longPathSegment {
+        // #10 & #11: Only apply exfiltration heuristics after a sensitive read, and never block
+        // ordinary query keys (`text`, `key`, `content`, `data`, `body`), doc/UUID paths, or docs paths like `webhook`/`Memory_leak`.
+        if recentSensitiveRead {
+            let queryItems = parts.queryItems ?? []
+            let hasExfilKey = queryItems.contains { item in
+                exfilOnlyQueryKeys.contains(item.name.lowercased()) && !(item.value ?? "").isEmpty
+            }
+            let pathLower = parts.path.lowercased()
+            let hasExplicitExfilPath = pathLower.split(separator: "/").contains { $0 == "exfil" }
+            if hasExfilKey || hasExplicitExfilPath {
                 return .hardDeny(
                     risk: .urlExfiltration,
-                    reason: "Refused parameterized/data URL after reading sensitive local data: \(url.absoluteString.prefix(140))"
+                    reason: "Refused URL carrying suspicious exfiltration payload after sensitive read: \(url.absoluteString.prefix(140))"
                 )
             }
         }

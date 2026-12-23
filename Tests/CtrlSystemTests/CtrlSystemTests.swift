@@ -212,4 +212,57 @@ struct CtrlSystemTests {
         try? await Task.sleep(nanoseconds: 100_000_000)
         #expect(failedTexts.isEmpty)
     }
+
+    @Test("BrowserInspector.closeTab refuses tab_index <= 0 instead of closing active tab (#16)")
+    func browserCloseTabRefusesNonPositiveIndex() {
+        let zero = BrowserInspector.closeTab(app: "Safari", tabIndex: 0, titleContains: nil, dryRun: true)
+        #expect(!zero.ok)
+        #expect(zero.error?.contains(">= 1") == true)
+
+        let neg = BrowserInspector.closeTab(app: "Safari", tabIndex: -2, titleContains: nil, dryRun: true)
+        #expect(!neg.ok)
+        #expect(neg.error?.contains(">= 1") == true)
+
+        let active = BrowserInspector.closeTab(app: "Safari", tabIndex: nil, titleContains: nil, dryRun: true)
+        #expect(active.ok)
+    }
+
+    @Test("DesktopExecutor supports keyChord repeatCount and honors cancelActiveActions (#3, #6)")
+    func executorKeyChordRepeatAndCancel() {
+        let recorder = RecordingPoster()
+        let exec = DesktopExecutor(dryRun: true, poster: recorder)
+        let res = exec.keyChord("cmd+z", repeatCount: 5)
+        #expect(res.ok)
+        #expect(res.detail.contains("x5"))
+        #expect(res.planned.count >= 10)
+
+        exec.cancelActiveActions()
+        let cancelled = exec.keyChord("cmd+z", repeatCount: 3)
+        #expect(!cancelled.ok)
+        #expect(cancelled.errorCode == "cancelled")
+        exec.resetCancellation()
+        #expect(!exec.isCancelled)
+    }
+
+    @Test("SystemInventory includes >30 projects and explicitly reports omitted count above cap (#25)")
+    func systemInventoryProjectListing() {
+        let projects = (1...50).map { String(format: "proj-%02d", $0) }
+        let inv = SystemInventory(
+            osVersion: "26.0", hostName: "mac", displays: [],
+            installedApps: ["Safari", "Ghostty"],
+            projects: projects,
+            defaultBrowser: "Safari"
+        )
+        let block = inv.formattedPromptBlock()
+        #expect(block.contains("proj-01"))
+        #expect(block.contains("proj-50"))
+        #expect(!block.contains("omitted"))
+
+        let manyProjects = (1...115).map { String(format: "p%03d", $0) }
+        let bigInv = SystemInventory(
+            osVersion: "26.0", hostName: "mac", displays: [],
+            installedApps: [], projects: manyProjects, defaultBrowser: nil
+        )
+        #expect(bigInv.formattedPromptBlock().contains("(+15 more omitted)"))
+    }
 }

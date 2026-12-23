@@ -22,11 +22,13 @@ public final class SfnxClient: @unchecked Sendable {
     /// URLSessionConfiguration that bypasses macOS system proxies for direct LAN connections.
     /// `waitsForConnectivity = true` allows macOS 15+/26 Local Network privacy (`nehelper`) to
     /// authorize the first LAN connection cleanly instead of failing immediately with `-1009 offline`.
-    public static func makeLANConfiguration(resourceTimeoutSeconds: TimeInterval = 25) -> URLSessionConfiguration {
+    /// Default resource timeout is 300 s so per-request `timeoutSeconds` (e.g. 60 s vision/thinking)
+    /// governs the actual deadline instead of cutting off every reply at 25 s.
+    public static func makeLANConfiguration(resourceTimeoutSeconds: TimeInterval = 300) -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
         cfg.waitsForConnectivity = true
-        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = max(8, resourceTimeoutSeconds)
         cfg.httpMaximumConnectionsPerHost = 4
         return cfg
@@ -176,6 +178,12 @@ public final class SfnxClient: @unchecked Sendable {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
         let tStart = DispatchTime.now().uptimeNanoseconds
+        // Enforce a per-request total stream deadline matching at least `options.timeoutSeconds` (and honoring
+        // any stricter session resource timeout), so slow thinking/vision streams aren't clipped at 25 s.
+        let streamDeadlineNanos: UInt64 = {
+            let secs = max(1.0, options.timeoutSeconds)
+            return tStart &+ UInt64(secs * 1_000_000_000)
+        }()
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
             (bytes, response) = try await session.bytes(for: req)
@@ -263,6 +271,9 @@ public final class SfnxClient: @unchecked Sendable {
         lineBuf.reserveCapacity(4096)
         for try await byte in bytes {
             try Task.checkCancellation()
+            if DispatchTime.now().uptimeNanoseconds > streamDeadlineNanos {
+                throw InferenceError.transport("The request timed out after \(Int(options.timeoutSeconds))s.")
+            }
             lineBuf.append(byte)
             if byte == 0x0A {
                 let events = parser.feed(lineBuf)

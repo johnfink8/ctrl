@@ -126,17 +126,18 @@ public extension JSONValue {
     }
 
     /// Defensive integer coercion for LLM tool arguments (e.g. `"42"` or exact integral double `42.0`).
+    /// Uses `Int(exactly:)` so oversized floats like `Double(Int.max)` (2^63) or `1e20` return `nil` cleanly instead of trapping.
     var coercedInt: Int? {
         switch self {
         case .int(let i): return i
-        case .double(let d) where d.isFinite && d.rounded() == d && d >= Double(Int.min) && d <= Double(Int.max):
-            return Int(d)
+        case .double(let d):
+            guard d.isFinite else { return nil }
+            return Int(exactly: d)
         case .string(let raw):
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if let i = Int(trimmed) { return i }
-            if let d = Double(trimmed), d.isFinite, d.rounded() == d,
-               d >= Double(Int.min), d <= Double(Int.max) {
-                return Int(d)
+            if let d = Double(trimmed), d.isFinite {
+                return Int(exactly: d)
             }
             return nil
         default: return nil

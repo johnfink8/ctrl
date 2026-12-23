@@ -430,11 +430,13 @@ public final class CtrlStore: @unchecked Sendable {
 
     @discardableResult
     public func addAppRule(bundleID: String?, ruleText: String) throws -> Int64 {
+        let trimmedBundle = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveBundleID = (trimmedBundle?.isEmpty == true) ? nil : trimmedBundle
         lock.lock()
         defer { lock.unlock() }
         let stmt = try prepare("INSERT INTO app_rules(bundle_id, rule_text, created_at) VALUES(?, ?, ?)")
         defer { sqlite3_finalize(stmt) }
-        bindOptionalText(stmt, 1, bundleID)
+        bindOptionalText(stmt, 1, effectiveBundleID)
         bindText(stmt, 2, ruleText)
         sqlite3_bind_double(stmt, 3, Date().timeIntervalSince1970)
         try stepDone(stmt)

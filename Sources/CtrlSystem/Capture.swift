@@ -116,33 +116,59 @@ public final class ScreenCapturer: @unchecked Sendable {
         let fullDisplay = Displays.geometry(for: scDisplay.displayID)
         var area = fullDisplay
         var cropped = false
+        let filter: SCContentFilter
+        var useSourceRect = false
 
-        if let pid = targetPID {
-            // Finding #10: Crop strictly to the app's frontmost active window (not the union of all windows).
-            if let activeWin = Apps.activeWindowBounds(pid: pid),
-               let crop = CaptureGeometry.cropRegion(windows: [activeWin], display: fullDisplay, pad: 8) {
-                area = crop
-                cropped = (area != fullDisplay)
-            } else if case .appWindow = scope {
+        // #12: When capturing a specific named app window, use `SCContentFilter(desktopIndependentWindow:)`
+        // so we capture that app's own window buffer even if another window currently covers it on screen.
+        if case .appWindow(let pid) = scope {
+            let candidateWin = content.windows.first {
+                $0.owningApplication?.processID == pid && $0.isOnScreen && $0.windowLayer == 0 &&
+                $0.frame.width > 50 && $0.frame.height > 50
+            } ?? content.windows.first {
+                $0.owningApplication?.processID == pid && $0.windowLayer == 0 &&
+                $0.frame.width > 50 && $0.frame.height > 50
+            }
+            guard let scWin = candidateWin else {
                 throw CaptureError.noAppWindow(pid)
             }
-        }
-
-        let excludedApps = content.applications.filter { app in
-            if app.processID == ownPID { return true }
-            return SafetyGate.isExcluded(
-                bundleID: app.bundleIdentifier,
-                appName: app.applicationName,
-                excludedBundleIDs: excludedBundleIDs
+            area = DisplayGeometry(
+                id: fullDisplay.id,
+                x: Double(scWin.frame.origin.x),
+                y: Double(scWin.frame.origin.y),
+                widthPt: Double(scWin.frame.size.width),
+                heightPt: Double(scWin.frame.size.height),
+                scale: fullDisplay.scale
             )
+            cropped = true
+            filter = SCContentFilter(desktopIndependentWindow: scWin)
+        } else {
+            if let pid = targetPID {
+                // Finding #10: Crop strictly to the app's frontmost active window (not the union of all windows).
+                if let activeWin = Apps.activeWindowBounds(pid: pid),
+                   let crop = CaptureGeometry.cropRegion(windows: [activeWin], display: fullDisplay, pad: 8) {
+                    area = crop
+                    cropped = (area != fullDisplay)
+                    useSourceRect = cropped
+                }
+            }
+
+            let excludedApps = content.applications.filter { app in
+                if app.processID == ownPID { return true }
+                return SafetyGate.isExcluded(
+                    bundleID: app.bundleIdentifier,
+                    appName: app.applicationName,
+                    excludedBundleIDs: excludedBundleIDs
+                )
+            }
+            filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
         }
-        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
 
         let cfg = SCStreamConfiguration()
         let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: maxEdge)
         cfg.width = w
         cfg.height = h
-        if cropped {
+        if useSourceRect {
             cfg.sourceRect = CGRect(x: area.x - fullDisplay.x, y: area.y - fullDisplay.y, width: area.widthPt, height: area.heightPt)
         }
         cfg.pixelFormat = kCVPixelFormatType_32BGRA

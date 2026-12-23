@@ -9,13 +9,25 @@ public struct BrowserActionResult: Equatable, Sendable {
     public var output: String
     public var pageURL: String?
     public var error: String?
+    public var truncated: Bool
+    public var truncationReason: String?
 
-    public init(ok: Bool, app: String, output: String, pageURL: String? = nil, error: String? = nil) {
+    public init(
+        ok: Bool,
+        app: String,
+        output: String,
+        pageURL: String? = nil,
+        error: String? = nil,
+        truncated: Bool = false,
+        truncationReason: String? = nil
+    ) {
         self.ok = ok
         self.app = app
         self.output = output
         self.pageURL = pageURL
         self.error = error
+        self.truncated = truncated
+        self.truncationReason = truncationReason
     }
 }
 
@@ -116,10 +128,14 @@ public enum BrowserInspector {
                 set outLines to {}
                 set curTab to current tab of front window
                 set end of outLines to "Active tab: " & (name of curTab) & " — " & (URL of curTab)
+                set totalTabs to count of tabs of front window
                 set tabIdx to 0
                 repeat with t in tabs of front window
                     set tabIdx to tabIdx + 1
-                    if tabIdx > 30 then exit repeat
+                    if tabIdx > 30 then
+                        set end of outLines to ("  ... (truncated: showing first 30 of " & totalTabs & " tabs)")
+                        exit repeat
+                    end if
                     set end of outLines to ("  [" & tabIdx & "] " & (name of t) & " — " & (URL of t))
                 end repeat
                 set AppleScript's text item delimiters to linefeed
@@ -134,10 +150,14 @@ public enum BrowserInspector {
                 set outLines to {}
                 set curTab to active tab of front window
                 set end of outLines to "Active tab: " & (title of curTab) & " — " & (URL of curTab)
+                set totalTabs to count of tabs of front window
                 set tabIdx to 0
                 repeat with t in tabs of front window
                     set tabIdx to tabIdx + 1
-                    if tabIdx > 30 then exit repeat
+                    if tabIdx > 30 then
+                        set end of outLines to ("  ... (truncated: showing first 30 of " & totalTabs & " tabs)")
+                        exit repeat
+                    end if
                     set end of outLines to ("  [" & tabIdx & "] " & (title of t) & " — " & (URL of t))
                 end repeat
                 set AppleScript's text item delimiters to linefeed
@@ -145,7 +165,12 @@ public enum BrowserInspector {
             end tell
             """
         }
-        return runTabScript(script, argv: [], appName: kind.appName, timeoutSeconds: timeoutSeconds)
+        var res = runTabScript(script, argv: [], appName: kind.appName, timeoutSeconds: timeoutSeconds)
+        if res.output.contains("truncated: showing first 30") {
+            res.truncated = true
+            res.truncationReason = "tab cap (30)"
+        }
+        return res
     }
 
     public static func switchTab(
@@ -189,6 +214,15 @@ public enum BrowserInspector {
         guard let kind = resolveBrowserKind(rawApp) else {
             return unsupportedBrowserError(rawApp: rawApp, action: "close_tab")
         }
+        // #16: Refuse invalid 0/negative tab_index instead of silently closing the user's active tab!
+        if let idx = tabIndex, idx < 1 {
+            return BrowserActionResult(
+                ok: false,
+                app: kind.appName,
+                output: "",
+                error: "close_tab requires tab_index >= 1 (1-based); got \(idx). Omit both tab_index and title_contains to close the active tab."
+            )
+        }
         let needle = (titleContains ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if dryRun {
             return BrowserActionResult(
@@ -197,7 +231,7 @@ public enum BrowserInspector {
                 output: "Dry-run: would close tab in \(kind.appName) (index=\(tabIndex.map(String.init) ?? "active"), match=\"\(needle)\")"
             )
         }
-        let idxArg = String(max(0, tabIndex ?? 0))
+        let idxArg = String(tabIndex ?? 0)
         let script = closeTabScript(for: kind)
         return runTabScript(script, argv: [idxArg, needle], appName: kind.appName, timeoutSeconds: timeoutSeconds)
     }
@@ -502,12 +536,12 @@ public enum BrowserInspector {
         let pageTitle = area.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let pageURL = (area.string("AXURL") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let rawLines = extractWebAreaLines(
+        let (rawLines, walkStoppedReason) = extractWebAreaLines(
             from: area,
             maxNodes: 8000,
             deadline: ProcessInfo.processInfo.systemUptime + deadlineSeconds
         )
-        let formatted = formatPageOutput(
+        var formatted = formatPageOutput(
             appName: appName,
             pageTitle: pageTitle,
             pageURL: pageURL,
@@ -515,11 +549,19 @@ public enum BrowserInspector {
             filter: filter,
             maxChars: maxChars
         )
+        let charTruncated = formatted.contains("... (truncated")
+        let stoppedEarly = (walkStoppedReason != nil) || charTruncated
+        let reason = walkStoppedReason ?? (charTruncated ? "output length cap (\(maxChars) chars)" : nil)
+        if let walkReason = walkStoppedReason {
+            formatted += "\n[Note: page scan stopped early (\(walkReason)); content further down the page was not inspected.]"
+        }
         return BrowserActionResult(
             ok: true,
             app: appName,
             output: formatted,
-            pageURL: pageURL.isEmpty ? nil : pageURL
+            pageURL: pageURL.isEmpty ? nil : pageURL,
+            truncated: stoppedEarly,
+            truncationReason: reason
         )
     }
 
@@ -548,12 +590,25 @@ public enum BrowserInspector {
         return best?.node
     }
 
-    private static func extractWebAreaLines(from webArea: AXNode, maxNodes: Int, deadline: TimeInterval) -> [String] {
+    private static func extractWebAreaLines(
+        from webArea: AXNode,
+        maxNodes: Int,
+        deadline: TimeInterval
+    ) -> (lines: [String], stoppedReason: String?) {
         var lines: [String] = []
         var stack: [(node: AXNode, inheritedLabel: String?)] = webArea.children.reversed().map { ($0, nil) }
         var seen = 0
+        var stoppedReason: String? = nil
 
-        while let (node, inheritedLabel) = stack.popLast(), seen < maxNodes, ProcessInfo.processInfo.systemUptime < deadline {
+        while let (node, inheritedLabel) = stack.popLast() {
+            if seen >= maxNodes {
+                stoppedReason = "node limit (\(maxNodes) AX nodes)"
+                break
+            }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                stoppedReason = "time limit"
+                break
+            }
             seen += 1
             let role = node.role
             let subrole = node.subrole
@@ -604,7 +659,7 @@ public enum BrowserInspector {
             let nextInherited = emittedForNode ?? inheritedLabel
             stack.append(contentsOf: node.children.reversed().map { ($0, nextInherited) })
         }
-        return lines
+        return (lines, stoppedReason)
     }
 
     private static func bestReadableText(for node: AXNode, synthesize: Bool) -> String {

@@ -30,12 +30,12 @@ public enum MenuBarInspector {
         limit: Int = 80,
         messagingTimeout: Float = 0.1,
         deadlineSeconds: Double = 0.45
-    ) -> (appName: String, bundleID: String?, items: [MenuItemInfo])? {
+    ) -> (appName: String, bundleID: String?, items: [MenuItemInfo], truncated: Bool)? {
         guard AXPermission.trusted else { return nil }
         guard let target = resolveTargetApp(app) else { return nil }
         let root = AXNode.application(pid: target.processIdentifier, timeout: messagingTimeout)
         guard let menuBar = root.node(kAXMenuBarAttribute) else {
-            return (target.localizedName ?? "pid:\(target.processIdentifier)", target.bundleIdentifier, [])
+            return (target.localizedName ?? "pid:\(target.processIdentifier)", target.bundleIdentifier, [], false)
         }
 
         let cleanFilter = filter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -44,10 +44,14 @@ public enum MenuBarInspector {
         let deadline = ProcessInfo.processInfo.systemUptime + deadlineSeconds
 
         var items: [MenuItemInfo] = []
+        var truncated = false
         let topMenus = menuBar.children
         // Index 0 is typically the Apple menu (""); skip it so we only expose the app's own menus.
         for (idx, barItem) in topMenus.enumerated() {
-            if ProcessInfo.processInfo.systemUptime >= deadline || items.count >= cap { break }
+            if ProcessInfo.processInfo.systemUptime >= deadline || items.count >= cap {
+                truncated = true
+                break
+            }
             let topTitle = barItem.title.trimmingCharacters(in: .whitespacesAndNewlines)
             if idx == 0 && (topTitle == "Apple" || topTitle == "" || topTitle.isEmpty) { continue }
             guard !topTitle.isEmpty else { continue }
@@ -60,11 +64,12 @@ public enum MenuBarInspector {
                     filter: hasFilter ? cleanFilter : nil,
                     cap: cap,
                     deadline: deadline,
+                    truncated: &truncated,
                     into: &items
                 )
             }
         }
-        return (target.localizedName ?? target.bundleIdentifier ?? "pid:\(target.processIdentifier)", target.bundleIdentifier, items)
+        return (target.localizedName ?? target.bundleIdentifier ?? "pid:\(target.processIdentifier)", target.bundleIdentifier, items, truncated)
     }
 
     /// Invokes a menu item directly via `AXPress` using its breadcrumb path (e.g. `"File > New Window"`).
@@ -206,10 +211,14 @@ public enum MenuBarInspector {
         filter: String?,
         cap: Int,
         deadline: Double,
+        truncated: inout Bool,
         into out: inout [MenuItemInfo]
     ) {
         for item in menu.children {
-            if ProcessInfo.processInfo.systemUptime >= deadline || out.count >= cap { return }
+            if ProcessInfo.processInfo.systemUptime >= deadline || out.count >= cap {
+                truncated = true
+                return
+            }
             guard item.role == "AXMenuItem" else { continue }
             let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { continue } // skip separators
@@ -218,7 +227,7 @@ public enum MenuBarInspector {
             let submenus = item.children.filter { $0.role == "AXMenu" }
             if !submenus.isEmpty && depth < maxDepth {
                 for sub in submenus {
-                    collectMenu(sub, prefix: pathParts, depth: depth + 1, maxDepth: maxDepth, filter: filter, cap: cap, deadline: deadline, into: &out)
+                    collectMenu(sub, prefix: pathParts, depth: depth + 1, maxDepth: maxDepth, filter: filter, cap: cap, deadline: deadline, truncated: &truncated, into: &out)
                 }
             } else {
                 let fullPath = pathParts.joined(separator: " > ")

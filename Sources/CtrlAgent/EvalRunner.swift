@@ -124,17 +124,21 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
         return ToolExecutionResult(ok: true, detail: "Pressed #\(elementID) '\(el.displayName)'", via: "fixture")
     }
 
-    public func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool) -> ToolExecutionResult {
+    public func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult {
         guard let el = tables[tableID]?[elementID] else {
             return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Unknown \(tableID)#\(elementID)", via: "fixture")
         }
-        executedActions.append("ax_set_value:\(tableID)#\(elementID):\(text):submit=\(submit)")
-        return ToolExecutionResult(ok: true, detail: "Set #\(elementID) '\(el.displayName)' to \"\(text)\" (submit=\(submit))", via: "fixture")
+        let suffix = mode.lowercased() == "append" ? ":mode=append" : ""
+        executedActions.append("ax_set_value:\(tableID)#\(elementID):\(text):submit=\(submit)\(suffix)")
+        return ToolExecutionResult(ok: true, detail: "Set #\(elementID) '\(el.displayName)' to \"\(text)\" (submit=\(submit), mode=\(mode))", via: "fixture")
     }
 
-    public func keyChord(_ combo: String) -> ToolExecutionResult {
-        executedActions.append("key_chord:\(combo)")
-        return ToolExecutionResult(ok: true, detail: "Pressed \(combo)", via: "fixture")
+    public func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult {
+        let count = min(max(1, repeatCount), 20)
+        for _ in 0..<count {
+            executedActions.append("key_chord:\(combo)")
+        }
+        return ToolExecutionResult(ok: true, detail: count > 1 ? "Pressed \(combo) x\(count)" : "Pressed \(combo)", via: "fixture")
     }
 
     public func typeText(_ text: String) -> ToolExecutionResult {
