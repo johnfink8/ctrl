@@ -182,18 +182,26 @@ public final class DesktopExecutor: @unchecked Sendable {
             }
         }
         if !wrote {
-            // Electron/web-editor fallback: click center to focus renderer caret, pause 35ms, then type Unicode.
+            // Electron/web-editor fallback: click center to focus renderer caret, pause 35ms, then
+            // paste via clipboard-preserving Cmd+V for long/multi-line text (avoids CGEvent drops
+            // and preserves newlines in chat composers) or type short single-line Unicode directly.
             if let center = entry.snapshot.center {
                 let clickEvents = EventPlanner.clickGlobal(x: center.x, y: center.y)
-                let typeEvents = EventPlanner.typeUnicode(text)
                 do {
                     try postAll(clickEvents, to: .system)
                     usleep(35_000)
-                    try postAll(typeEvents, to: .system)
-                    wrote = true
-                    via = "hid-type-fallback"
+                    if Self.shouldUsePasteForText(text) {
+                        _ = try pastePreservingClipboard(text)
+                        wrote = true
+                        via = "hid-paste-fallback"
+                    } else {
+                        let typeEvents = EventPlanner.typeUnicode(text)
+                        try postAll(typeEvents, to: .system)
+                        wrote = true
+                        via = "hid-type-fallback"
+                    }
                 } catch {
-                    return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: "hid-events", planned: clickEvents + typeEvents)
+                    return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: "hid-events", planned: clickEvents)
                 }
             }
         }
@@ -283,8 +291,62 @@ public final class DesktopExecutor: @unchecked Sendable {
     }
 
     public func typeText(_ text: String) -> ToolExecutionResult {
+        if !dryRun && Self.shouldUsePasteForText(text) {
+            injected.begin()
+            defer { injected.end() }
+            do {
+                let planned = try pastePreservingClipboard(text)
+                return ToolExecutionResult(
+                    ok: true,
+                    detail: "Pasted \(text.count) chars",
+                    via: "hid-paste",
+                    planned: planned
+                )
+            } catch {
+                return ToolExecutionResult(ok: false, errorCode: "post_failed", detail: "\(error)", via: "hid-paste")
+            }
+        }
         let events = EventPlanner.typeUnicode(text, held: currentHeld)
         return runEvents(events, label: "type_text(\(text.count) chars)")
+    }
+
+    private static func shouldUsePasteForText(_ text: String) -> Bool {
+        text.count > 60 || text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
+    }
+
+    /// Pastes `text` via `NSPasteboard.general` + `⌘V` while saving and restoring the user's
+    /// previous clipboard contents so long/multi-line text lands cleanly in Electron/macOS editors
+    /// without dropping characters around newlines or prematurely submitting chat composers.
+    private func pastePreservingClipboard(_ text: String) throws -> [OSEvent] {
+        let pb = NSPasteboard.general
+        let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
+            item.types.compactMap { type in
+                item.data(forType: type).map { (type, $0) }
+            }
+        }
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+
+        let pasteEvents = EventPlanner.pressKeys(["cmd", "v"], held: currentHeld)
+        try postAll(pasteEvents, to: .system)
+        usleep(90_000)
+
+        // Restore previous clipboard only if nothing else replaced it while pasting.
+        if pb.string(forType: .string) == text {
+            pb.clearContents()
+            if !savedItems.isEmpty {
+                let restored: [NSPasteboardItem] = savedItems.compactMap { pairs in
+                    guard !pairs.isEmpty else { return nil }
+                    let item = NSPasteboardItem()
+                    for (t, d) in pairs { item.setData(d, forType: t) }
+                    return item
+                }
+                if !restored.isEmpty {
+                    _ = pb.writeObjects(restored)
+                }
+            }
+        }
+        return pasteEvents
     }
 
     // MARK: - OS-Native App / URL / Clipboard

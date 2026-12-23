@@ -521,7 +521,7 @@ struct CtrlCoreTests {
         #expect(SafetyGate.evaluate(allowedBrowserRead) == .allow)
     }
 
-    @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events")
+    @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events and splits newlines into Return")
     func unicodeChunking() {
         let text = String(repeating: "a", count: 45)
         let events = EventPlanner.typeUnicode(text)
@@ -529,6 +529,11 @@ struct CtrlCoreTests {
         #expect(events[0].text?.utf16.count == 20)
         #expect(events[1].text?.utf16.count == 20)
         #expect(events[2].text?.utf16.count == 5)
+
+        let multi = EventPlanner.typeUnicode("line1\r\nline2\nline3")
+        #expect(multi.allSatisfy { ev in ev.kind != .unicode || !(ev.text?.contains("\n") ?? false) })
+        #expect(multi.filter { $0.kind == .keyDown && $0.key == "return" }.count == 2)
+        #expect(multi.filter { $0.kind == .unicode }.compactMap(\.text) == ["line1", "line2", "line3"])
     }
 
     @Test("InputArbiter ignores Ctrl-tagged events, filters Karabiner duplicate flags, and triggers Esc Esc")
