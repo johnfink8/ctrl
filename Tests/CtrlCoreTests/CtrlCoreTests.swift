@@ -217,6 +217,97 @@ struct CtrlCoreTests {
         #expect(decoded.pushToTalkTrigger == .rightControl)
         #expect(decoded.coordinateSpace == .norm1000)
         #expect(decoded.schemaVersion == CtrlConfig.currentSchemaVersion)
+        #expect(decoded.sttBackend == .appleDictation)
+        #expect(decoded.commandBarShortcut == "option+space")
+        #expect(decoded.vadSilenceMs == 650)
+    }
+
+    // MARK: - PushToTalkStateMachine (Bare ⌃ Control + Chord Safety)
+
+    @Test("PushToTalk bare Control triggers after hold threshold and finishes cleanly on release")
+    func pttBareControlHoldAndRelease() {
+        var sm = PushToTalkStateMachine(trigger: .controlKey, holdThresholdMs: 180)
+        let ctrlFlag: UInt64 = 0x0004_0000
+
+        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.00)) == .beginPreCapture)
+        #expect(sm.handle(.tick(time: 1.10)) == .none) // too early
+        #expect(sm.handle(.tick(time: 1.19)) == .startListening)
+        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 2.50)) == .finishListening)
+        #expect(sm.state == .idle)
+    }
+
+    @Test("PushToTalk bare Control aborts cleanly on Ctrl+C, Ctrl+Click, Ctrl+Cmd, and quick tap")
+    func pttBareControlChordSafety() {
+        var sm = PushToTalkStateMachine(trigger: .controlKey, holdThresholdMs: 180)
+        let ctrlFlag: UInt64 = 0x0004_0000
+        let cmdFlag: UInt64 = 0x0010_0000
+
+        // Ctrl+C never enters listening
+        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.00)) == .beginPreCapture)
+        #expect(sm.handle(.keyDown(keyCode: 8, flags: ctrlFlag, time: 1.05)) == .cancelPreCapture) // 'c'
+        #expect(sm.handle(.tick(time: 1.50)) == .none)
+        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 1.60)) == .none)
+
+        // Ctrl+Click aborts cleanly
+        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 2.00)) == .beginPreCapture)
+        #expect(sm.handle(.mouseDown(time: 2.04)) == .cancelPreCapture)
+        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 2.20)) == .none)
+
+        // Ctrl+Cmd aborts cleanly
+        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 3.00)) == .beginPreCapture)
+        #expect(sm.handle(.flagsChanged(flags: ctrlFlag | cmdFlag, keyCode: 55, time: 3.05)) == .cancelPreCapture)
+        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 3.20)) == .none)
+
+        // Quick tap < 180 ms cancels pre-capture without listening
+        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 4.00)) == .beginPreCapture)
+        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 4.08)) == .cancelPreCapture)
+        #expect(sm.state == .idle)
+    }
+
+    @Test("PushToTalk respects Left-only vs Right-only Control and custom combos")
+    func pttLeftRightAndCustom() {
+        var rightOnly = PushToTalkStateMachine(trigger: .rightControl, holdThresholdMs: 100)
+        let ctrlFlag: UInt64 = 0x0004_0000
+        #expect(rightOnly.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.0)) == .none) // Left ignored
+        #expect(rightOnly.handle(.flagsChanged(flags: ctrlFlag, keyCode: 62, time: 1.0)) == .beginPreCapture) // Right accepted
+
+        var custom = PushToTalkStateMachine(trigger: .customCombo("option+space"), holdThresholdMs: 180)
+        let optFlag: UInt64 = 0x0008_0000
+        #expect(custom.handle(.keyDown(keyCode: 49, flags: optFlag, time: 1.0)) == .startListening)
+        #expect(custom.handle(.keyUp(keyCode: 49, flags: optFlag, time: 2.0)) == .finishListening)
+    }
+
+    // MARK: - LocalEOSDetector
+
+    @Test("LocalEOSDetector detects speech onset, ignores brief clicks, and fires EOS after trailing silence")
+    func localEOSDetectorBehavior() {
+        var eos = LocalEOSDetector(sensitivity: 0.5, silenceTimeoutMs: 600, minSpeechDurationMs: 200, onsetFramesRequired: 2)
+
+        // Ambient silence frames keep phase idle
+        for i in 0..<5 {
+            #expect(eos.feed(rms: 0.005, at: Double(i) * 0.04) == .none)
+        }
+
+        // Single-frame desk click does not trigger
+        #expect(eos.feed(rms: 0.15, at: 0.24) == .none)
+        #expect(eos.feed(rms: 0.005, at: 0.28) == .none)
+        #expect(eos.phase == .idle)
+
+        // Sustained speech triggers onset then ends cleanly after 600ms trailing silence
+        #expect(eos.feed(rms: 0.12, at: 1.00) == .none)
+        #expect(eos.feed(rms: 0.14, at: 1.04) == .speechStarted)
+        for step in 1...10 {
+            #expect(eos.feed(rms: 0.10, at: 1.04 + Double(step) * 0.04) == .none) // speech until 1.44s
+        }
+        // Trailing silence
+        #expect(eos.feed(rms: 0.004, at: 1.70) == .none)
+        let end = eos.feed(rms: 0.004, at: 2.10) // 0.66s after last voice
+        if case .speechEnded(let dur) = end {
+            #expect(dur > 1.0)
+        } else {
+            Issue.record("Expected speechEnded after trailing silence, got \(end)")
+        }
+        #expect(eos.phase == .idle)
     }
 
     @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events")

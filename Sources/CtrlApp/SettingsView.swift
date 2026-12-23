@@ -1,0 +1,540 @@
+import AppKit
+import AVFoundation
+import CtrlCore
+import CtrlInference
+import CtrlSystem
+import SwiftUI
+
+/// Comprehensive 4-pane native macOS Settings window controlling EVERYTHING in `ctrl`.
+/// Zero hand-written config files, zero env vars, instant live-apply on every control.
+struct SettingsRootView: View {
+    let controller: AppController
+
+    var body: some View {
+        TabView {
+            ServerSettingsPane(controller: controller)
+                .tabItem { Label("Server", systemImage: "server.rack") }
+            InteractionSettingsPane(controller: controller)
+                .tabItem { Label("Interaction & Voice", systemImage: "waveform") }
+            SafetySettingsPane(controller: controller)
+                .tabItem { Label("Safety & Permissions", systemImage: "shield") }
+            MemorySettingsPane(controller: controller)
+                .tabItem { Label("Memory & System", systemImage: "brain") }
+        }
+        .frame(width: 600, height: 500)
+        .onAppear {
+            controller.refreshPermissionsAndDevices()
+            controller.reloadMemorySnapshots()
+        }
+    }
+}
+
+// MARK: - 1. Server Pane
+
+private struct ServerSettingsPane: View {
+    let controller: AppController
+    @State private var urlDraft: String = ""
+    @State private var sttModelDraft: String = ""
+
+    var body: some View {
+        Form {
+            Section("Inference Server (infer / sfnx)") {
+                HStack {
+                    TextField("Base URL", text: $urlDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: urlDraft) { _, next in
+                            let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let u = URL(string: trimmed), u.scheme == "http" || u.scheme == "https", u.host != nil {
+                                controller.applyConfig { $0.serverBaseURL = u }
+                            }
+                        }
+                    Button {
+                        Task { await controller.discoverAndWarmUp() }
+                    } label: {
+                        if controller.isDiscoveringModels {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Discover Models")
+                        }
+                    }
+                    .disabled(controller.isDiscoveringModels)
+                }
+
+                LabeledContent("Status") {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(controller.isServerReachable ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(controller.serverStatusText)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Picker("Chat / Vision Model", selection: Binding(
+                    get: { controller.config.modelID },
+                    set: { id in controller.applyConfig { $0.modelID = id } }
+                )) {
+                    let ids = Set([controller.config.modelID] + controller.discoveredModels.map(\.id)).sorted()
+                    ForEach(ids, id: \.self) { id in
+                        Text(id).tag(id)
+                    }
+                }
+
+                Picker("Thinking Mode", selection: Binding(
+                    get: { controller.config.thinkingMode },
+                    set: { m in controller.applyConfig { $0.thinkingMode = m } }
+                )) {
+                    Text("Off (Fastest — recommended)").tag(ThinkingMode.off)
+                    Text("Escalate on complex / stuck").tag(ThinkingMode.escalate)
+                    Text("Always On").tag(ThinkingMode.on)
+                }
+
+                Picker("Visual Coordinates", selection: Binding(
+                    get: { controller.config.coordinateSpace },
+                    set: { c in controller.applyConfig { $0.coordinateSpace = c } }
+                )) {
+                    Text("norm1000 (0..1000, verified for Qwen4)").tag(CoordinateSpace.norm1000)
+                    Text("Raw Pixels").tag(CoordinateSpace.pixels)
+                }
+            }
+
+            Section("Speech-to-Text Backend") {
+                Picker("STT Provider", selection: Binding(
+                    get: { controller.config.sttBackend },
+                    set: { b in controller.applyConfig { $0.sttBackend = b } }
+                )) {
+                    ForEach(STTBackendChoice.allCases, id: \.self) { choice in
+                        Text(choice.displayName).tag(choice)
+                    }
+                }
+
+                if controller.config.sttBackend == .sfnx {
+                    TextField("sfnx STT Model", text: $sttModelDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: sttModelDraft) { _, next in
+                            let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty { controller.applyConfig { $0.sttModelID = clean } }
+                        }
+                }
+            }
+
+            Section("Timeouts") {
+                Stepper(
+                    "Action TTFT Timeout: \(Int(controller.config.actionTimeoutSeconds)) s",
+                    value: Binding(
+                        get: { Int(controller.config.actionTimeoutSeconds) },
+                        set: { v in controller.applyConfig { $0.actionTimeoutSeconds = TimeInterval(v) } }
+                    ),
+                    in: 5...60,
+                    step: 5
+                )
+                Stepper(
+                    "Vision / Escalation Timeout: \(Int(controller.config.visionTimeoutSeconds)) s",
+                    value: Binding(
+                        get: { Int(controller.config.visionTimeoutSeconds) },
+                        set: { v in controller.applyConfig { $0.visionTimeoutSeconds = TimeInterval(v) } }
+                    ),
+                    in: 15...180,
+                    step: 15
+                )
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            urlDraft = controller.config.serverBaseURL.absoluteString
+            sttModelDraft = controller.config.sttModelID
+        }
+    }
+}
+
+// MARK: - 2. Interaction & Voice Pane
+
+private struct InteractionSettingsPane: View {
+    let controller: AppController
+    @State private var customPTTDraft = ""
+    @State private var commandBarDraft = ""
+
+    private enum PTTChoice: String, CaseIterable, Identifiable {
+        case controlKey = "⌃ Control (Left or Right)"
+        case leftControl = "Left Control (⌃)"
+        case rightControl = "Right Control (⌃)"
+        case rightOption = "Right Option (⌥)"
+        case fnKey = "Fn / Globe"
+        case custom = "Custom Key Combo…"
+        var id: String { rawValue }
+    }
+
+    private var selectedPTTChoice: PTTChoice {
+        switch controller.config.pushToTalkTrigger {
+        case .controlKey: return .controlKey
+        case .leftControl: return .leftControl
+        case .rightControl: return .rightControl
+        case .rightOption: return .rightOption
+        case .fnKey: return .fnKey
+        case .customCombo: return .custom
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section("Push-to-Talk & Shortcuts") {
+                Picker("Push-to-Talk Key", selection: Binding(
+                    get: { selectedPTTChoice },
+                    set: { choice in
+                        switch choice {
+                        case .controlKey: controller.applyConfig { $0.pushToTalkTrigger = .controlKey }
+                        case .leftControl: controller.applyConfig { $0.pushToTalkTrigger = .leftControl }
+                        case .rightControl: controller.applyConfig { $0.pushToTalkTrigger = .rightControl }
+                        case .rightOption: controller.applyConfig { $0.pushToTalkTrigger = .rightOption }
+                        case .fnKey: controller.applyConfig { $0.pushToTalkTrigger = .fnKey }
+                        case .custom:
+                            let combo = customPTTDraft.isEmpty ? "option+space" : customPTTDraft
+                            controller.applyConfig { $0.pushToTalkTrigger = .customCombo(combo) }
+                        }
+                    }
+                )) {
+                    ForEach(PTTChoice.allCases) { c in
+                        Text(c.rawValue).tag(c)
+                    }
+                }
+
+                if selectedPTTChoice == .custom {
+                    TextField("Custom Combo (e.g. option+space)", text: $customPTTDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: customPTTDraft) { _, next in
+                            if Keys.parseCombo(next) != nil {
+                                controller.applyConfig { $0.pushToTalkTrigger = .customCombo(next) }
+                            }
+                        }
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Modifier Hold Threshold")
+                            Spacer()
+                            Text("\(controller.config.modifierHoldThresholdMs) ms")
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(controller.config.modifierHoldThresholdMs) },
+                                set: { v in controller.applyConfig { $0.modifierHoldThresholdMs = Int(v.rounded()) } }
+                            ),
+                            in: 80...400,
+                            step: 10
+                        )
+                        Text("Prevents Ctrl+C, Ctrl+R, and Ctrl+Click shortcuts from triggering voice input.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                TextField("Command Bar Shortcut", text: $commandBarDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: commandBarDraft) { _, next in
+                        if Keys.parseCombo(next) != nil {
+                            controller.applyConfig { $0.commandBarShortcut = next }
+                        }
+                    }
+            }
+
+            Section("Microphone & Hands-Free Live Mode") {
+                HStack {
+                    Picker("Microphone", selection: Binding(
+                        get: { controller.config.microphoneDeviceID ?? 0 },
+                        set: { id in controller.applyConfig { $0.microphoneDeviceID = id == 0 ? nil : id } }
+                    )) {
+                        Text("System Default").tag(UInt32(0))
+                        ForEach(controller.availableMicrophones) { dev in
+                            Text(dev.isDefault ? "\(dev.name) (Default)" : dev.name).tag(dev.id)
+                        }
+                    }
+                    Button("Refresh") {
+                        controller.refreshPermissionsAndDevices()
+                    }
+                }
+
+                Toggle("Enable Hands-Free Live Listening (Local EOS VAD)", isOn: Binding(
+                    get: { controller.config.liveVADEnabled },
+                    set: { on in controller.applyConfig { $0.liveVADEnabled = on } }
+                ))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("VAD Sensitivity")
+                        Spacer()
+                        Text(String(format: "%.0f%%", controller.config.vadSensitivity * 100))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { controller.config.vadSensitivity },
+                            set: { v in controller.applyConfig { $0.vadSensitivity = v } }
+                        ),
+                        in: 0.1...1.0,
+                        step: 0.05
+                    )
+                }
+
+                Stepper(
+                    "End-of-Speech Trailing Silence: \(controller.config.vadSilenceMs) ms",
+                    value: Binding(
+                        get: { controller.config.vadSilenceMs },
+                        set: { v in controller.applyConfig { $0.vadSilenceMs = v } }
+                    ),
+                    in: 300...1500,
+                    step: 50
+                )
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            commandBarDraft = controller.config.commandBarShortcut
+            if case .customCombo(let c) = controller.config.pushToTalkTrigger {
+                customPTTDraft = c
+            }
+        }
+    }
+}
+
+// MARK: - 3. Safety & Permissions Pane
+
+private struct SafetySettingsPane: View {
+    let controller: AppController
+    @State private var newExcludedBundle = ""
+
+    var body: some View {
+        Form {
+            Section("macOS Permissions") {
+                permissionRow(
+                    title: "Accessibility (AX + Hotkeys + Input)",
+                    granted: controller.hasAccessibility,
+                    buttonTitle: "Request / Open Settings"
+                ) {
+                    _ = AXPermission.check(prompt: true)
+                    openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                }
+
+                permissionRow(
+                    title: "Screen Recording (Vision on Demand)",
+                    granted: controller.hasScreenRecording,
+                    buttonTitle: "Open Settings"
+                ) {
+                    openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                }
+
+                permissionRow(
+                    title: "Microphone (Voice Input)",
+                    granted: controller.micPermission == .authorized,
+                    buttonTitle: controller.micPermission == .notDetermined ? "Request" : "Open Settings"
+                ) {
+                    if controller.micPermission == .notDetermined {
+                        AVCaptureDevice.requestAccess(for: .audio) { _ in
+                            Task { @MainActor in controller.refreshPermissionsAndDevices() }
+                        }
+                    } else {
+                        openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+                    }
+                }
+
+                LabeledContent("Global Hotkey Tap") {
+                    Text(controller.hotkeysActive ? "Active" : (controller.hotkeysError ?? "Inactive"))
+                        .foregroundStyle(controller.hotkeysActive ? .green : .orange)
+                }
+
+                Button("Re-check Permissions") {
+                    controller.refreshPermissionsAndDevices()
+                }
+            }
+
+            Section("Takeover & Safety Policy") {
+                Picker("Pointer Takeover Sensitivity", selection: Binding(
+                    get: { controller.config.pointerTolerance },
+                    set: { t in controller.applyConfig { $0.pointerTolerance = t } }
+                )) {
+                    Text("Sensitive (smallest move yields)").tag(PointerTolerance.sensitive)
+                    Text("Standard").tag(PointerTolerance.standard)
+                    Text("Assistive (ignores minor drift)").tag(PointerTolerance.assistive)
+                }
+
+                Text("Destructive actions, shell command submits, external sends (Mail/Slack/Messages), URL exfiltration, and permanent memory writes always require explicit Allow clicks. Press Esc twice at any time to kill all activity.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Excluded Apps (Never Read or Controlled)") {
+                ForEach(controller.config.excludedBundleIDs, id: \.self) { bid in
+                    HStack {
+                        Text(bid).font(.system(.body, design: .monospaced))
+                        Spacer()
+                        Button(role: .destructive) {
+                            controller.applyConfig { $0.excludedBundleIDs.removeAll { $0 == bid } }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                HStack {
+                    TextField("Add bundle ID (e.g. com.example.vault)", text: $newExcludedBundle)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Add") {
+                        let clean = newExcludedBundle.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !clean.isEmpty else { return }
+                        controller.applyConfig {
+                            if !$0.excludedBundleIDs.contains(clean) { $0.excludedBundleIDs.append(clean) }
+                        }
+                        newExcludedBundle = ""
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private func permissionRow(title: String, granted: Bool, buttonTitle: String, action: @escaping () -> Void) -> some View {
+        HStack {
+            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .foregroundStyle(granted ? .green : .orange)
+            Text(title)
+            Spacer()
+            if !granted {
+                Button(buttonTitle, action: action)
+                    .controlSize(.small)
+            } else {
+                Text("Granted").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func openSystemSettings(_ urlString: String) {
+        if let u = URL(string: urlString) {
+            NSWorkspace.shared.open(u)
+        }
+    }
+}
+
+// MARK: - 4. Memory & System Pane
+
+private struct MemorySettingsPane: View {
+    let controller: AppController
+    @State private var profileDraft = ""
+    @State private var newRuleBundle = ""
+    @State private var newRuleText = ""
+    @State private var newHotword = ""
+    @State private var historyQuery = ""
+
+    var body: some View {
+        Form {
+            Section("User Profile (Cached Zone 1 — Stored in SQLite)") {
+                TextEditor(text: $profileDraft)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(minHeight: 80)
+                    .onChange(of: profileDraft) { _, next in
+                        controller.saveProfile(next)
+                    }
+                HStack {
+                    Text("Live-saved to SQLite. Start a New Thread to refresh cached Zone 1.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Apply to New Thread") {
+                        Task { await controller.resetThreadAndWarmUp() }
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            Section("Remembered App & Global Rules (\(controller.appRules.count))") {
+                ForEach(controller.appRules, id: \.id) { rule in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(rule.ruleText)
+                            Text(rule.bundleID ?? "Global")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            controller.deleteRule(id: rule.id)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                HStack {
+                    TextField("Rule text", text: $newRuleText)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Bundle ID (optional)", text: $newRuleBundle)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 150)
+                    Button("Add") {
+                        controller.addRule(bundleID: newRuleBundle, text: newRuleText)
+                        newRuleText = ""
+                        newRuleBundle = ""
+                    }
+                }
+            }
+
+            Section("STT Hotwords (\(controller.hotwords.count) stored, top 95 active)") {
+                HStack {
+                    TextField("Add custom term (e.g. sfnx, Ghostty)", text: $newHotword)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Pin Term") {
+                        controller.addHotword(term: newHotword, pinned: true)
+                        newHotword = ""
+                    }
+                }
+                ForEach(controller.hotwords.prefix(15), id: \.term) { hw in
+                    HStack {
+                        Text(hw.term).font(.system(.body, design: .monospaced))
+                        Text("(\(hw.source), \(hw.hits))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            controller.togglePinHotword(hw)
+                        } label: {
+                            Image(systemName: hw.pinned ? "pin.fill" : "pin")
+                        }
+                        .buttonStyle(.plain)
+                        Button(role: .destructive) {
+                            controller.deleteHotword(term: hw.term)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Section("Episodic History Search (SQLite FTS5)") {
+                HStack {
+                    TextField("Search past tasks…", text: $historyQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: historyQuery) { _, q in controller.searchHistory(q) }
+                }
+                ForEach(Array(controller.historyResults.enumerated()), id: \.offset) { _, entry in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.summary)
+                        if !entry.apps.isEmpty {
+                            Text(entry.apps).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            Section("System Inventory Snapshot") {
+                Text(controller.inventory.formattedPromptBlock())
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            profileDraft = controller.profileText
+            controller.reloadMemorySnapshots()
+        }
+    }
+}

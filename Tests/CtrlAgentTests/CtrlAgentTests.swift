@@ -503,4 +503,30 @@ struct CtrlAgentTests {
         #expect(res.status == .cancelled)
         #expect(await env.heldReleaseCount == 1)
     }
+
+    @Test("HotwordBuilder prioritizes pinned and learned terms, includes AX/projects, and caps at 95")
+    func hotwordBuilderRankingAndCap() throws {
+        let store = try CtrlStore(path: ":memory:")
+        try store.upsertHotword(term: "sfnx", source: "user", pinned: true)
+        try store.upsertHotword(term: "Qwen4", source: "learned_stt")
+        let inv = SystemInventory(
+            osVersion: "26.6", hostName: "mac", displays: [],
+            installedApps: (1...100).map { "App\($0)" },
+            projects: ["ctrl", "atlas"],
+            defaultBrowser: "Safari"
+        )
+        let ax = [AXElementInfo(role: "AXButton", title: "Restart Worker 2", x: 0, y: 0, w: 80, h: 24)]
+        let terms = HotwordBuilder.build(
+            store: store,
+            inventory: inv,
+            activeAXElements: ax,
+            profileText: "Prefer Ghostty and FlashAttention on V100"
+        )
+        #expect(terms.count == HotwordBuilder.maxTerms)
+        #expect(terms[0] == "sfnx")
+        #expect(terms[1] == "Qwen4")
+        #expect(terms[2] == "Restart Worker 2")
+        #expect(terms.contains("ctrl"))
+        #expect(terms.contains("atlas"))
+    }
 }

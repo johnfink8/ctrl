@@ -201,4 +201,14 @@ struct CtrlInferenceTests {
         #expect(list.count == AppleDictationSTT.maxContextualTerms)
         #expect(list.first == "Term1")
     }
+
+    @Test("WAVEncoder emits valid 44-byte RIFF WAVE header around PCM16 data")
+    func wavHeaderValidity() {
+        let pcm = Data(repeating: 0x11, count: 960)
+        let wav = WAVEncoder.encodePCM16Mono(pcm, sampleRate: 24_000)
+        #expect(wav.count == 44 + 960)
+        #expect(String(decoding: wav.prefix(4), as: UTF8.self) == "RIFF")
+        #expect(String(decoding: wav[8..<12], as: UTF8.self) == "WAVE")
+        #expect(String(decoding: wav[36..<40], as: UTF8.self) == "data")
+    }
 }

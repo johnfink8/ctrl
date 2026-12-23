@@ -180,84 +180,116 @@ public final class CtrlStore: @unchecked Sendable {
     public static let currentSchemaVersion: Int32 = 1
 
     private func migrate() throws {
-        // Set busy_timeout BEFORE journal_mode=WAL so simultaneous opens wait cleanly instead of throwing SQLITE_BUSY.
-        try exec("PRAGMA busy_timeout = 5000;")
-        try exec("PRAGMA journal_mode = WAL;")
-        try exec("PRAGMA foreign_keys = ON;")
+        // Set C-level busy_timeout immediately before any PRAGMA or DDL.
+        sqlite3_busy_timeout(db, 5000)
 
-        let existingVersion = try readUserVersion()
-        if existingVersion > Self.currentSchemaVersion {
-            throw StoreError.openFailed("Database schema version \(existingVersion) is newer than supported version \(Self.currentSchemaVersion)")
+        // Switching a brand-new database to WAL mode and running initial DDL across simultaneous
+        // openers can return SQLITE_BUSY on lock upgrade even with busy_timeout set.
+        // Serialize migration cleanly with BEGIN IMMEDIATE and bounded busy-retry.
+        try runWithBusyRetry {
+            try exec("PRAGMA journal_mode = WAL;")
+            try exec("PRAGMA foreign_keys = ON;")
+
+            let existingVersion = try readUserVersion()
+            if existingVersion > Self.currentSchemaVersion {
+                throw StoreError.openFailed("Database schema version \(existingVersion) is newer than supported version \(Self.currentSchemaVersion)")
+            }
+            if existingVersion == Self.currentSchemaVersion {
+                return
+            }
+
+            try exec("BEGIN IMMEDIATE;")
+            do {
+                let versionInTx = try readUserVersion()
+                if versionInTx < Self.currentSchemaVersion {
+                    try exec("""
+                    CREATE TABLE IF NOT EXISTS profile (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        text TEXT NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS app_rules (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        bundle_id TEXT,
+                        rule_text TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_app_rules_bundle ON app_rules(bundle_id);
+
+                    CREATE TABLE IF NOT EXISTS threads (
+                        id TEXT PRIMARY KEY,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL,
+                        summary TEXT
+                    );
+
+                    CREATE TABLE IF NOT EXISTS turns (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        thread_id TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        content TEXT,
+                        tool_calls_json TEXT,
+                        tool_call_id TEXT,
+                        tool_name TEXT,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_turns_thread ON turns(thread_id, id);
+
+                    CREATE TABLE IF NOT EXISTS hotwords (
+                        term TEXT PRIMARY KEY COLLATE NOCASE,
+                        source TEXT NOT NULL,
+                        hits INTEGER NOT NULL DEFAULT 1,
+                        last_seen REAL NOT NULL,
+                        pinned INTEGER NOT NULL DEFAULT 0
+                    );
+
+                    CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
+                        summary,
+                        apps,
+                        tags,
+                        created_at UNINDEXED
+                    );
+
+                    CREATE TABLE IF NOT EXISTS traces (
+                        id TEXT PRIMARY KEY,
+                        thread_id TEXT NOT NULL,
+                        user_text TEXT NOT NULL,
+                        front_app TEXT,
+                        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                        cached_tokens INTEGER NOT NULL DEFAULT 0,
+                        completion_tokens INTEGER NOT NULL DEFAULT 0,
+                        ttft_ms REAL,
+                        total_ms REAL NOT NULL DEFAULT 0,
+                        tool_calls_count INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL,
+                        error TEXT,
+                        detail_json TEXT,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at DESC);
+                    PRAGMA user_version = \(Self.currentSchemaVersion);
+                    """)
+                }
+                try exec("COMMIT;")
+            } catch {
+                _ = try? exec("ROLLBACK;")
+                throw error
+            }
         }
+    }
 
-        try exec("""
-        CREATE TABLE IF NOT EXISTS profile (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            text TEXT NOT NULL,
-            updated_at REAL NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS app_rules (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            bundle_id TEXT,
-            rule_text TEXT NOT NULL,
-            created_at REAL NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_app_rules_bundle ON app_rules(bundle_id);
-
-        CREATE TABLE IF NOT EXISTS threads (
-            id TEXT PRIMARY KEY,
-            created_at REAL NOT NULL,
-            updated_at REAL NOT NULL,
-            summary TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS turns (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            thread_id TEXT NOT NULL,
-            role TEXT NOT NULL,
-            content TEXT,
-            tool_calls_json TEXT,
-            tool_call_id TEXT,
-            tool_name TEXT,
-            created_at REAL NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_turns_thread ON turns(thread_id, id);
-
-        CREATE TABLE IF NOT EXISTS hotwords (
-            term TEXT PRIMARY KEY COLLATE NOCASE,
-            source TEXT NOT NULL,
-            hits INTEGER NOT NULL DEFAULT 1,
-            last_seen REAL NOT NULL,
-            pinned INTEGER NOT NULL DEFAULT 0
-        );
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
-            summary,
-            apps,
-            tags,
-            created_at UNINDEXED
-        );
-
-        CREATE TABLE IF NOT EXISTS traces (
-            id TEXT PRIMARY KEY,
-            thread_id TEXT NOT NULL,
-            user_text TEXT NOT NULL,
-            front_app TEXT,
-            prompt_tokens INTEGER NOT NULL DEFAULT 0,
-            cached_tokens INTEGER NOT NULL DEFAULT 0,
-            completion_tokens INTEGER NOT NULL DEFAULT 0,
-            ttft_ms REAL,
-            total_ms REAL NOT NULL DEFAULT 0,
-            tool_calls_count INTEGER NOT NULL DEFAULT 0,
-            status TEXT NOT NULL,
-            error TEXT,
-            detail_json TEXT,
-            created_at REAL NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at DESC);
-        PRAGMA user_version = \(Self.currentSchemaVersion);
-        """)
+    private func runWithBusyRetry(_ body: () throws -> Void) throws {
+        var attempt = 0
+        while true {
+            do {
+                try body()
+                return
+            } catch let StoreError.sqlFailed(msg) where (msg.contains("locked") || msg.contains("busy")) && attempt < 10 {
+                attempt += 1
+                usleep(useconds_t(10_000 * attempt))
+            }
+        }
     }
 
     public func readUserVersion() throws -> Int32 {
@@ -450,6 +482,25 @@ public final class CtrlStore: @unchecked Sendable {
             ))
         }
         return out
+    }
+
+    public func deleteHotword(term: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let stmt = try prepare("DELETE FROM hotwords WHERE term = ?")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, term)
+        try stepDone(stmt)
+    }
+
+    public func setHotwordPinned(term: String, pinned: Bool) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let stmt = try prepare("UPDATE hotwords SET pinned = ? WHERE term = ?")
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int(stmt, 1, pinned ? 1 : 0)
+        bindText(stmt, 2, term)
+        try stepDone(stmt)
     }
 
     // MARK: - Episodic History (SQLite FTS5)

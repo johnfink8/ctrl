@@ -44,23 +44,54 @@ public enum PushToTalkTrigger: Codable, Equatable, Sendable {
     case customCombo(String)
 }
 
+public enum STTBackendChoice: String, Codable, CaseIterable, Equatable, Sendable {
+    case appleDictation = "apple_dictation"
+    case sfnx = "sfnx"
+
+    public var displayName: String {
+        switch self {
+        case .appleDictation: return "Apple On-Device (ANE)"
+        case .sfnx: return "sfnx Server (/v1/audio/transcriptions)"
+        }
+    }
+}
+
 public struct CtrlConfig: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
 
     public var schemaVersion: Int
     public var serverBaseURL: URL
     public var modelID: String
     public var thinkingMode: ThinkingMode
     public var coordinateSpace: CoordinateSpace
+    public var sttBackend: STTBackendChoice
+    public var sttModelID: String
     public var pushToTalkTrigger: PushToTalkTrigger
     /// Hold duration (ms) before bare modifier PTT engages, preventing misfires on `Ctrl+C` etc.
     public var modifierHoldThresholdMs: Int
+    public var commandBarShortcut: String
+    /// CoreAudio input device ID; `nil` means system default microphone.
+    public var microphoneDeviceID: UInt32?
     public var liveVADEnabled: Bool
+    /// Speech detection sensitivity in `0.1...1.0` (higher = triggers on quieter speech).
+    public var vadSensitivity: Double
+    /// Trailing silence duration (ms) after speech before hands-free Live mode dispatches.
+    public var vadSilenceMs: Int
+    public var pointerTolerance: PointerTolerance
+    /// Bundle IDs where `ctrl` never captures AX/screen or posts input (e.g. password managers).
+    public var excludedBundleIDs: [String]
     public var actionTimeoutSeconds: TimeInterval
     public var visionTimeoutSeconds: TimeInterval
     public var sttTimeoutSeconds: TimeInterval
     public var maxScreenshotEdge: Int
     public var jpegQuality: Double
+
+    public static let defaultExcludedBundleIDs: [String] = [
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.apple.keychainaccess",
+        "com.apple.Passwords",
+    ]
 
     public init(
         schemaVersion: Int = CtrlConfig.currentSchemaVersion,
@@ -68,9 +99,17 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         modelID: String = Ctrl.defaultModelID,
         thinkingMode: ThinkingMode = .off,
         coordinateSpace: CoordinateSpace = .norm1000,
+        sttBackend: STTBackendChoice = .appleDictation,
+        sttModelID: String = "whisper-1",
         pushToTalkTrigger: PushToTalkTrigger = .controlKey,
         modifierHoldThresholdMs: Int = 180,
+        commandBarShortcut: String = "option+space",
+        microphoneDeviceID: UInt32? = nil,
         liveVADEnabled: Bool = false,
+        vadSensitivity: Double = 0.5,
+        vadSilenceMs: Int = 650,
+        pointerTolerance: PointerTolerance = .standard,
+        excludedBundleIDs: [String] = CtrlConfig.defaultExcludedBundleIDs,
         actionTimeoutSeconds: TimeInterval = 15,
         visionTimeoutSeconds: TimeInterval = 60,
         sttTimeoutSeconds: TimeInterval = 15,
@@ -82,9 +121,17 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.modelID = modelID
         self.thinkingMode = thinkingMode
         self.coordinateSpace = coordinateSpace
+        self.sttBackend = sttBackend
+        self.sttModelID = sttModelID
         self.pushToTalkTrigger = pushToTalkTrigger
         self.modifierHoldThresholdMs = modifierHoldThresholdMs
+        self.commandBarShortcut = commandBarShortcut
+        self.microphoneDeviceID = microphoneDeviceID
         self.liveVADEnabled = liveVADEnabled
+        self.vadSensitivity = vadSensitivity
+        self.vadSilenceMs = vadSilenceMs
+        self.pointerTolerance = pointerTolerance
+        self.excludedBundleIDs = excludedBundleIDs
         self.actionTimeoutSeconds = actionTimeoutSeconds
         self.visionTimeoutSeconds = visionTimeoutSeconds
         self.sttTimeoutSeconds = sttTimeoutSeconds
@@ -94,13 +141,15 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, serverBaseURL, modelID, thinkingMode, coordinateSpace
-        case pushToTalkTrigger, modifierHoldThresholdMs, liveVADEnabled
+        case sttBackend, sttModelID
+        case pushToTalkTrigger, modifierHoldThresholdMs, commandBarShortcut, microphoneDeviceID
+        case liveVADEnabled, vadSensitivity, vadSilenceMs
+        case pointerTolerance, excludedBundleIDs
         case actionTimeoutSeconds, visionTimeoutSeconds, sttTimeoutSeconds
         case maxScreenshotEdge, jpegQuality
     }
 
-    /// Forward/backward-compatible decoding: adding new fields in future versions preserves
-    /// all previously saved user settings instead of resetting them to defaults.
+    /// Forward/backward-compatible decoding: adding new fields preserves all previously saved settings.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = CtrlConfig()
@@ -109,9 +158,17 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.modelID = try c.decodeIfPresent(String.self, forKey: .modelID) ?? d.modelID
         self.thinkingMode = try c.decodeIfPresent(ThinkingMode.self, forKey: .thinkingMode) ?? d.thinkingMode
         self.coordinateSpace = try c.decodeIfPresent(CoordinateSpace.self, forKey: .coordinateSpace) ?? d.coordinateSpace
+        self.sttBackend = try c.decodeIfPresent(STTBackendChoice.self, forKey: .sttBackend) ?? d.sttBackend
+        self.sttModelID = try c.decodeIfPresent(String.self, forKey: .sttModelID) ?? d.sttModelID
         self.pushToTalkTrigger = try c.decodeIfPresent(PushToTalkTrigger.self, forKey: .pushToTalkTrigger) ?? d.pushToTalkTrigger
         self.modifierHoldThresholdMs = try c.decodeIfPresent(Int.self, forKey: .modifierHoldThresholdMs) ?? d.modifierHoldThresholdMs
+        self.commandBarShortcut = try c.decodeIfPresent(String.self, forKey: .commandBarShortcut) ?? d.commandBarShortcut
+        self.microphoneDeviceID = try c.decodeIfPresent(UInt32.self, forKey: .microphoneDeviceID)
         self.liveVADEnabled = try c.decodeIfPresent(Bool.self, forKey: .liveVADEnabled) ?? d.liveVADEnabled
+        self.vadSensitivity = try c.decodeIfPresent(Double.self, forKey: .vadSensitivity) ?? d.vadSensitivity
+        self.vadSilenceMs = try c.decodeIfPresent(Int.self, forKey: .vadSilenceMs) ?? d.vadSilenceMs
+        self.pointerTolerance = try c.decodeIfPresent(PointerTolerance.self, forKey: .pointerTolerance) ?? d.pointerTolerance
+        self.excludedBundleIDs = try c.decodeIfPresent([String].self, forKey: .excludedBundleIDs) ?? d.excludedBundleIDs
         self.actionTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .actionTimeoutSeconds) ?? d.actionTimeoutSeconds
         self.visionTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .visionTimeoutSeconds) ?? d.visionTimeoutSeconds
         self.sttTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .sttTimeoutSeconds) ?? d.sttTimeoutSeconds
