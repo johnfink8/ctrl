@@ -349,7 +349,9 @@ final class AppController {
                         switch event {
                         case .textDelta(let delta):
                             self.streamingAnswerBuffer.append(delta)
-                            self.setHUD(.answer(text: self.streamingAnswerBuffer, isStreaming: true))
+                            if !self.streamingAnswerBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                self.setHUD(.answer(text: self.streamingAnswerBuffer, isStreaming: true))
+                            }
                         case .toolStarted(let name, _):
                             self.setHUD(.acting(status: Self.friendlyToolStatus(name)))
                         case .toolFinished(_, _, _):
