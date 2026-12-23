@@ -352,17 +352,27 @@ private struct InteractionSettingsPane: View {
             Section("Microphone & Hands-Free Live Mode") {
                 HStack {
                     Picker("Microphone", selection: Binding(
-                        get: { controller.config.microphoneDeviceID ?? 0 },
-                        set: { id in controller.applyConfig { $0.microphoneDeviceID = id == 0 ? nil : id } }
+                        get: { controller.config.microphoneDeviceUID ?? "" },
+                        set: { uid in
+                            controller.applyConfig {
+                                $0.microphoneDeviceUID = uid.isEmpty ? nil : uid
+                                $0.microphoneDeviceID = uid.isEmpty ? nil : AudioDeviceCatalog.deviceID(forUID: uid)
+                            }
+                        }
                     )) {
-                        Text("System Default").tag(UInt32(0))
+                        Text("System Default").tag("")
                         ForEach(controller.availableMicrophones) { dev in
-                            Text(dev.isDefault ? "\(dev.name) (Default)" : dev.name).tag(dev.id)
+                            Text(dev.isDefault ? "\(dev.name) (Default)" : dev.name).tag(dev.uid)
                         }
                     }
                     Button("Refresh") {
                         controller.refreshPermissionsAndDevices()
                     }
+                }
+                if let micStatus = controller.micStatus {
+                    Text(micStatus)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
 
                 Toggle("Enable Hands-Free Live Listening (Local EOS VAD)", isOn: Binding(

@@ -86,8 +86,10 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     /// Hold duration (ms) before bare modifier PTT engages, preventing misfires on `Ctrl+C` etc.
     public var modifierHoldThresholdMs: Int
     public var commandBarShortcut: String
-    /// CoreAudio input device ID; `nil` means system default microphone.
+    /// Legacy volatile CoreAudio input device ID (kept for migration); prefer `microphoneDeviceUID`.
     public var microphoneDeviceID: UInt32?
+    /// Persistent CoreAudio microphone device UID (`nil` means system default microphone).
+    public var microphoneDeviceUID: String?
     public var liveVADEnabled: Bool
     /// Speech detection sensitivity in `0.1...1.0` (higher = triggers on quieter speech).
     public var vadSensitivity: Double
@@ -138,6 +140,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         modifierHoldThresholdMs: Int = 180,
         commandBarShortcut: String = "option+space",
         microphoneDeviceID: UInt32? = nil,
+        microphoneDeviceUID: String? = nil,
         liveVADEnabled: Bool = false,
         vadSensitivity: Double = 0.5,
         vadSilenceMs: Int = 800,
@@ -171,6 +174,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.modifierHoldThresholdMs = modifierHoldThresholdMs
         self.commandBarShortcut = commandBarShortcut
         self.microphoneDeviceID = microphoneDeviceID
+        self.microphoneDeviceUID = microphoneDeviceUID
         self.liveVADEnabled = liveVADEnabled
         self.vadSensitivity = vadSensitivity
         self.vadSilenceMs = vadSilenceMs
@@ -196,7 +200,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case schemaVersion, serverBaseURL, modelID, thinkingMode, coordinateSpace
         case sttBackend, sttModelID, sttLocaleIdentifier
-        case pushToTalkTrigger, modifierHoldThresholdMs, commandBarShortcut, microphoneDeviceID
+        case pushToTalkTrigger, modifierHoldThresholdMs, commandBarShortcut, microphoneDeviceID, microphoneDeviceUID
         case liveVADEnabled, vadSensitivity, vadSilenceMs
         case pointerTolerance, excludedBundleIDs
         case actionTimeoutSeconds, visionTimeoutSeconds, sttTimeoutSeconds
@@ -221,6 +225,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.modifierHoldThresholdMs = try c.decodeIfPresent(Int.self, forKey: .modifierHoldThresholdMs) ?? d.modifierHoldThresholdMs
         self.commandBarShortcut = try c.decodeIfPresent(String.self, forKey: .commandBarShortcut) ?? d.commandBarShortcut
         self.microphoneDeviceID = try c.decodeIfPresent(UInt32.self, forKey: .microphoneDeviceID)
+        self.microphoneDeviceUID = try c.decodeIfPresent(String.self, forKey: .microphoneDeviceUID)
         self.liveVADEnabled = try c.decodeIfPresent(Bool.self, forKey: .liveVADEnabled) ?? d.liveVADEnabled
         self.vadSensitivity = try c.decodeIfPresent(Double.self, forKey: .vadSensitivity) ?? d.vadSensitivity
         self.vadSilenceMs = try c.decodeIfPresent(Int.self, forKey: .vadSilenceMs) ?? d.vadSilenceMs

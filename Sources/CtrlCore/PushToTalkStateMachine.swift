@@ -69,6 +69,80 @@ public struct PushToTalkStateMachine: Sendable {
         state = .idle
     }
 
+    /// Result of processing one input event alongside event-tap handling hints:
+    /// - `swallow`: true when a custom PTT combo's keyDown (including auto-repeats) or keyUp should be consumed.
+    /// - `exemptFromUserTakeover`: true when the event is purely engaging/holding/releasing the configured PTT trigger
+    ///   (so pressing `⌃` to add a follow-up doesn't cancel a running turn; real chords/clicks still trigger takeover).
+    public struct HandlingOutcome: Equatable, Sendable {
+        public var effect: Effect
+        public var swallow: Bool
+        public var exemptFromUserTakeover: Bool
+
+        public init(effect: Effect, swallow: Bool = false, exemptFromUserTakeover: Bool = false) {
+            self.effect = effect
+            self.swallow = swallow
+            self.exemptFromUserTakeover = exemptFromUserTakeover
+        }
+    }
+
+    public mutating func handleWithHints(_ event: InputEvent) -> HandlingOutcome {
+        let wasListening: Bool
+        if case .listening = state { wasListening = true } else { wasListening = false }
+        let wasArming: Bool
+        if case .arming = state { wasArming = true } else { wasArming = false }
+
+        let effect = handle(event)
+
+        switch trigger {
+        case .controlKey, .leftControl, .rightControl, .rightOption, .fnKey:
+            // Exempt pure bare-modifier PTT press/hold/release from user takeover,
+            // while real chords (`Ctrl+C`, `Ctrl+Cmd`, `Ctrl+Click`) still count as user takeover!
+            var exempt = false
+            if case .flagsChanged(let rawFlags, let keyCode, _) = event {
+                let mods = rawFlags & Self.allModifiersMask
+                let otherModsDown = (mods & ~targetModifierFlag) != 0
+                if !otherModsDown && matchesPhysicalKeyCode(keyCode) {
+                    if effect == .beginPreCapture || effect == .startListening || effect == .finishListening ||
+                        (effect == .cancelPreCapture && (wasArming || wasListening)) ||
+                        ((wasArming || wasListening) && effect == .none) {
+                        exempt = true
+                    }
+                }
+            }
+            return HandlingOutcome(effect: effect, swallow: false, exemptFromUserTakeover: exempt)
+
+        case .customCombo(let combo):
+            var swallow = false
+            var exempt = false
+            if let keys = Keys.parseCombo(combo) {
+                let requiredMods = Keys.flags(for: keys.filter(Keys.isModifier))
+                let mainCode = keys.first(where: { !Keys.isModifier($0) }).flatMap { Keys.codes[$0] }
+                switch event {
+                case .keyDown(let code, _, _):
+                    if let mainCode, code == mainCode, (effect == .startListening || wasListening) {
+                        swallow = true
+                        exempt = true
+                    }
+                case .keyUp(let code, _, _):
+                    if let mainCode, code == mainCode, (effect == .finishListening || wasListening) {
+                        swallow = true
+                        exempt = true
+                    }
+                case .flagsChanged(let rawFlags, _, _):
+                    let mods = rawFlags & Self.allModifiersMask
+                    let extraMods = mods & ~requiredMods
+                    // Pressing/releasing ONLY the required modifier(s) of the custom PTT combo shouldn't cancel a running turn.
+                    if extraMods == 0 && (mods != 0 || wasListening || effect == .finishListening) {
+                        exempt = true
+                    }
+                case .mouseDown, .tick:
+                    break
+                }
+            }
+            return HandlingOutcome(effect: effect, swallow: swallow, exemptFromUserTakeover: exempt)
+        }
+    }
+
     public mutating func handle(_ event: InputEvent) -> Effect {
         switch trigger {
         case .controlKey, .leftControl, .rightControl, .rightOption, .fnKey:

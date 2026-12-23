@@ -38,7 +38,8 @@ public struct StructuredReply: Codable, Equatable, Sendable {
         guard !trimmed.isEmpty else {
             throw StructuredReplyError.notJSONObject("empty response")
         }
-        if trimmed.hasPrefix("```") || trimmed.contains("```") {
+        // Reject only outer markdown-fenced replies; allow fenced code blocks inside JSON string values (e.g. `print`).
+        if trimmed.hasPrefix("```") {
             throw StructuredReplyError.markdownFenced
         }
         guard trimmed.hasPrefix("{") && trimmed.hasSuffix("}") else {

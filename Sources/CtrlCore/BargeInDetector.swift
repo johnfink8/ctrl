@@ -34,8 +34,8 @@ public struct BargeInDetector: Sendable {
         aecConvergenceSeconds: Double = 0.16,
         requiredFramesAEC: Int = 3,
         requiredFramesNoAEC: Int = 4,
-        minimumBargeInRMSAEC: Double = 0.032,
-        minimumBargeInRMSNoAEC: Double = 0.045,
+        minimumBargeInRMSAEC: Double = 0.026,
+        minimumBargeInRMSNoAEC: Double = 0.018,
         marginMultiplier: Double = 2.5
     ) {
         self.aecEnabled = aecEnabled
@@ -59,8 +59,8 @@ public struct BargeInDetector: Sendable {
             let floor = max(ambientNoiseFloor, residualEchoRMS)
             return max(minimumBargeInRMSAEC, floor * marginMultiplier)
         } else {
-            let floor = max(ambientNoiseFloor, max(residualEchoRMS, playbackRMS * 0.55))
-            return max(minimumBargeInRMSNoAEC, floor * marginMultiplier)
+            let floor = max(ambientNoiseFloor, max(residualEchoRMS, playbackRMS * 0.45))
+            return max(minimumBargeInRMSNoAEC, floor * min(marginMultiplier, 2.0))
         }
     }
 
@@ -85,12 +85,15 @@ public struct BargeInDetector: Sendable {
             consecutiveAboveCount = 0
         }
 
-        let echoCap = aecEnabled ? 0.025 : 0.06
+        // Tightly cap echo-floor learning so user speech occurring right as playback starts
+        // can NEVER poison `residualEchoRMS` and lock out barge-in for the rest of the reply.
+        let echoCap = aecEnabled ? 0.010 : 0.018
         let elapsed = time - (playbackStartedAt ?? time)
         if elapsed < aecConvergenceSeconds {
-            // Measure initial residual speaker bleed while VPIO converges, capped so immediate user speech
-            // cannot raise the echo floor out of reach.
-            residualEchoRMS = min(echoCap, max(residualEchoRMS, clampedRMS))
+            // Only learn echo from low-energy frames; ignore frames already at speech level.
+            if clampedRMS <= echoCap * 1.5 {
+                residualEchoRMS = min(echoCap, max(residualEchoRMS, clampedRMS))
+            }
             return false
         }
 
@@ -105,7 +108,9 @@ public struct BargeInDetector: Sendable {
             return false
         } else {
             consecutiveAboveCount = 0
-            residualEchoRMS = min(echoCap, residualEchoRMS * 0.88 + clampedRMS * 0.12)
+            // Gently decay/track residual echo on below-threshold frames so transient spikes fade cleanly.
+            let sample = min(echoCap, clampedRMS)
+            residualEchoRMS = min(echoCap, residualEchoRMS * 0.88 + sample * 0.12)
             return false
         }
     }

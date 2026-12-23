@@ -171,4 +171,45 @@ struct CtrlSystemTests {
         #expect(!DesktopExecutor.didComposerClearAfterSubmit(actual: "Hello there", writtenText: "Hello there"))
         #expect(!DesktopExecutor.didComposerClearAfterSubmit(actual: "Hello there\n\n", writtenText: "Hello there"))
     }
+
+    @Test("SpeechSpeaker tracks pending synthesis as speaking and reports synthesis failures instead of dropping text (#4, #11)")
+    @MainActor
+    func speechSpeakerTracksPendingAndReportsFailure() async {
+        let speaker = SpeechSpeaker()
+        var failedTexts: [String] = []
+        speaker.onSpeechFailed = { text, _ in
+            failedTexts.append(text)
+        }
+
+        var cfg = CtrlConfig()
+        cfg.ttsBackend = .openAICompatible
+        // Port 1 on loopback fails immediately with ECONNREFUSED
+        cfg.ttsServerURL = URL(string: "http://127.0.0.1:1/v1")!
+
+        speaker.speakSentence("Fallback visible reply.", config: cfg)
+        // #11: Immediately reported as speaking/pending while request is queued/in-flight
+        #expect(speaker.isSpeaking)
+        #expect(speaker.hasPendingSpeech)
+
+        // Wait briefly for the immediate connection-refused failure to surface
+        for _ in 0..<40 {
+            if !speaker.hasPendingSpeech { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        // #4: Failure surfaced to caller so speak-only replies are never silently lost!
+        #expect(failedTexts == ["Fallback visible reply."])
+        #expect(!speaker.isSpeaking)
+        #expect(!speaker.hasPendingSpeech)
+
+        // Cancelling immediately suppresses failure callbacks for the cancelled generation
+        failedTexts.removeAll()
+        speaker.speakSentence("Cancelled sentence.", config: cfg)
+        #expect(speaker.hasPendingSpeech)
+        speaker.stop()
+        #expect(!speaker.isSpeaking)
+        #expect(!speaker.hasPendingSpeech)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(failedTexts.isEmpty)
+    }
 }

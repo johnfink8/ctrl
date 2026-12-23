@@ -10,17 +10,27 @@ public enum Tier0Action: Equatable, Sendable {
 }
 
 public enum Tier0Matcher {
+    private static let stopCoreWords: Set<String> = ["stop", "cancel", "abort", "quiet", "hush"]
+    private static let stopFillerWords: Set<String> = [
+        "ok", "okay", "hey", "ctrl", "control", "stop", "cancel", "abort",
+        "quiet", "hush", "be", "shut", "up", "talking", "speaking",
+        "there", "it", "now", "please", "wait", "hold", "on", "never", "mind", "nevermind",
+    ]
+
     public static func match(_ rawInput: String) -> Tier0Action? {
-        let normalized = rawInput
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        // Strip ALL punctuation (including internal commas from Apple dictation like "OK, stop.")
+        // and collapse whitespace so spoken interrupts match reliably.
+        let words = rawInput
             .lowercased()
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        guard !words.isEmpty else { return nil }
+        let normalized = words.joined(separator: " ")
 
         switch normalized {
         case "stop", "cancel", "abort", "never mind", "nevermind",
              "quiet", "be quiet", "shut up", "stop talking", "stop speaking", "hush",
-             "ok stop", "okay stop", "stop there", "ok stop there", "okay stop there", "ok stop stop there", "okay stop stop there":
+             "stop it", "stop there", "ok stop", "okay stop", "ok stop there", "okay stop there":
             return .cancel
         case "scroll down", "page down":
             return .scrollPage(direction: 1, fraction: 0.85, pages: 1)
@@ -45,6 +55,13 @@ public enum Tier0Matcher {
         case "volume down":
             return .keyChord("volumedown")
         default:
+            // Catch repeated / conversational spoken interrupts ("stop, stop", "ok, stop stop there", "please stop it")
+            // without matching real commands that contain action words ("stop scrolling", "open stop").
+            if words.count <= 6,
+               words.contains(where: { stopCoreWords.contains($0) }),
+               words.allSatisfy({ stopFillerWords.contains($0) }) {
+                return .cancel
+            }
             return nil
         }
     }

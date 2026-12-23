@@ -144,26 +144,7 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         let rawFlags = event.flags.rawValue & UserInputTap.modifierMask
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
 
-        // 1. Feed UserInputTap / InputArbiter (Esc Esc killswitch + user takeover).
-        if let observed = UserInputTap.observe(type, event, time: now) {
-            if observed.kind == .keyDown, observed.keyCode == Keys.escapeKeyCode {
-                onEscape?()
-            }
-            let busy = agentBusy()
-            lock.lock()
-            let decision = arbiter.observe(observed, agentBusy: busy)
-            lock.unlock()
-            switch decision {
-            case .killAll:
-                onKillSwitch?()
-            case .interrupt:
-                onUserTakeover?()
-            case .ignore:
-                break
-            }
-        }
-
-        // 2. Check Command Bar shortcut (`keyDown` matching configured combo) — swallow so ⌥Space never types NBSP!
+        // 1. Check Command Bar shortcut (`keyDown` matching configured combo) — swallow so ⌥Space never types NBSP!
         if type == .keyDown {
             lock.lock()
             let combo = commandBarCombo
@@ -177,7 +158,9 @@ public final class GlobalInputMonitor: @unchecked Sendable {
             }
         }
 
-        // 3. Feed PushToTalkStateMachine
+        // 2. Feed PushToTalkStateMachine BEFORE InputArbiter so pressing the configured PTT trigger
+        // (e.g. holding ⌃ to queue a follow-up) doesn't cancel a running turn as user takeover,
+        // while real chords (`Ctrl+C`, `Ctrl+Click`) still interrupt cleanly.
         let pttEvent: PushToTalkStateMachine.InputEvent?
         switch type {
         case .flagsChanged:
@@ -192,24 +175,41 @@ public final class GlobalInputMonitor: @unchecked Sendable {
             pttEvent = nil
         }
 
-        guard let pttEvent else { return false }
-        lock.lock()
-        let isCustomCombo: Bool
-        if case .customCombo = ptt.trigger { isCustomCombo = true } else { isCustomCombo = false }
-        let effect = ptt.handle(pttEvent)
-        if effect == .beginPreCapture {
-            scheduleArmTimerLocked(delaySeconds: ptt.holdThresholdSeconds)
-        } else if effect == .cancelPreCapture || effect == .finishListening {
-            cancelArmTimerLocked()
+        var pttOutcome = PushToTalkStateMachine.HandlingOutcome(effect: .none)
+        if let pttEvent {
+            lock.lock()
+            pttOutcome = ptt.handleWithHints(pttEvent)
+            if pttOutcome.effect == .beginPreCapture {
+                scheduleArmTimerLocked(delaySeconds: ptt.holdThresholdSeconds)
+            } else if pttOutcome.effect == .cancelPreCapture || pttOutcome.effect == .finishListening {
+                cancelArmTimerLocked()
+            }
+            lock.unlock()
         }
-        lock.unlock()
 
-        dispatchEffect(effect)
-        // H3: Swallow custom PTT combo keyDown/keyUp so it doesn't type into focused apps; never swallow bare modifiers.
-        if isCustomCombo && (effect == .startListening || effect == .finishListening) && (type == .keyDown || type == .keyUp) {
-            return true
+        // 3. Feed UserInputTap / InputArbiter (Esc Esc killswitch + deliberate user takeover).
+        if let observed = UserInputTap.observe(type, event, time: now) {
+            if observed.kind == .keyDown, observed.keyCode == Keys.escapeKeyCode {
+                onEscape?()
+            }
+            if !pttOutcome.exemptFromUserTakeover {
+                let busy = agentBusy()
+                lock.lock()
+                let decision = arbiter.observe(observed, agentBusy: busy)
+                lock.unlock()
+                switch decision {
+                case .killAll:
+                    onKillSwitch?()
+                case .interrupt:
+                    onUserTakeover?()
+                case .ignore:
+                    break
+                }
+            }
         }
-        return false
+
+        dispatchEffect(pttOutcome.effect)
+        return pttOutcome.swallow
     }
 
     private func scheduleArmTimerLocked(delaySeconds: Double) {

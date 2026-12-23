@@ -148,6 +148,8 @@ public final class MicStreamer: @unchecked Sendable {
     private var timePitch: AVAudioUnitTimePitch?
     private var converter: PCMConverter?
     private var chunker = PCMChunker()
+    private var configChangeObserver: NSObjectProtocol?
+    private var configRestartTask: Task<Void, Never>?
     private let playbackLock = NSLock()
     private var playbackGeneration: UInt64 = 0
     private var _currentPlaybackRMS: Double = 0
@@ -155,6 +157,10 @@ public final class MicStreamer: @unchecked Sendable {
     public var onChunk: ((Data) -> Void)?
     public var onRawBuffer: ((AVAudioPCMBuffer) -> Void)?
     public var onLevel: ((Double) -> Void)?
+    /// Called after `AVAudioEngineConfigurationChange` when the engine restarted on the updated audio route.
+    public var onConfigurationRecovered: (() -> Void)?
+    /// Called if recovering from `AVAudioEngineConfigurationChange` failed so callers can surface the error and update state.
+    public var onConfigurationError: ((Error) -> Void)?
     public private(set) var running = false
     /// Whether macOS Voice Processing IO (hardware AEC) is actively enabled on the running engine.
     public private(set) var voiceProcessingActive = false
@@ -177,6 +183,18 @@ public final class MicStreamer: @unchecked Sendable {
 
     public func start() throws {
         guard !running else { return }
+        if enableVoiceProcessing {
+            do {
+                try buildAndStartEngine(useVoiceProcessing: true)
+                return
+            } catch {
+                CtrlLogger.shared.warn("audio", "MicStreamer failed to start with VPIO AEC (\(error)); retrying without hardware AEC")
+            }
+        }
+        try buildAndStartEngine(useVoiceProcessing: false)
+    }
+
+    private func buildAndStartEngine(useVoiceProcessing: Bool) throws {
         let eng = AVAudioEngine()
         // Touch mainMixerNode BEFORE enabling VoiceProcessingIO so macOS connects mainMixerNode -> outputNode
         // in standard stereo 48 kHz; otherwise kAUInitialize fails with -10875 on Apple Silicon VPIO.
@@ -184,7 +202,7 @@ public final class MicStreamer: @unchecked Sendable {
         let input = eng.inputNode
         var vpActive = false
 
-        if enableVoiceProcessing {
+        if useVoiceProcessing {
             do {
                 try input.setVoiceProcessingEnabled(true)
                 // Disable Automatic Gain Control while keeping VPIO active (never set isVoiceProcessingBypassed=true
@@ -204,16 +222,35 @@ public final class MicStreamer: @unchecked Sendable {
         }
 
         if var id = deviceID, let unit = input.audioUnit {
+            // CoreAudio AUHAL/VoiceProcessingIO input bus is ALWAYS element 1 (element 0 is output when VPIO is active!).
+            let inputElement: AudioUnitElement = 1
+            var outputBefore: AudioDeviceID = 0
+            var outSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+            _ = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &outputBefore, &outSize)
+
             let status = AudioUnitSetProperty(
                 unit,
                 kAudioOutputUnitProperty_CurrentDevice,
                 kAudioUnitScope_Global,
-                0,
+                inputElement,
                 &id,
                 UInt32(MemoryLayout<UInt32>.size)
             )
             if status != noErr {
-                CtrlLogger.shared.warn("audio", "Failed to select input device \(id) (OSStatus \(status)); falling back to default")
+                CtrlLogger.shared.warn("audio", "Failed to select input device \(id) on element 1 (OSStatus \(status)); falling back to default")
+            } else {
+                var verifyIn: AudioDeviceID = 0
+                var inSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+                _ = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, inputElement, &verifyIn, &inSize)
+                var verifyOut: AudioDeviceID = 0
+                var outAfterSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+                _ = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &verifyOut, &outAfterSize)
+                if verifyIn != id {
+                    CtrlLogger.shared.warn("audio", "Requested input device \(id) but CoreAudio element 1 reported \(verifyIn)")
+                }
+                if vpActive && outputBefore != 0 && verifyOut != outputBefore {
+                    CtrlLogger.shared.warn("audio", "VPIO output element 0 changed from \(outputBefore) to \(verifyOut) during mic selection")
+                }
             }
         }
 
@@ -237,6 +274,18 @@ public final class MicStreamer: @unchecked Sendable {
             eng.stop()
             throw error
         }
+
+        if let oldObs = configChangeObserver {
+            NotificationCenter.default.removeObserver(oldObs)
+        }
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: eng,
+            queue: nil
+        ) { [weak self] _ in
+            self?.scheduleConfigurationRecovery()
+        }
+
         engine = eng
         playerNode = player
         timePitch = pitch
@@ -245,13 +294,45 @@ public final class MicStreamer: @unchecked Sendable {
         CtrlLogger.shared.info("audio", "MicStreamer started (aec=\(vpActive), agc=\(input.isVoiceProcessingAGCEnabled), sampleRate=\(Int(fmt.sampleRate))Hz, ch=\(fmt.channelCount))")
     }
 
+    /// Rebuilds the engine cleanly after a CoreAudio route/sample-rate change (e.g. AirPods or headphones connected).
+    private func scheduleConfigurationRecovery() {
+        configRestartTask?.cancel()
+        configRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled, let self, self.running else { return }
+            CtrlLogger.shared.info("audio", "AVAudioEngine configuration changed; rebuilding MicStreamer on updated route")
+            self.teardownEngine(flushTail: false)
+            do {
+                try self.start()
+                self.onConfigurationRecovered?()
+            } catch {
+                CtrlLogger.shared.error("audio", "MicStreamer recovery after route change failed: \(error)")
+                self.onConfigurationError?(error)
+            }
+        }
+    }
+
     public static func tapFormat(hardware: AVAudioFormat, node: AVAudioFormat) -> AVAudioFormat {
         hardware.sampleRate > 0 && hardware.channelCount > 0 ? hardware : node
     }
 
-    public func stop() {
-        guard running else { return }
+    /// Stops capture and returns any buffered final PCM tail synchronously so Push-to-Talk can deliver it
+    /// to dictation before clearing `pttActive` (preventing end-of-clip bleed into the next capture).
+    @discardableResult
+    public func stop() -> Data? {
+        configRestartTask?.cancel()
+        configRestartTask = nil
+        guard running else { return nil }
+        return teardownEngine(flushTail: true)
+    }
+
+    @discardableResult
+    private func teardownEngine(flushTail: Bool) -> Data? {
         stopPlayback()
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
         if let eng = engine {
             eng.inputNode.removeTap(onBus: 0)
             eng.stop()
@@ -262,7 +343,7 @@ public final class MicStreamer: @unchecked Sendable {
         converter = nil
         voiceProcessingActive = false
         running = false
-        if let tail = chunker.flush() { onChunk?(tail) }
+        return flushTail ? chunker.flush() : { _ = chunker.flush(); return nil }()
     }
 
     /// Plays WAV audio through the active VPIO `AVAudioEngine` so hardware AEC cancels speaker bleed

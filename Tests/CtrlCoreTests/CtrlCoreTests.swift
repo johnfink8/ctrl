@@ -814,6 +814,14 @@ struct CtrlCoreTests {
         let offSilent = try StructuredReply.parse("{\"print\":\"\"}", ttsEnabled: false)
         #expect(offSilent.speak == "")
         #expect(offSilent.print == "")
+
+        // #18: Fenced code blocks INSIDE `print` are valid JSON and must NOT be refused!
+        let withCodeFence = try StructuredReply.parse(
+            "{\"speak\":\"Run ls to list files.\",\"print\":\"```sh\\nls -la\\n```\"}",
+            ttsEnabled: true
+        )
+        #expect(withCodeFence.speak == "Run ls to list files.")
+        #expect(withCodeFence.print == "```sh\nls -la\n```")
     }
 
     @Test("StructuredReply refuses speak when TTS is off, plus fences, plain text, missing keys, extra keys, and bad types")
@@ -916,27 +924,45 @@ struct CtrlCoreTests {
         #expect(detector.playbackStartedAt == nil)
     }
 
-    @Test("BargeInDetector non-AEC fallback resists speaker playback bleed and still catches close speech")
+    @Test("BargeInDetector non-AEC fallback resists speaker playback bleed and still catches real speech levels")
     func bargeInDetectorWithoutAECFallback() {
         var detector = BargeInDetector(aecEnabled: false)
         let ambient = 0.0008
 
-        // Convergence + speaker bleed around 0.018 RMS when playbackRMS is 0.04 -> must not self-trigger
+        // Convergence + quiet speaker bleed around 0.010 RMS when playbackRMS is 0.018 -> must not self-trigger
         for step in 0..<20 {
-            let fired = detector.feed(rms: 0.018, ambientNoiseFloor: ambient, playbackRMS: 0.04, isSpeaking: true, at: Double(step) * 0.04)
+            let fired = detector.feed(rms: 0.010, ambientNoiseFloor: ambient, playbackRMS: 0.018, isSpeaking: true, at: Double(step) * 0.04)
             #expect(!fired)
         }
 
-        // Loud close user speech (~0.075 RMS) for 4 frames (160 ms) interrupts cleanly
-        let s1 = detector.feed(rms: 0.075, ambientNoiseFloor: ambient, playbackRMS: 0.04, isSpeaking: true, at: 1.00)
-        let s2 = detector.feed(rms: 0.080, ambientNoiseFloor: ambient, playbackRMS: 0.04, isSpeaking: true, at: 1.04)
-        let s3 = detector.feed(rms: 0.072, ambientNoiseFloor: ambient, playbackRMS: 0.04, isSpeaking: true, at: 1.08)
-        let s4 = detector.feed(rms: 0.078, ambientNoiseFloor: ambient, playbackRMS: 0.04, isSpeaking: true, at: 1.12)
+        // Real unboosted MacBook close speech (~0.025 RMS) for 4 frames (160 ms) interrupts cleanly (#12)
+        let s1 = detector.feed(rms: 0.024, ambientNoiseFloor: ambient, playbackRMS: 0.018, isSpeaking: true, at: 1.00)
+        let s2 = detector.feed(rms: 0.026, ambientNoiseFloor: ambient, playbackRMS: 0.018, isSpeaking: true, at: 1.04)
+        let s3 = detector.feed(rms: 0.025, ambientNoiseFloor: ambient, playbackRMS: 0.018, isSpeaking: true, at: 1.08)
+        let s4 = detector.feed(rms: 0.027, ambientNoiseFloor: ambient, playbackRMS: 0.018, isSpeaking: true, at: 1.12)
         #expect(!s1 && !s2 && !s3)
         #expect(s4)
     }
 
-    @Test("LocalEOSDetector.forceStartSpeaking preserves short barge-in interrupts and Tier0Matcher catches silence commands")
+    @Test("BargeInDetector does not poison echo floor when user is already talking as playback starts (#13)")
+    func bargeInDetectorConcurrentSpeechOnset() {
+        var detector = BargeInDetector(aecEnabled: true)
+        let ambient = 0.0006
+
+        // User is ALREADY speaking at 0.055 RMS right at t=0 when playback begins
+        var firedAt: Double? = nil
+        for step in 0..<25 {
+            let t = Double(step) * 0.04
+            if detector.feed(rms: 0.055, ambientNoiseFloor: ambient, isSpeaking: true, at: t) {
+                firedAt = t
+                break
+            }
+        }
+        #expect(firedAt != nil)
+        #expect((firedAt ?? 99) <= 0.36)
+    }
+
+    @Test("LocalEOSDetector.forceStartSpeaking preserves short barge-in interrupts and Tier0Matcher catches punctuated stops (#6)")
     func forceStartSpeakingAndInterruptPhrases() {
         var eos = LocalEOSDetector(sensitivity: 0.5, silenceTimeoutMs: 600, minSpeechDurationMs: 120)
         eos.forceStartSpeaking(at: 1.00, priorSpeechSeconds: 0.12)
@@ -955,6 +981,71 @@ struct CtrlCoreTests {
         #expect(Tier0Matcher.match("shut up") == .cancel)
         #expect(Tier0Matcher.match("stop speaking") == .cancel)
         #expect(Tier0Matcher.match("quiet") == .cancel)
+        // #6: Punctuated / comma / repeated spoken stops from Apple dictation
+        #expect(Tier0Matcher.match("OK, stop.") == .cancel)
+        #expect(Tier0Matcher.match("Okay, stop.") == .cancel)
+        #expect(Tier0Matcher.match("Okay, stop there.") == .cancel)
+        #expect(Tier0Matcher.match("Stop, stop!") == .cancel)
+        #expect(Tier0Matcher.match("Stop it.") == .cancel)
+        #expect(Tier0Matcher.match("OK, stop, stop there!") == .cancel)
+        // Must NOT match real commands containing "stop"
+        #expect(Tier0Matcher.match("stop scrolling down") == nil)
+        #expect(Tier0Matcher.match("open stop watch") == nil)
+    }
+
+    @Test("PushToTalkStateMachine exempts bare PTT from user takeover and swallows custom combo auto-repeats (#2, #19)")
+    func pttHintsTakeoverExemptionAndCustomSwallow() {
+        // #2: Bare Control press/release exempt from user takeover; Ctrl+C chord is NOT exempt
+        var bare = PushToTalkStateMachine(trigger: .controlKey, holdThresholdMs: 180)
+        let ctrlFlag: UInt64 = 0x0004_0000
+        let down = bare.handleWithHints(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.00))
+        #expect(down.effect == .beginPreCapture)
+        #expect(down.exemptFromUserTakeover)
+
+        let chord = bare.handleWithHints(.keyDown(keyCode: 8, flags: ctrlFlag, time: 1.05)) // Ctrl+C
+        #expect(chord.effect == .cancelPreCapture)
+        #expect(!chord.exemptFromUserTakeover)
+
+        _ = bare.handleWithHints(.flagsChanged(flags: 0, keyCode: 59, time: 1.10))
+
+        // Clean hold + release
+        #expect(bare.handleWithHints(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 2.00)).exemptFromUserTakeover)
+        #expect(bare.handle(.tick(time: 2.25)) == .startListening)
+        let release = bare.handleWithHints(.flagsChanged(flags: 0, keyCode: 59, time: 3.00))
+        #expect(release.effect == .finishListening)
+        #expect(release.exemptFromUserTakeover)
+
+        // #19: Custom combo `option+v` swallows initial keyDown, ALL auto-repeat keyDowns, and keyUp
+        var custom = PushToTalkStateMachine(trigger: .customCombo("option+v"), holdThresholdMs: 180)
+        let optFlag: UInt64 = 0x0008_0000
+        let vCode: UInt16 = Keys.codes["v"]!
+        let modDown = custom.handleWithHints(.flagsChanged(flags: optFlag, keyCode: 58, time: 1.00))
+        #expect(modDown.exemptFromUserTakeover)
+
+        let firstDown = custom.handleWithHints(.keyDown(keyCode: vCode, flags: optFlag, time: 1.02))
+        #expect(firstDown.effect == .startListening)
+        #expect(firstDown.swallow)
+        #expect(firstDown.exemptFromUserTakeover)
+
+        // Auto-repeat keyDown while held MUST still be swallowed so '√' never types into focused app!
+        let repeatDown = custom.handleWithHints(.keyDown(keyCode: vCode, flags: optFlag, time: 1.30))
+        #expect(repeatDown.effect == .none)
+        #expect(repeatDown.swallow)
+        #expect(repeatDown.exemptFromUserTakeover)
+
+        let keyUp = custom.handleWithHints(.keyUp(keyCode: vCode, flags: optFlag, time: 1.60))
+        #expect(keyUp.effect == .finishListening)
+        #expect(keyUp.swallow)
+        #expect(keyUp.exemptFromUserTakeover)
+    }
+
+    @Test("CtrlConfig persists stable microphoneDeviceUID alongside legacy fields (#16)")
+    func configPersistsMicrophoneUID() throws {
+        var cfg = CtrlConfig()
+        cfg.microphoneDeviceUID = "BuiltInMicrophoneDevice"
+        let encoded = try JSONEncoder().encode(cfg)
+        let decoded = try JSONDecoder().decode(CtrlConfig.self, from: encoded)
+        #expect(decoded.microphoneDeviceUID == "BuiltInMicrophoneDevice")
     }
 
     @Test("LocalEOSDetector scales speech threshold when macOS VPIO is active to reject distant room audio")

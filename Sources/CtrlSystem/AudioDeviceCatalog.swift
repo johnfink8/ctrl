@@ -3,11 +3,14 @@ import Foundation
 
 public struct AudioInputDevice: Identifiable, Equatable, Hashable, Sendable {
     public var id: UInt32
+    /// Stable CoreAudio device UID that survives reboots and USB replugging.
+    public var uid: String
     public var name: String
     public var isDefault: Bool
 
-    public init(id: UInt32, name: String, isDefault: Bool) {
+    public init(id: UInt32, uid: String = "", name: String, isDefault: Bool) {
         self.id = id
+        self.uid = uid
         self.name = name
         self.isDefault = isDefault
     }
@@ -34,6 +37,28 @@ public enum AudioDeviceCatalog {
         return (status == noErr && devID != kAudioObjectUnknown) ? devID : nil
     }
 
+    public static func deviceID(forUID uid: String) -> UInt32? {
+        let trimmed = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return inputDevices().first(where: { $0.uid == trimmed })?.id
+    }
+
+    public static func deviceUID(forID id: UInt32) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfUID: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = withUnsafeMutablePointer(to: &cfUID) { ptr in
+            AudioObjectGetPropertyData(id, &addr, 0, nil, &size, ptr)
+        }
+        guard status == noErr, let unwrapped = cfUID?.takeRetainedValue() else { return nil }
+        let s = unwrapped as String
+        return s.isEmpty ? nil : s
+    }
+
     public static func inputDevices() -> [AudioInputDevice] {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -54,7 +79,8 @@ public enum AudioDeviceCatalog {
         var out: [AudioInputDevice] = []
         for id in ids where hasInputChannels(id) {
             if let name = deviceName(id), !name.isEmpty {
-                out.append(AudioInputDevice(id: id, name: name, isDefault: id == defaultID))
+                let uid = deviceUID(forID: id) ?? "\(id)"
+                out.append(AudioInputDevice(id: id, uid: uid, name: name, isDefault: id == defaultID))
             }
         }
         return out.sorted { lhs, rhs in

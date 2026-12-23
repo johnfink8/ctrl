@@ -1,5 +1,6 @@
 import AVFoundation
 import CtrlCore
+import Darwin
 import Foundation
 
 public struct TTSVoiceOption: Identifiable, Equatable, Hashable, Sendable {
@@ -52,22 +53,35 @@ public final class SpeechSpeaker: NSObject {
         "marius", "javert", "jean", "charles", "paul", "george", "michael",
     ]
 
-    public static let pocketPort = 18421
-    private static var pocketBaseURL: URL { URL(string: "http://127.0.0.1:\(pocketPort)")! }
+    public static let defaultPocketPort = 18421
+    private var pocketPort: Int = defaultPocketPort
+    private var pocketBaseURL: URL { URL(string: "http://127.0.0.1:\(pocketPort)")! }
 
     public private(set) var isSpeaking: Bool = false
     /// Monotonic uptime timestamp (`ProcessInfo.processInfo.systemUptime`) when speech last ended,
-    /// used by Live VAD to ignore ~350 ms of acoustic speaker tail after speech finishes.
+    /// used by Live VAD to ignore brief acoustic speaker tail after speech finishes.
     public private(set) var lastSpeechEndedUptime: Double = 0
     public private(set) var backendStatus: String?
     public var onSpeakingStateChanged: ((Bool) -> Void)?
     public var onStatusChanged: ((String?) -> Void)?
+    /// Called when TTS synthesis or playback fails for a non-cancelled utterance so callers can display the text instead of dropping it silently.
+    public var onSpeechFailed: ((_ text: String, _ reason: String) -> Void)?
 
     /// Optional VPIO-coupled playback engine (e.g. `MicStreamer`) so TTS audio routes through the
     /// same `AVAudioEngine` as the microphone for hardware Acoustic Echo Cancellation during barge-in.
     public var playIntegratedWAV: ((Data, Float, @escaping @Sendable () -> Void) -> Bool)?
     public var stopIntegratedPlayback: (() -> Void)?
     public var integratedPlaybackRMS: (() -> Double)?
+
+    /// True ONLY when the active audio is playing through the VPIO-integrated `AVAudioEngine`
+    /// (false for Apple `AVSpeechSynthesizer` and standalone `AVAudioPlayer` fallback).
+    public var isPlayingIntegratedVPIO: Bool { playingIntegrated }
+
+    /// True while any utterance is queued, synthesizing, or actively playing.
+    public var hasPendingSpeech: Bool {
+        !pendingRequests.isEmpty || synthesizingInFlight || !audioQueue.isEmpty ||
+            audioPlayer != nil || playingIntegrated || pendingAppleUtterances > 0 || synthesizer.isSpeaking
+    }
 
     /// Current playback RMS amplitude (`0...1`) used as an additional reference for barge-in detection.
     public var currentOutputRMS: Double {
@@ -80,7 +94,8 @@ public final class SpeechSpeaker: NSObject {
     private let synthesizer = AVSpeechSynthesizer()
     private var audioPlayer: AVAudioPlayer?
     private var playingIntegrated: Bool = false
-    private var audioQueue: [(data: Data, rate: Float)] = []
+    private var synthesizingInFlight: Bool = false
+    private var audioQueue: [(data: Data, rate: Float, text: String)] = []
     private var pendingRequests: [(gen: UInt64, text: String, config: CtrlConfig)] = []
     private var workerTask: Task<Void, Never>?
     private var pendingAppleUtterances: Int = 0
@@ -91,6 +106,7 @@ public final class SpeechSpeaker: NSObject {
     private var pocketRunningLanguage: String?
     private var pocketDefaultVoice: String?
     private var pocketBootTask: Task<Bool, Never>?
+    private var pocketConfirmedHealthy: Bool = false
 
     private let lanSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -131,13 +147,21 @@ public final class SpeechSpeaker: NSObject {
 
     private func ensurePocketServerReady(language: String, defaultVoice: String) -> Task<Bool, Never> {
         if let proc = pocketProcess, proc.isRunning, pocketRunningLanguage == language {
+            if pocketConfirmedHealthy {
+                return Task { true }
+            }
             if let existing = pocketBootTask {
                 return existing
             }
-            return Task { true }
+            // Previous startup timed out (e.g. slow first download) while the server kept loading:
+            // re-probe `/health` on OUR port instead of staying permanently disabled!
+            let port = pocketPort
+            let recheck = startPocketHealthPoll(proc: proc, port: port, language: language, defaultVoice: defaultVoice, timeoutSeconds: 15)
+            pocketBootTask = recheck
+            return recheck
         }
 
-        // Language changed or process exited: restart cleanly.
+        // Language changed or process exited: tear down the full process tree cleanly before relaunching.
         stopPocketServer()
 
         guard let uvxPath = Self.resolveUVXPath() else {
@@ -147,6 +171,10 @@ public final class SpeechSpeaker: NSObject {
             return Task { false }
         }
 
+        // Pick a guaranteed-free loopback port (preferring 18421) so `/health` can NEVER match a leftover server.
+        let chosenPort = Self.chooseFreeLoopbackPort(preferred: Self.defaultPocketPort)
+        pocketPort = chosenPort
+
         setStatus("Starting Pocket TTS (\(language))…")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: uvxPath)
@@ -154,7 +182,7 @@ public final class SpeechSpeaker: NSObject {
             "--python", "3.12",
             "pocket-tts", "serve",
             "--host", "127.0.0.1",
-            "--port", "\(Self.pocketPort)",
+            "--port", "\(chosenPort)",
             "--language", language,
             "--default-voice", defaultVoice,
         ]
@@ -172,6 +200,7 @@ public final class SpeechSpeaker: NSObject {
                 self.pocketProcess = nil
                 self.pocketRunningLanguage = nil
                 self.pocketBootTask = nil
+                self.pocketConfirmedHealthy = false
                 if terminated.terminationStatus != 0 && terminated.terminationReason == .exit {
                     let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
                     let snippet = String(decoding: errData, as: UTF8.self)
@@ -196,19 +225,35 @@ public final class SpeechSpeaker: NSObject {
         pocketProcess = proc
         pocketRunningLanguage = language
         pocketDefaultVoice = defaultVoice
+        pocketConfirmedHealthy = false
 
-        let boot = Task<Bool, Never> { [weak self] in
-            let healthURL = Self.pocketBaseURL.appendingPathComponent("health")
-            let deadline = Date().addingTimeInterval(60)
+        let boot = startPocketHealthPoll(proc: proc, port: chosenPort, language: language, defaultVoice: defaultVoice, timeoutSeconds: 60)
+        pocketBootTask = boot
+        return boot
+    }
+
+    private func startPocketHealthPoll(
+        proc: Process,
+        port: Int,
+        language: String,
+        defaultVoice: String,
+        timeoutSeconds: TimeInterval
+    ) -> Task<Bool, Never> {
+        let healthURL = URL(string: "http://127.0.0.1:\(port)/health")!
+        return Task<Bool, Never> { [weak self] in
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
             while Date() < deadline && !Task.isCancelled {
                 guard let self else { return false }
                 if self.pocketProcess !== proc || !proc.isRunning {
+                    self.pocketBootTask = nil
                     return false
                 }
                 do {
                     let (_, resp) = try await self.lanSession.data(from: healthURL)
-                    if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                        CtrlLogger.shared.info("tts", "Pocket TTS ready on 127.0.0.1:\(Self.pocketPort) (\(language), voice=\(defaultVoice))")
+                    if let http = resp as? HTTPURLResponse, http.statusCode == 200, proc.isRunning {
+                        self.pocketConfirmedHealthy = true
+                        self.pocketBootTask = nil
+                        CtrlLogger.shared.info("tts", "Pocket TTS ready on 127.0.0.1:\(port) (\(language), voice=\(defaultVoice))")
                         self.setStatus("Ready (\(language))")
                         return true
                     }
@@ -218,25 +263,90 @@ public final class SpeechSpeaker: NSObject {
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
             if let self, self.pocketProcess === proc {
-                CtrlLogger.shared.error("tts", "Pocket TTS timed out waiting for /health")
-                self.setStatus("Pocket TTS startup timed out")
+                // Clear failed boot task so subsequent turns can re-check `/health` once slow downloads finish!
+                self.pocketBootTask = nil
+                CtrlLogger.shared.warn("tts", "Pocket TTS still starting after \(Int(timeoutSeconds))s on port \(port); will retry health check on next reply")
+                self.setStatus("Pocket TTS still loading…")
             }
             return false
         }
-        pocketBootTask = boot
-        return boot
     }
 
     private func stopPocketServer() {
         pocketBootTask?.cancel()
         pocketBootTask = nil
+        pocketConfirmedHealthy = false
         if let proc = pocketProcess {
+            let pid = proc.processIdentifier
             pocketProcess = nil
             pocketRunningLanguage = nil
             pocketDefaultVoice = nil
             if proc.isRunning {
-                proc.terminate()
+                Self.terminateProcessTree(rootPID: pid)
             }
+        }
+    }
+
+    /// Picks `preferred` if unbound on `127.0.0.1`, else asks the kernel for a guaranteed-free ephemeral port.
+    private static func chooseFreeLoopbackPort(preferred: Int) -> Int {
+        func tryBind(_ port: UInt16) -> Int? {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            defer { Darwin.close(fd) }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let bound = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bound == 0 else { return nil }
+            var assigned = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let got = withUnsafeMutablePointer(to: &assigned) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.getsockname(fd, sa, &len)
+                }
+            }
+            guard got == 0 else { return nil }
+            return Int(UInt16(bigEndian: assigned.sin_port))
+        }
+        if let p = tryBind(UInt16(preferred)) { return p }
+        if let p = tryBind(0) { return p }
+        return preferred
+    }
+
+    /// Cleanly terminates `uvx` and any child `python pocket-tts` processes so no orphaned server holds a port.
+    private static func terminateProcessTree(rootPID: pid_t) {
+        guard rootPID > 0 else { return }
+        func collectDescendants(of pid: pid_t) -> [pid_t] {
+            var buf = [pid_t](repeating: 0, count: 64)
+            let bytes = proc_listchildpids(pid, &buf, Int32(buf.count * MemoryLayout<pid_t>.size))
+            guard bytes > 0 else { return [] }
+            let count = Int(bytes) / MemoryLayout<pid_t>.size
+            var all: [pid_t] = []
+            for child in buf.prefix(count) where child > 0 {
+                all.append(contentsOf: collectDescendants(of: child))
+                all.append(child)
+            }
+            return all
+        }
+        let targets = collectDescendants(of: rootPID) + [rootPID]
+        for pid in targets {
+            _ = Darwin.kill(pid, SIGTERM)
+        }
+        let deadline = Date().addingTimeInterval(0.4)
+        while Date() < deadline {
+            if targets.allSatisfy({ Darwin.kill($0, 0) != 0 }) {
+                return
+            }
+            usleep(20_000)
+        }
+        for pid in targets where Darwin.kill(pid, 0) == 0 {
+            _ = Darwin.kill(pid, SIGKILL)
         }
     }
 
@@ -331,6 +441,7 @@ public final class SpeechSpeaker: NSObject {
             speakApple(trimmed, config: config)
         case .pocketTTS, .openAICompatible:
             pendingRequests.append((generation, trimmed, config))
+            markSpeakingStarted()
             startWorkerIfNeeded()
         }
     }
@@ -341,6 +452,7 @@ public final class SpeechSpeaker: NSObject {
         generation &+= 1
         workerTask?.cancel()
         workerTask = nil
+        synthesizingInFlight = false
         pendingRequests.removeAll()
         audioQueue.removeAll()
         if playingIntegrated {
@@ -366,6 +478,11 @@ public final class SpeechSpeaker: NSObject {
 
     // MARK: - Serial FIFO Synthesis Worker (Pocket TTS & OpenAI-Compatible)
 
+    private enum SynthOutcome {
+        case audio(Data)
+        case failed(String)
+    }
+
     private func startWorkerIfNeeded() {
         guard workerTask == nil else { return }
         workerTask = Task { [weak self] in
@@ -374,42 +491,57 @@ public final class SpeechSpeaker: NSObject {
                 let req = self.pendingRequests.removeFirst()
                 guard req.gen == self.generation else { continue }
 
-                let wavData: Data?
+                self.synthesizingInFlight = true
+                let synthResult: SynthOutcome
                 let playbackRate: Float
                 switch req.config.ttsBackend {
                 case .pocketTTS:
-                    wavData = await self.fetchPocketTTS(text: req.text, config: req.config)
+                    synthResult = await self.fetchPocketTTS(text: req.text, config: req.config)
                     playbackRate = Float(min(max(req.config.ttsRate, 0.75), 1.65))
                 case .openAICompatible:
-                    wavData = await self.fetchOpenAITTS(text: req.text, config: req.config)
+                    synthResult = await self.fetchOpenAITTS(text: req.text, config: req.config)
                     playbackRate = 1.0 // server handles `speed` natively
                 case .appleSystem:
-                    wavData = nil
+                    synthResult = .failed("unexpected apple backend in worker")
                     playbackRate = 1.0
                 }
+                self.synthesizingInFlight = false
 
-                guard !Task.isCancelled, req.gen == self.generation, let data = wavData, !data.isEmpty else {
+                guard !Task.isCancelled, req.gen == self.generation else {
                     continue
                 }
-                self.audioQueue.append((data, playbackRate))
-                if self.audioPlayer == nil && !self.playingIntegrated {
-                    self.playNextQueuedAudio()
+                switch synthResult {
+                case .audio(let data):
+                    self.audioQueue.append((data, playbackRate, req.text))
+                    if self.audioPlayer == nil && !self.playingIntegrated {
+                        self.playNextQueuedAudio()
+                    }
+                case .failed(let reason):
+                    CtrlLogger.shared.error("tts", "Speech synthesis failed: \(reason)")
+                    self.onSpeechFailed?(req.text, reason)
+                    self.markSpeakingFinishedIfIdle()
                 }
             }
             if let self {
+                self.synthesizingInFlight = false
                 self.workerTask = nil
                 if !self.pendingRequests.isEmpty && !Task.isCancelled {
                     self.startWorkerIfNeeded()
+                } else {
+                    self.markSpeakingFinishedIfIdle()
                 }
             }
         }
     }
 
-    private func fetchPocketTTS(text: String, config: CtrlConfig) async -> Data? {
+    private func fetchPocketTTS(text: String, config: CtrlConfig) async -> SynthOutcome {
         let ready = await ensurePocketServerReady(language: config.ttsPocketLanguage, defaultVoice: config.ttsPocketVoice).value
-        guard ready, !Task.isCancelled else { return nil }
+        guard !Task.isCancelled else { return .failed("cancelled") }
+        guard ready else {
+            return .failed(backendStatus ?? "Pocket TTS is not ready")
+        }
 
-        let endpoint = Self.pocketBaseURL.appendingPathComponent("tts")
+        let endpoint = pocketBaseURL.appendingPathComponent("tts")
         var req = URLRequest(url: endpoint, timeoutInterval: 20)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -427,19 +559,17 @@ public final class SpeechSpeaker: NSObject {
             let (data, resp) = try await lanSession.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-                CtrlLogger.shared.error("tts", "Pocket TTS HTTP \(code) for voice=\(config.ttsPocketVoice)")
-                return nil
+                return .failed("Pocket TTS HTTP \(code) for voice=\(config.ttsPocketVoice)")
             }
-            return data
+            return .audio(data)
         } catch is CancellationError {
-            return nil
+            return .failed("cancelled")
         } catch {
-            CtrlLogger.shared.error("tts", "Pocket TTS request error: \(error)")
-            return nil
+            return .failed("Pocket TTS request error: \(error.localizedDescription)")
         }
     }
 
-    private func fetchOpenAITTS(text: String, config: CtrlConfig) async -> Data? {
+    private func fetchOpenAITTS(text: String, config: CtrlConfig) async -> SynthOutcome {
         let baseURL = config.ttsServerURL ?? config.serverBaseURL
         let endpoint = baseURL.appendingPathComponent("audio/speech")
         var req = URLRequest(url: endpoint, timeoutInterval: 20)
@@ -457,15 +587,13 @@ public final class SpeechSpeaker: NSObject {
             let (data, resp) = try await lanSession.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-                CtrlLogger.shared.error("tts", "Server TTS HTTP \(code) at \(endpoint.absoluteString)")
-                return nil
+                return .failed("Server TTS HTTP \(code) at \(endpoint.absoluteString)")
             }
-            return data
+            return .audio(data)
         } catch is CancellationError {
-            return nil
+            return .failed("cancelled")
         } catch {
-            CtrlLogger.shared.error("tts", "Server TTS request error: \(error)")
-            return nil
+            return .failed("Server TTS request error: \(error.localizedDescription)")
         }
     }
 
@@ -507,6 +635,7 @@ public final class SpeechSpeaker: NSObject {
             player.play()
         } catch {
             CtrlLogger.shared.error("tts", "AVAudioPlayer failed to decode audio: \(error)")
+            onSpeechFailed?(next.text, "Audio playback failed: \(error.localizedDescription)")
             playNextQueuedAudio()
         }
     }
@@ -542,7 +671,7 @@ public final class SpeechSpeaker: NSObject {
     }
 
     private func markSpeakingFinishedIfIdle() {
-        if pendingAppleUtterances <= 0 && audioPlayer == nil && !playingIntegrated && audioQueue.isEmpty && !synthesizer.isSpeaking {
+        if !hasPendingSpeech {
             pendingAppleUtterances = 0
             if isSpeaking {
                 lastSpeechEndedUptime = ProcessInfo.processInfo.systemUptime
