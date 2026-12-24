@@ -132,8 +132,7 @@ final class AppController {
             clock: clock,
             trigger: initialConfig.pushToTalkTrigger,
             holdThresholdMs: initialConfig.modifierHoldThresholdMs,
-            commandBarShortcut: initialConfig.commandBarShortcut,
-            pointerTolerance: initialConfig.pointerTolerance
+            commandBarShortcut: initialConfig.commandBarShortcut
         )
         let agentHost = AgentHost(settings: initialConfig.host, services: .live(
             presence: inputMonitor,
@@ -254,7 +253,11 @@ final class AppController {
             setHUD(.idle)
         }
 
-        updateInputMonitor()
+        inputMonitor.updateSettings(
+            trigger: config.pushToTalkTrigger,
+            holdThresholdMs: config.modifierHoldThresholdMs,
+            commandBarShortcut: config.commandBarShortcut
+        )
         eosDetector.sensitivity = config.vadSensitivity
         eosDetector.silenceTimeoutSeconds = Double(max(200, config.vadSilenceMs)) / 1000.0
         mic.deviceID = resolvedMicrophoneDeviceID()
@@ -297,15 +300,6 @@ final class AppController {
         } catch {
             CtrlLogger.shared.error("app", "Failed to save config: \(error)")
         }
-    }
-
-    private func updateInputMonitor() {
-        inputMonitor.updateSettings(
-            trigger: config.pushToTalkTrigger,
-            holdThresholdMs: config.modifierHoldThresholdMs,
-            commandBarShortcut: config.commandBarShortcut,
-            pointerTolerance: config.pointerTolerance
-        )
     }
 
     func refreshPermissionsAndDevices() {
@@ -480,7 +474,6 @@ final class AppController {
             if previous.queuedPreview != state.queuedPreview { notifyHUDUpdated() }
         case .settings(let settings):
             config.host = settings
-            updateInputMonitor()
             refreshSTTKey()
         case .vocabulary(let words):
             vocabulary = words

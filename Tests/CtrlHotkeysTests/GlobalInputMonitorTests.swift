@@ -141,7 +141,7 @@ struct MissedReleaseTests {
     func settingsDuringPress() throws {
         try press()
         monitor.updateSettings(
-            trigger: .controlKey, holdThresholdMs: 200, commandBarShortcut: "option+space", pointerTolerance: .standard
+            trigger: .controlKey, holdThresholdMs: 200, commandBarShortcut: "option+space"
         )
         try report(control: false)
         #expect(effects.values == ["start", "finish"])
@@ -151,10 +151,70 @@ struct MissedReleaseTests {
     func triggerChangeDuringPress() throws {
         try press()
         monitor.updateSettings(
-            trigger: .rightOption, holdThresholdMs: 0, commandBarShortcut: "option+space", pointerTolerance: .standard
+            trigger: .rightOption, holdThresholdMs: 0, commandBarShortcut: "option+space"
         )
         #expect(effects.values == ["start", "cancel"])
         try report(control: false)
         #expect(effects.values == ["start", "cancel"])
+    }
+}
+
+// MARK: - Taking over
+
+@Suite("What counts as the user taking over")
+@MainActor
+struct TakeoverTests {
+    private let effects = Recorder<String>()
+    private let monitor = GlobalInputMonitor()
+
+    init() {
+        monitor.agentBusy = { true }
+        monitor.onUserTakeover = { [effects] in effects.add("takeover") }
+        monitor.onKillSwitch = { [effects] in effects.add("kill") }
+    }
+
+    private func move(times: Int) throws {
+        for step in 0..<times {
+            let event = try #require(CGEvent(
+                mouseEventSource: nil, mouseType: .mouseMoved,
+                mouseCursorPosition: CGPoint(x: step * 80, y: step * 40), mouseButton: .left
+            ))
+            #expect(!monitor.handleCGEvent(.mouseMoved, event))
+        }
+    }
+
+    private func press(_ keyCode: CGKeyCode) throws {
+        let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true))
+        _ = monitor.handleCGEvent(.keyDown, event)
+    }
+
+    @Test("Moving the mouse never stops a running task")
+    func movement() throws {
+        try move(times: 40)
+        #expect(effects.values.isEmpty)
+    }
+
+    @Test("Clicking, scrolling and typing still do")
+    func deliberateInput() throws {
+        let click = try #require(CGEvent(
+            mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left
+        ))
+        _ = monitor.handleCGEvent(.leftMouseDown, click)
+        #expect(effects.values.count == 1)
+        let scroll = try #require(CGEvent(
+            scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 3, wheel2: 0, wheel3: 0
+        ))
+        _ = monitor.handleCGEvent(.scrollWheel, scroll)
+        #expect(effects.values.count == 2)
+        try press(0)
+        #expect(effects.values == ["takeover", "takeover", "takeover"])
+    }
+
+    @Test("Esc twice stops everything, also with the mouse moving in between")
+    func killSwitch() throws {
+        try press(53)
+        try move(times: 5)
+        try press(53)
+        #expect(effects.values == ["takeover", "kill"])
     }
 }

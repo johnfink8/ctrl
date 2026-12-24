@@ -863,16 +863,7 @@ private struct SafetySettingsPane: View {
             }
 
             Section("Takeover & Safety Policy") {
-                Picker("Pointer Takeover Sensitivity", selection: Binding(
-                    get: { controller.config.pointerTolerance },
-                    set: { t in controller.applyConfig { $0.pointerTolerance = t } }
-                )) {
-                    Text("Sensitive (smallest move yields)").tag(PointerTolerance.sensitive)
-                    Text("Standard").tag(PointerTolerance.standard)
-                    Text("Assistive (ignores minor drift)").tag(PointerTolerance.assistive)
-                }
-
-                Text("Excluded Apps, password fields, system lock/logout chords, and URL secret leaks are blocked silently. Moving your mouse, typing, or pressing Esc twice interrupts ctrl immediately.")
+                Text("Excluded Apps, password fields, system lock/logout chords, and URL secret leaks are blocked silently. Clicking, scrolling, typing, or pressing Esc twice interrupts ctrl immediately. Moving the mouse does not.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

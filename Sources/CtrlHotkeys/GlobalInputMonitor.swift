@@ -22,7 +22,7 @@ struct KeyStateReader: Sendable {
 /// Global input monitor combining:
 /// 1. `PushToTalkStateMachine` (bare `⌃ Control` hold with chord-safe abort on `Ctrl+C`/`Ctrl+Click`, or custom hotkey),
 /// 2. Command Bar global shortcut (default `option+space`, configurable),
-/// 3. `InputArbiter` (`Esc Esc` killswitch + deliberate user takeover while agent is acting).
+/// 3. `InputArbiter` (`Esc Esc` killswitch, and user takeover by click, scroll or key while the agent is acting).
 ///
 /// Its `CGEventTap` runs on the main run loop and macOS waits for it on every key and mouse event, so nothing may block the
 /// main thread for long. It ignores `Ctrl.eventTag` events.
@@ -69,15 +69,13 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         clock: SessionClock = SessionClock(),
         trigger: PushToTalkTrigger = .controlKey,
         holdThresholdMs: Int = 180,
-        commandBarShortcut: String = "option+space",
-        pointerTolerance: PointerTolerance = .standard
+        commandBarShortcut: String = "option+space"
     ) {
         self.init(
             clock: clock,
             trigger: trigger,
             holdThresholdMs: holdThresholdMs,
             commandBarShortcut: commandBarShortcut,
-            pointerTolerance: pointerTolerance,
             keyState: .system
         )
     }
@@ -87,21 +85,18 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         trigger: PushToTalkTrigger = .controlKey,
         holdThresholdMs: Int = 180,
         commandBarShortcut: String = "option+space",
-        pointerTolerance: PointerTolerance = .standard,
         keyState: KeyStateReader
     ) {
         self.clock = clock
         self.keyState = keyState
         self.ptt = PushToTalkStateMachine(trigger: trigger, holdThresholdMs: holdThresholdMs)
-        self.arbiter = InputArbiter(tolerance: pointerTolerance)
         self.commandBarCombo = Self.parseShortcut(commandBarShortcut)
     }
 
     public func updateSettings(
         trigger: PushToTalkTrigger,
         holdThresholdMs: Int,
-        commandBarShortcut: String,
-        pointerTolerance: PointerTolerance
+        commandBarShortcut: String
     ) {
         lock.lock()
         // Any other setting can change mid-press, and forgetting the press would lose its release.
@@ -115,7 +110,6 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         }
         ptt.holdThresholdSeconds = Double(max(0, holdThresholdMs)) / 1000.0
         commandBarCombo = Self.parseShortcut(commandBarShortcut)
-        arbiter.apply(pointerTolerance)
         lock.unlock()
         if abandonsPress { dispatchEffect(.cancelPreCapture) }
     }
@@ -267,7 +261,8 @@ public final class GlobalInputMonitor: @unchecked Sendable {
                 onEscape?()
             }
             if !pttOutcome.exemptFromUserTakeover {
-                let busy = agentBusy()
+                // People keep using their mouse while ctrl works, so moving it is never a request to stop.
+                let busy = observed.kind != .mouseMove && agentBusy()
                 lock.lock()
                 let decision = arbiter.observe(observed, agentBusy: busy)
                 lock.unlock()
