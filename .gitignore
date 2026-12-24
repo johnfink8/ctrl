@@ -1,3 +1,8 @@
+# Local-only working artifacts: design docs and empirical trial runs.
+# Never committed — they reference other local projects and recorded machine state.
+/docs/
+/trials/
+
 # SwiftPM & Xcode
 .build/
 .swiftpm/
@@ -6,20 +11,6 @@ Packages/
 *.xcworkspace
 *.xcuserstate
 DerivedData/
-
-# Empirical trials: track markdown reports, NOTES.md, manifest.jsonl, and scripts;
-# ignore only binary audio, images, and compiled probe binaries.
-trials/**/*.wav
-trials/**/*.mp3
-trials/**/*.m4a
-trials/**/*.aac
-trials/**/*.pcm
-trials/**/*.jpg
-trials/**/*.jpeg
-trials/**/*.png
-trials/**/*.webp
-trials/**/probe_*
-!trials/**/probe_*.swift
 
 # macOS & Editor
 .DS_Store
