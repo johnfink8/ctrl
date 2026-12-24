@@ -204,8 +204,9 @@ extension AgentHost {
     }
 
     private func finish(_ result: TurnResult, prompt: String, followUp: WatchFollowUp?) {
-        sendTraces()
+        apply(.reloadTraces)
         sendSkills()
+        sendVocabulary()
         refreshWatches()
         scheduleIdleCompaction()
 

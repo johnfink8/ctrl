@@ -67,7 +67,7 @@ extension AgentHost {
         read("history") { send(.memory(.history(try $0.searchHistory(query: query, limit: 25)))) }
     }
 
-    private func sendVocabulary() {
+    func sendVocabulary() {
         let words = HotwordBuilder.build(store: store, inventory: services.inventory, profileText: profileText)
         guard words != sentVocabulary else { return }
         sentVocabulary = words

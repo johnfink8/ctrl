@@ -195,6 +195,27 @@ struct SetupTests {
         #expect(lab.state.hasAccessibility && !lab.state.hasScreenRecording)
     }
 
+    @Test("Words and history a task adds are there for the client as soon as it ends")
+    func learnedDuringATask() async throws {
+        let lab = try HostLab()
+        let store = try #require(lab.host.store)
+        lab.model.held = true
+        lab.type("first")
+        await eventually("the model to be asked") { lab.model.requests.count == 1 }
+        try store.upsertHotword(term: "Zyx", source: "learned_stt", pinned: false)
+        try store.ensureThread(id: "old")
+        try store.replaceHistoryForThread(
+            threadID: "old", entries: [HistoryEntryRecord(summary: "Fixed the Zyx build")], threadSummary: nil,
+            summarySource: "reflected", indexedTraceCount: 1
+        )
+        lab.model.held = false
+        await lab.settle()
+        #expect(lab.received.contains { if case .vocabulary(let words) = $0 { words.contains("Zyx") } else { false } })
+        #expect(lab.received.contains {
+            if case .memory(.history(let found)) = $0 { found.contains { $0.summary.contains("Zyx") } } else { false }
+        })
+    }
+
     @Test("Edits to what ctrl remembers come back as updates, and new words reach dictation")
     func memoryEdits() throws {
         let lab = try HostLab()
