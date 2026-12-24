@@ -152,6 +152,25 @@ public struct PushToTalkStateMachine: Sendable {
         }
     }
 
+    /// Ends the press in progress as its release would, for when that release was never reported.
+    public mutating func releaseUnseen() -> Effect {
+        defer { state = .idle }
+        switch state {
+        case .idle, .abortedChord: return .none
+        case .arming: return .cancelPreCapture
+        case .listening: return .finishListening
+        }
+    }
+
+    /// Whether the trigger is down, by the same rules that decide when a press ends.
+    public func isTriggerHeld(flags: UInt64, isKeyDown: (UInt16) -> Bool) -> Bool {
+        guard case .customCombo(let combo) = trigger else { return flags & targetModifierFlag != 0 }
+        guard let keys = Keys.parseCombo(combo),
+              let main = keys.first(where: { !Keys.isModifier($0) }).flatMap({ Keys.codes[$0] }) else { return false }
+        let requiredMods = Keys.flags(for: keys.filter(Keys.isModifier))
+        return flags & requiredMods == requiredMods && isKeyDown(main)
+    }
+
     // MARK: - Bare Modifier Hold (Default: ⌃ Control)
 
     private var targetModifierFlag: UInt64 {

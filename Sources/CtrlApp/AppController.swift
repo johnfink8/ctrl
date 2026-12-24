@@ -132,7 +132,6 @@ final class AppController {
     private var streamingStartTask: Task<Void, Never>?
     /// Serial FIFO chain of in-flight STT finalizations so rapid back-to-back utterances never cancel each other.
     private var pendingFinalizations: [Task<Void, Never>] = []
-    private var pttSafetyTimer: Task<Void, Never>?
     private var micWatchTask: Task<Void, Never>?
     private var micAudioWatch = MicrophoneAudioWatch(timeout: 3.0)
     private var idleCompactionTask: Task<Void, Never>?
@@ -151,7 +150,7 @@ final class AppController {
     private var pttActive = false
     private var pttPress: UInt64 = 0
     private var pttStartedAt: Double = 0
-    /// Starting the microphone takes about a second, so a hold this long without audio means it is not working.
+    /// Starting the microphone can take over a second, so a hold this long without audio means it is not working.
     private static let pttSilentMicSeconds = 3.0
     private var listeningGate = ListeningGate(chimeTimeoutSeconds: ReadyChime.durationSeconds + 0.4)
     private var liveSessionStarted = false
@@ -263,26 +262,17 @@ final class AppController {
             self?.mic.currentPlaybackRMS ?? 0
         }
         mic.onConfigurationRecovered = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.speaker.integratedPlaybackInterrupted()
-                self.refreshPermissionsAndDevices()
-                self.eosDetector.reset()
-                self.bargeInDetector.reset()
-                self.micAudioWatch.start(now: self.clock.now())
-            }
+            guard let self else { return }
+            self.speaker.integratedPlaybackInterrupted()
+            self.refreshPermissionsAndDevices()
+            self.eosDetector.reset()
+            self.bargeInDetector.reset()
+            self.micAudioWatch.start(now: self.clock.now())
         }
         mic.onConfigurationError = { [weak self] error in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.speaker.integratedPlaybackInterrupted()
-                self.isLiveListening = false
-                self.isLivePaused = false
-                self.stopMicWatchdog()
-                self.onStatusGlyphAccentChanged?(self.isTurnRunning)
-                self.setHUD(.error("Audio device changed and mic failed to restart: \(error.localizedDescription)"))
-                self.scheduleAutoDismiss(after: 3.5)
-            }
+            guard let self else { return }
+            self.speaker.integratedPlaybackInterrupted()
+            self.liveMicFailed("Audio device changed and mic failed to restart: \(error.localizedDescription)")
         }
         migrateLegacyMicrophoneIDIfNeeded()
     }
@@ -338,6 +328,7 @@ final class AppController {
         cancelAllPendingFinalizations()
         stopLiveListening(disablePersisted: false)
         cancelVoiceCapture()
+        mic.stopBeforeQuit()
         inputMonitor.stop()
         // Finding #10: Stop in-memory tasks WITHOUT deleting persisted SQLite rows so timers survive restarts.
         Task { await watchManager.stopAllForShutdown() }
@@ -401,31 +392,8 @@ final class AppController {
         let micChanged = (oldMicUID != config.microphoneDeviceUID) || (oldMicID != config.microphoneDeviceID)
         if micChanged && isLiveListening && !pttActive {
             speaker.stop()
-            _ = mic.stop()
-            do {
-                configureMicRouter()
-                try mic.start()
-                micAudioWatch.start(now: clock.now())
-            } catch {
-                CtrlLogger.shared.error("audio", "Failed to switch microphone: \(error)")
-                config.microphoneDeviceUID = oldMicUID
-                config.microphoneDeviceID = oldMicID
-                try? configStore.save(config)
-                mic.deviceID = resolvedMicrophoneDeviceID()
-                do {
-                    configureMicRouter()
-                    try mic.start()
-                    micAudioWatch.start(now: clock.now())
-                    setHUD(.error("Microphone switch failed; reverted to previous mic."))
-                } catch {
-                    isLiveListening = false
-                    isLivePaused = false
-                    stopMicWatchdog()
-                    onStatusGlyphAccentChanged?(isTurnRunning)
-                    setHUD(.error("Microphone switch failed: \(error.localizedDescription)"))
-                }
-                scheduleAutoDismiss(after: 3.0)
-            }
+            mic.stop()
+            switchLiveMicrophone(revertingTo: (oldMicUID, oldMicID))
         }
 
         if oldProtocol != config.apiProtocol || oldURL != config.serverBaseURL || oldThinkingParamStyle != config.thinkingParameterStyle {
@@ -1295,18 +1263,68 @@ final class AppController {
     /// so holding `⌃` while Live is active smoothly takes over the mic without dropping frames.
     private func configureMicRouter() {
         mic.deviceID = resolvedMicrophoneDeviceID()
-        mic.onRawBuffer = nil
         mic.onChunk = { [weak self] pcm in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                _ = self.micAudioWatch.pcm(now: self.clock.now())
-                if self.pttActive {
-                    self.handlePTTChunk(pcm)
-                } else if self.isLiveListening {
-                    self.handleLiveVADChunk(pcm)
+            guard let self else { return }
+            _ = self.micAudioWatch.pcm(now: self.clock.now())
+            if self.pttActive {
+                self.handlePTTChunk(pcm)
+            } else if self.isLiveListening {
+                self.handleLiveVADChunk(pcm)
+            }
+        }
+    }
+
+    /// Restarts Live Mode on the microphone now selected in `config`, going back to `previous` if that one cannot start.
+    private func switchLiveMicrophone(revertingTo previous: (uid: String?, id: UInt32?)) {
+        let wanted = (uid: config.microphoneDeviceUID, id: config.microphoneDeviceID)
+        configureMicRouter()
+        Task {
+            do {
+                try await mic.start()
+                if isLiveListening { startMicWatchdog() }
+            } catch is CancellationError {
+                CtrlLogger.shared.info("audio", "Microphone switch superseded before it finished")
+            } catch {
+                CtrlLogger.shared.error("audio", "Failed to switch microphone: \(error)")
+                guard isLiveListening else { return }
+                // The user may have picked yet another microphone while this one was starting. If so, that is the one to try.
+                let reverting = wanted == (config.microphoneDeviceUID, config.microphoneDeviceID)
+                if reverting {
+                    config.microphoneDeviceUID = previous.uid
+                    config.microphoneDeviceID = previous.id
+                    do {
+                        try configStore.save(config)
+                    } catch {
+                        CtrlLogger.shared.error("app", "Failed to save config: \(error)")
+                    }
+                }
+                configureMicRouter()
+                do {
+                    try await mic.start()
+                    guard isLiveListening else { return }
+                    startMicWatchdog()
+                    if reverting {
+                        setHUD(.error("Microphone switch failed; reverted to previous mic."))
+                        scheduleAutoDismiss(after: 3.0)
+                    }
+                } catch is CancellationError {
+                    CtrlLogger.shared.info("audio", "Second microphone switch superseded before it finished")
+                } catch {
+                    CtrlLogger.shared.error("audio", "Second microphone switch failed: \(error)")
+                    liveMicFailed("Microphone switch failed: \(error.localizedDescription)")
                 }
             }
         }
+    }
+
+    /// Turns Live Mode off, without changing the saved preference, because its microphone could not be started.
+    private func liveMicFailed(_ message: String) {
+        isLiveListening = false
+        isLivePaused = false
+        stopMicWatchdog()
+        onStatusGlyphAccentChanged?(isTurnRunning)
+        setHUD(.error(message))
+        scheduleAutoDismiss(after: 3.5)
     }
 
     private func migrateLegacyMicrophoneIDIfNeeded() {
@@ -1345,18 +1363,18 @@ final class AppController {
                 if self.micAudioWatch.check(now: self.clock.now()) {
                     CtrlLogger.shared.warn("audio", "Microphone PCM stream stalled for >3s; restarting MicStreamer")
                     self.speaker.stop()
-                    _ = self.mic.stop()
+                    self.mic.stop()
+                    self.configureMicRouter()
                     do {
-                        self.configureMicRouter()
-                        try self.mic.start()
+                        try await self.mic.start()
+                        // Live may have been turned off during the restart, which also ends this watchdog.
+                        guard !Task.isCancelled else { break }
                         self.micAudioWatch.start(now: self.clock.now())
+                    } catch is CancellationError {
+                        CtrlLogger.shared.info("audio", "Microphone was stopped during stall recovery")
                     } catch {
                         CtrlLogger.shared.error("audio", "Microphone stall recovery failed: \(error)")
-                        self.isLiveListening = false
-                        self.isLivePaused = false
-                        self.onStatusGlyphAccentChanged?(self.isTurnRunning)
-                        self.setHUD(.error("Microphone stalled and failed to restart: \(error.localizedDescription)"))
-                        self.scheduleAutoDismiss(after: 3.5)
+                        self.liveMicFailed("Microphone stalled and failed to restart: \(error.localizedDescription)")
                         break
                     }
                 }
@@ -1442,18 +1460,18 @@ final class AppController {
         onStatusGlyphAccentChanged?(true)
 
         configureMicRouter()
-        do {
-            try mic.start()
-            startMicWatchdog()
-            onHUDStateChanged?(hudState)
-        } catch {
-            isLiveListening = false
-            isLivePaused = false
-            stopMicWatchdog()
-            onStatusGlyphAccentChanged?(false)
-            CtrlLogger.shared.error("audio", "startLiveListening mic.start failed: \(error)")
-            setHUD(.error("Microphone error: \(error.localizedDescription)"))
-            scheduleAutoDismiss(after: 3.0)
+        onHUDStateChanged?(hudState)
+        Task {
+            do {
+                try await mic.start()
+                if isLiveListening { startMicWatchdog() }
+            } catch is CancellationError {
+                CtrlLogger.shared.info("audio", "Live Mode's microphone was stopped before it was ready")
+            } catch {
+                CtrlLogger.shared.error("audio", "startLiveListening mic.start failed: \(error)")
+                guard isLiveListening else { return }
+                liveMicFailed("Microphone error: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -1535,7 +1553,7 @@ final class AppController {
             streamingStartTask?.cancel()
             streamingStartTask = nil
             speaker.stop()
-            _ = mic.stop()
+            mic.stop()
             onStatusGlyphAccentChanged?(isTurnRunning)
         }
         if case .listening = hudState {
@@ -1732,18 +1750,6 @@ final class AppController {
         configureMicRouter()
         // Speech starts after the ready chime, so audio buffered before it never joins this clip.
         preRoll = AudioPreRollBuffer(maxChunks: 20)
-        if !mic.running {
-            do {
-                try mic.start()
-            } catch {
-                // M5: Fail loudly instead of displaying "Listening…" when the mic cannot start.
-                CtrlLogger.shared.error("audio", "Push-to-Talk mic.start failed: \(error)")
-                setHUD(.error("Microphone failed to start: \(error.localizedDescription)"))
-                scheduleAutoDismiss(after: 3.0)
-                return
-            }
-        }
-
         pttActive = true
         onStatusGlyphAccentChanged?(true)
         pillDismissTask?.cancel()
@@ -1751,20 +1757,27 @@ final class AppController {
         pttPress = listeningGate.arm()
         setHUD(.acting(status: "Get ready…"))
 
-        // M12: Max 30 s PTT safety timeout so a missed key-up never strands the mic open forever.
-        pttSafetyTimer?.cancel()
-        pttSafetyTimer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 30_000_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard let self, self.pttActive else { return }
-                CtrlLogger.shared.warn("stt", "PTT max hold duration (30s) reached; finalizing capture")
-                self.handlePTTFinishListening()
-            }
-        }
-
         if config.sttBackend == .appleDictation {
             startStreamingDictation(liveMode: false)
+        }
+        if !mic.running { startMicForPress(pttPress) }
+    }
+
+    /// Starts the microphone while the rest of the app keeps running, so a release or `Esc Esc` during the start takes
+    /// effect at once by cancelling it.
+    private func startMicForPress(_ press: UInt64) {
+        Task {
+            do {
+                try await mic.start()
+            } catch {
+                guard pttActive, pttPress == press else { return }
+                // M5: Fail loudly instead of displaying "Listening…" when the mic cannot start.
+                CtrlLogger.shared.error("audio", "Push-to-Talk mic.start failed: \(error)")
+                cancelVoiceCapture()
+                setHUD(.error("Microphone failed to start: \(error.localizedDescription)"))
+                scheduleAutoDismiss(after: 3.0)
+                flushQueuedUtterancesIfReady()
+            }
         }
     }
 
@@ -1783,8 +1796,6 @@ final class AppController {
             }
             return
         }
-        pttSafetyTimer?.cancel()
-        pttSafetyTimer = nil
         if !isLiveListening {
             // Flush final buffered PCM samples into this capture BEFORE clearing `pttActive`
             // so the end of one clip is never dropped or leaked into the next PTT press.
@@ -1803,8 +1814,6 @@ final class AppController {
     private func cancelVoiceCapture() {
         pttActive = false
         listeningGate.close()
-        pttSafetyTimer?.cancel()
-        pttSafetyTimer = nil
         liveSessionStarted = false
         liveHasTranscript = false
         streamingSTT?.cancel()
@@ -1812,7 +1821,7 @@ final class AppController {
         streamingStartTask?.cancel()
         streamingStartTask = nil
         if !isLiveListening {
-            _ = mic.stop()
+            mic.stop()
             preRoll = AudioPreRollBuffer(maxChunks: 20)
             onStatusGlyphAccentChanged?(isTurnRunning)
         } else {

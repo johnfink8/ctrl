@@ -2,12 +2,29 @@ import CoreGraphics
 import CtrlCore
 import Foundation
 
-/// Listen-only global input monitor combining:
+/// Reads the current keyboard state directly, independent of the keyboard hook.
+struct KeyStateReader: Sendable {
+    var flags: @Sendable () -> UInt64
+    var isKeyDown: @Sendable (UInt16) -> Bool
+
+    /// Combines both of macOS's records: a remapper's key can appear in only one of them.
+    static let system = KeyStateReader(
+        flags: {
+            CGEventSource.flagsState(.hidSystemState).union(CGEventSource.flagsState(.combinedSessionState)).rawValue
+        },
+        isKeyDown: {
+            CGEventSource.keyState(.hidSystemState, key: $0) || CGEventSource.keyState(.combinedSessionState, key: $0)
+        }
+    )
+}
+
+/// Global input monitor combining:
 /// 1. `PushToTalkStateMachine` (bare `⌃ Control` hold with chord-safe abort on `Ctrl+C`/`Ctrl+Click`, or custom hotkey),
 /// 2. Command Bar global shortcut (default `option+space`, configurable),
 /// 3. `InputArbiter` (`Esc Esc` killswitch + deliberate user takeover while agent is acting).
 ///
-/// Listen-only `CGEventTap` never blocks or delays normal keyboard/mouse traffic and ignores `Ctrl.eventTag` events.
+/// Its `CGEventTap` runs on the main run loop and macOS waits for it on every key and mouse event, so nothing may block the
+/// main thread for long. It ignores `Ctrl.eventTag` events.
 public final class GlobalInputMonitor: @unchecked Sendable {
     public var onPTTBeginPreCapture: (@Sendable () -> Void)?
     public var onPTTCancelPreCapture: (@Sendable () -> Void)?
@@ -42,15 +59,38 @@ public final class GlobalInputMonitor: @unchecked Sendable {
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var armTimer: DispatchSourceTimer?
+    private var heldKey = HeldKeyCheck()
+    private var heldKeyTimer: DispatchSourceTimer?
+    private let keyState: KeyStateReader
+    private static let heldKeyInterval = DispatchTimeInterval.milliseconds(250)
 
-    public init(
+    public convenience init(
         clock: SessionClock = SessionClock(),
         trigger: PushToTalkTrigger = .controlKey,
         holdThresholdMs: Int = 180,
         commandBarShortcut: String = "option+space",
         pointerTolerance: PointerTolerance = .standard
     ) {
+        self.init(
+            clock: clock,
+            trigger: trigger,
+            holdThresholdMs: holdThresholdMs,
+            commandBarShortcut: commandBarShortcut,
+            pointerTolerance: pointerTolerance,
+            keyState: .system
+        )
+    }
+
+    init(
+        clock: SessionClock = SessionClock(),
+        trigger: PushToTalkTrigger = .controlKey,
+        holdThresholdMs: Int = 180,
+        commandBarShortcut: String = "option+space",
+        pointerTolerance: PointerTolerance = .standard,
+        keyState: KeyStateReader
+    ) {
         self.clock = clock
+        self.keyState = keyState
         self.ptt = PushToTalkStateMachine(trigger: trigger, holdThresholdMs: holdThresholdMs)
         self.arbiter = InputArbiter(tolerance: pointerTolerance)
         self.commandBarCombo = Self.parseShortcut(commandBarShortcut)
@@ -63,13 +103,20 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         pointerTolerance: PointerTolerance
     ) {
         lock.lock()
-        ptt.trigger = trigger
+        // Any other setting can change mid-press, and forgetting the press would lose its release.
+        let triggerChanged = ptt.trigger != trigger
+        let abandonsPress = triggerChanged && ptt.state != .idle
+        if triggerChanged {
+            ptt.trigger = trigger
+            ptt.reset()
+            cancelArmTimerLocked()
+            cancelHeldKeyTimerLocked()
+        }
         ptt.holdThresholdSeconds = Double(max(0, holdThresholdMs)) / 1000.0
-        ptt.reset()
         commandBarCombo = Self.parseShortcut(commandBarShortcut)
         arbiter.apply(pointerTolerance)
-        cancelArmTimerLocked()
         lock.unlock()
+        if abandonsPress { dispatchEffect(.cancelPreCapture) }
     }
 
     @discardableResult
@@ -86,7 +133,7 @@ public final class GlobalInputMonitor: @unchecked Sendable {
             guard let refcon else { return Unmanaged.passUnretained(event) }
             let me = Unmanaged<GlobalInputMonitor>.fromOpaque(refcon).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) }
+                me.hookWasDisabled(type)
                 return Unmanaged.passUnretained(event)
             }
             let swallow = me.handleCGEvent(type, event)
@@ -140,6 +187,7 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         runLoopSource = nil
         isRunning = false
         cancelArmTimerLocked()
+        cancelHeldKeyTimerLocked()
         ptt.reset()
         lock.unlock()
 
@@ -149,9 +197,16 @@ public final class GlobalInputMonitor: @unchecked Sendable {
 
     /// Processes one CGEvent. Returns `true` when the active tap should swallow the event
     /// (e.g. `⌥Space` Command Bar shortcut or custom PTT combo).
-    private func handleCGEvent(_ type: CGEventType, _ event: CGEvent) -> Bool {
+    func handleCGEvent(_ type: CGEventType, _ event: CGEvent) -> Bool {
         let userData = event.getIntegerValueField(.eventSourceUserData)
-        if userData == Ctrl.eventTag { return false }
+        if userData == Ctrl.eventTag {
+            if type == .keyDown || type == .keyUp || type == .flagsChanged {
+                lock.lock()
+                heldKey.distrustReadings(at: clock.now())
+                lock.unlock()
+            }
+            return false
+        }
         let now = clock.now()
         let rawFlags = event.flags.rawValue & UserInputTap.modifierMask
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
@@ -190,7 +245,13 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         var pttOutcome = PushToTalkStateMachine.HandlingOutcome(effect: .none)
         if let pttEvent {
             lock.lock()
+            let wasIdle = ptt.state == .idle
             pttOutcome = ptt.handleWithHints(pttEvent)
+            if ptt.state == .idle {
+                cancelHeldKeyTimerLocked()
+            } else if wasIdle {
+                startHeldKeyTimerLocked(now: now)
+            }
             if pttOutcome.effect == .beginPreCapture {
                 scheduleArmTimerLocked(delaySeconds: ptt.holdThresholdSeconds)
             } else if pttOutcome.effect == .cancelPreCapture || pttOutcome.effect == .finishListening {
@@ -245,6 +306,72 @@ public final class GlobalInputMonitor: @unchecked Sendable {
     private func cancelArmTimerLocked() {
         armTimer?.cancel()
         armTimer = nil
+    }
+
+    /// macOS switches the hook off when it responds too slowly, and events are lost until it is back on.
+    func hookWasDisabled(_ type: CGEventType) {
+        let reason = type == .tapDisabledByTimeout ? "it was too slow to respond" : "of user input"
+        CtrlLogger.shared.warn("input", "macOS switched the keyboard hook off because \(reason); switching it back on")
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            if !CGEvent.tapIsEnabled(tap: tap) {
+                CtrlLogger.shared.error("input", "The keyboard hook could not be switched back on; hotkeys will not work")
+            }
+        }
+        lock.lock()
+        let missedRelease = ptt.state != .idle && heldKey.keyIsReadable && !triggerIsDownLocked()
+        lock.unlock()
+        if missedRelease { endPress(because: "it happened while the keyboard hook was off") }
+    }
+
+    /// Runs regularly during a press to notice a release that the hook never reported.
+    func checkHeldKey() {
+        lock.lock()
+        guard ptt.state != .idle else {
+            cancelHeldKeyTimerLocked()
+            lock.unlock()
+            return
+        }
+        let verdict = heldKey.read(isDown: triggerIsDownLocked(), at: clock.now())
+        lock.unlock()
+        switch verdict {
+        case .held:
+            break
+        case .released:
+            endPress(because: "the key is up")
+        case .unreadableLimitReached:
+            endPress(because: "the key's state cannot be read and \(Int(HeldKeyCheck.unreadableLimitSeconds))s passed without a release")
+        }
+    }
+
+    private func endPress(because reason: String) {
+        lock.lock()
+        cancelArmTimerLocked()
+        cancelHeldKeyTimerLocked()
+        let effect = ptt.releaseUnseen()
+        lock.unlock()
+        CtrlLogger.shared.warn("input", "Ending a Push-to-Talk press whose release was not reported: \(reason)")
+        dispatchEffect(effect)
+    }
+
+    private func triggerIsDownLocked() -> Bool {
+        ptt.isTriggerHeld(flags: keyState.flags(), isKeyDown: keyState.isKeyDown)
+    }
+
+    private func startHeldKeyTimerLocked(now: Double) {
+        cancelHeldKeyTimerLocked()
+        heldKey.pressBegan(at: now)
+        _ = heldKey.read(isDown: triggerIsDownLocked(), at: now)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + Self.heldKeyInterval, repeating: Self.heldKeyInterval)
+        timer.setEventHandler { [weak self] in self?.checkHeldKey() }
+        heldKeyTimer = timer
+        timer.resume()
+    }
+
+    private func cancelHeldKeyTimerLocked() {
+        heldKeyTimer?.cancel()
+        heldKeyTimer = nil
     }
 
     private func dispatchEffect(_ effect: PushToTalkStateMachine.Effect) {

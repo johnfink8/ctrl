@@ -311,6 +311,95 @@ struct CtrlCoreTests {
         #expect(custom.handle(.keyUp(keyCode: 49, flags: optFlag, time: 2.0)) == .finishListening)
     }
 
+    // MARK: - HeldKeyCheck
+
+    @Test("HeldKeyCheck keeps a press going for as long as the key is down, and ends it once the key is up")
+    func heldKeyLongHold() {
+        var check = HeldKeyCheck()
+        check.pressBegan(at: 0)
+        for second in stride(from: 0.0, through: 600, by: 0.25) {
+            #expect(check.read(isDown: true, at: second) == .held)
+        }
+        #expect(check.read(isDown: false, at: 600.25) == .held) // the hook may be about to report it
+        #expect(check.read(isDown: false, at: 600.50) == .released)
+    }
+
+    @Test("HeldKeyCheck ignores a single up reading")
+    func heldKeyGlitch() {
+        var check = HeldKeyCheck()
+        check.pressBegan(at: 0)
+        for start in stride(from: 0.0, to: 10, by: 0.5) {
+            #expect(check.read(isDown: true, at: start) == .held)
+            #expect(check.read(isDown: false, at: start + 0.25) == .held)
+        }
+    }
+
+    @Test("HeldKeyCheck ends a press whose key cannot be read only after the limit")
+    func heldKeyUnreadable() {
+        var check = HeldKeyCheck()
+        check.pressBegan(at: 100)
+        #expect(check.read(isDown: false, at: 100) == .held)
+        #expect(check.read(isDown: false, at: 129.9) == .held)
+        #expect(check.read(isDown: false, at: 130) == .unreadableLimitReached)
+
+        // The previous press must not vouch for this one.
+        #expect(check.read(isDown: true, at: 131) == .held)
+        check.pressBegan(at: 200)
+        #expect(check.read(isDown: false, at: 200.25) == .held)
+        #expect(check.read(isDown: false, at: 200.50) == .held)
+    }
+
+    @Test("HeldKeyCheck does not end a long press because ctrl typed something during it")
+    func heldKeyOwnTyping() {
+        var check = HeldKeyCheck()
+        check.pressBegan(at: 0)
+        #expect(check.read(isDown: true, at: 0) == .held)
+        check.distrustReadings(at: 45)
+        #expect(check.read(isDown: false, at: 45.25) == .held)
+        #expect(check.read(isDown: false, at: 45.50) == .held)
+        #expect(check.read(isDown: true, at: 45.75) == .held)
+        #expect(check.read(isDown: false, at: 50.00) == .held)
+        #expect(check.read(isDown: false, at: 50.25) == .released)
+    }
+
+    @Test("PushToTalk ends from any state when its release was never reported")
+    func pttReleaseUnseen() {
+        let ctrlFlag: UInt64 = 0x0004_0000
+        var sm = PushToTalkStateMachine(trigger: .controlKey, holdThresholdMs: 180)
+        #expect(sm.releaseUnseen() == .none)
+
+        _ = sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.0))
+        #expect(sm.releaseUnseen() == .cancelPreCapture)
+        #expect(sm.state == .idle)
+
+        _ = sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 2.0))
+        #expect(sm.handle(.tick(time: 2.2)) == .startListening)
+        #expect(sm.releaseUnseen() == .finishListening)
+        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 2.4)) == .none) // reported late after all
+
+        _ = sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 3.0))
+        _ = sm.handle(.keyDown(keyCode: 8, flags: ctrlFlag, time: 3.1))
+        #expect(sm.state == .abortedChord)
+        #expect(sm.releaseUnseen() == .none)
+        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 4.0)) == .beginPreCapture)
+    }
+
+    @Test("PushToTalk reads whether its trigger is held for modifiers and custom combos")
+    func pttTriggerHeld() {
+        let control: UInt64 = 0x0004_0000, option: UInt64 = 0x0008_0000, fn: UInt64 = 0x0080_0000
+        let noKeys: (UInt16) -> Bool = { _ in false }
+        for (trigger, flag) in [(PushToTalkTrigger.controlKey, control), (.leftControl, control), (.rightControl, control),
+                                (.rightOption, option), (.fnKey, fn)] {
+            let sm = PushToTalkStateMachine(trigger: trigger)
+            #expect(sm.isTriggerHeld(flags: flag, isKeyDown: noKeys))
+            #expect(!sm.isTriggerHeld(flags: 0, isKeyDown: noKeys))
+        }
+        let combo = PushToTalkStateMachine(trigger: .customCombo("option+space"))
+        #expect(combo.isTriggerHeld(flags: option, isKeyDown: { $0 == 49 }))
+        #expect(!combo.isTriggerHeld(flags: option, isKeyDown: noKeys))
+        #expect(!combo.isTriggerHeld(flags: 0, isKeyDown: { $0 == 49 }))
+    }
+
     // MARK: - ListeningGate
 
     @Test("ListeningGate chimes on first audio, drops audio during the chime, and keeps everything after it")

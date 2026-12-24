@@ -132,71 +132,330 @@ public enum AudioLevel {
     }
 }
 
-/// Microphone -> 24 kHz mono PCM16 chunks + raw AVAudioPCMBuffer tap for macOS 26 `SpeechAnalyzer`.
-/// Supports macOS Voice Processing IO (hardware Acoustic Echo Cancellation) and an integrated
-/// `AVAudioPlayerNode` -> `AVAudioUnitTimePitch` playback chain on the same `AVAudioEngine` so TTS
-/// playback is directly cancelled from the microphone stream for hands-free voice barge-in.
-public final class MicStreamer: @unchecked Sendable {
+/// Collects converted microphone audio on the engine's tap thread until the main actor takes it.
+final class MicAudioSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var converter: PCMConverter?
+    private var chunker = PCMChunker()
+    private var undelivered: [Data] = []
+    private var closed = false
+    private var reportedUnconvertible = false
+    private let onAudio: @Sendable (MicAudioSink) -> Void
+
+    /// - Parameter onAudio: Called on the tap thread when chunks become available after there were none.
+    init(onAudio: @escaping @Sendable (MicAudioSink) -> Void) {
+        self.onAudio = onAudio
+    }
+
+    func receive(_ buf: AVAudioPCMBuffer) {
+        lock.lock()
+        guard !closed else {
+            lock.unlock()
+            return
+        }
+        if converter == nil { converter = PCMConverter(from: buf.format) }
+        if converter == nil, !reportedUnconvertible {
+            reportedUnconvertible = true
+            CtrlLogger.shared.error("audio", "Cannot convert microphone audio from \(buf.format)")
+        }
+        let wasEmpty = undelivered.isEmpty
+        if let samples = converter?.convert(buf) { undelivered += chunker.push(samples) }
+        let becameAvailable = wasEmpty && !undelivered.isEmpty
+        lock.unlock()
+        if becameAvailable { onAudio(self) }
+    }
+
+    func drain() -> [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        let chunks = undelivered
+        undelivered.removeAll(keepingCapacity: true)
+        return chunks
+    }
+
+    /// Refuses further audio and returns everything not yet drained, oldest first.
+    func close() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        closed = true
+        var tail = Data()
+        for chunk in undelivered { tail.append(chunk) }
+        undelivered.removeAll()
+        if let rest = chunker.flush() { tail.append(rest) }
+        return tail.isEmpty ? nil : tail
+    }
+}
+
+/// A running capture engine with ctrl's own playback on it. Creating one and tearing it down can each block for a long
+/// time, so `MicStreamer` does both on its engine queue. In between, only the main actor uses it.
+protocol MicEngine: AnyObject, Sendable {
+    var isRunning: Bool { get }
+    var voiceProcessingActive: Bool { get }
+    var playbackRMS: Double { get }
+    func playSpeech(_ wav: Data, rate: Float, onFinished: @escaping @Sendable () -> Void) -> Bool
+    func playCue(_ wav: Data, onFinished: @escaping @Sendable () -> Void) -> Bool
+    func stopPlayback()
+    func tearDown()
+}
+
+struct MicEngineOptions: Sendable {
+    /// Core Audio input device ID; `nil` = system default input.
+    var deviceID: UInt32?
+    /// Enables Apple Voice Processing IO, whose hardware echo cancellation hands-free barge-in needs.
+    var voiceProcessing: Bool
+}
+
+/// Starts an engine that feeds `sink`. `onConfigurationChange` is called on any thread when macOS stops the engine
+/// because the audio route changed.
+typealias MicEngineFactory = @Sendable (
+    _ options: MicEngineOptions,
+    _ sink: MicAudioSink,
+    _ onConfigurationChange: @escaping @Sendable () -> Void
+) throws -> any MicEngine
+
+/// Microphone -> 24 kHz mono PCM16 chunks, with ctrl's speech played on the same engine so that hardware echo
+/// cancellation removes it from the microphone stream.
+///
+/// macOS can take over a second to start the engine, so that happens on `engineQueue` and never holds up key events,
+/// the kill switch, or the HUD.
+@MainActor
+public final class MicStreamer {
+    private struct Capture {
+        let engine: any MicEngine
+        let sink: MicAudioSink
+    }
+
+    private final class StartRequest: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _cancelled = false
+
+        var cancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return _cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            _cancelled = true
+            lock.unlock()
+        }
+    }
+
+    public var onChunk: ((Data) -> Void)?
+    /// Called after `AVAudioEngineConfigurationChange` when the engine restarted on the updated audio route.
+    public var onConfigurationRecovered: (() -> Void)?
+    /// Called if recovering from `AVAudioEngineConfigurationChange` failed so callers can surface the error and update state.
+    public var onConfigurationError: ((Error) -> Void)?
+    /// Core Audio input device ID used by the next `start()`; `nil` = system default input.
+    public var deviceID: UInt32?
+
+    private let makeEngine: MicEngineFactory
+    private let engineQueue = DispatchQueue(label: "com.ctrl.mic-engine", qos: .userInitiated)
+    private var capture: Capture?
+    private var starting: (request: StartRequest, task: Task<Void, any Error>)?
+    private var recovery: Task<Void, Never>?
+
+    /// True once `start()` has finished and until `stop()`.
+    public var running: Bool { capture != nil }
+    /// False while a device change has stopped the engine and it has yet to be rebuilt, when `running` can still be true.
+    public var engineRunning: Bool { capture?.engine.isRunning ?? false }
+    /// Whether macOS Voice Processing IO (hardware AEC) is actively enabled on the running engine.
+    public var voiceProcessingActive: Bool { capture?.engine.voiceProcessingActive ?? false }
+    public var currentPlaybackRMS: Double { capture?.engine.playbackRMS ?? 0 }
+
+    public convenience init() {
+        self.init(makeEngine: { try VoiceMicEngine(options: $0, sink: $1, onConfigurationChange: $2) })
+    }
+
+    init(makeEngine: @escaping MicEngineFactory) {
+        self.makeEngine = makeEngine
+    }
+
+    public nonisolated static var permission: AVAuthorizationStatus {
+        AVCaptureDevice.authorizationStatus(for: .audio)
+    }
+
+    /// Returns once audio is being captured. A call made while another start is under way joins it.
+    /// - Throws: `CancellationError` if `stop()` was called first, otherwise the reason the microphone could not start.
+    public func start() async throws {
+        guard capture == nil else { return }
+        if let starting { return try await starting.task.value }
+        let request = StartRequest()
+        let deviceID = deviceID
+        let task = Task { try await self.bringUp(request, deviceID: deviceID) }
+        starting = (request, task)
+        try await task.value
+    }
+
+    private func bringUp(_ request: StartRequest, deviceID: UInt32?) async throws {
+        let sink = MicAudioSink { [weak self] sink in
+            Task { @MainActor [weak self] in self?.deliver(from: sink) }
+        }
+        let onConfigurationChange: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor [weak self] in self?.recoverFromConfigurationChange(of: sink) }
+        }
+        let makeEngine = makeEngine
+        let result: Result<any MicEngine, any Error> = await withCheckedContinuation { done in
+            engineQueue.async {
+                done.resume(returning: Result {
+                    try Self.build(request, deviceID: deviceID) { try makeEngine($0, sink, onConfigurationChange) }
+                })
+            }
+        }
+        guard starting?.request === request else {
+            switch result {
+            case .success(let engine):
+                release(Capture(engine: engine, sink: sink))
+            case .failure(let error):
+                if !(error is CancellationError) {
+                    CtrlLogger.shared.warn("audio", "Microphone failed to start, after it was no longer wanted: \(error)")
+                }
+            }
+            throw CancellationError()
+        }
+        starting = nil
+        capture = Capture(engine: try result.get(), sink: sink)
+        deliver(from: sink)
+        // A device change before this point had no capture to recover yet.
+        if !engineRunning { recoverFromConfigurationChange(of: sink) }
+    }
+
+    /// Runs on `engineQueue`. A start cancelled while waiting for the queue costs nothing, and one cancelled while the
+    /// engine was starting leaves no microphone open.
+    private nonisolated static func build(
+        _ request: StartRequest,
+        deviceID: UInt32?,
+        make: (MicEngineOptions) throws -> any MicEngine
+    ) throws -> any MicEngine {
+        guard !request.cancelled else { throw CancellationError() }
+        let engine: any MicEngine
+        do {
+            engine = try make(MicEngineOptions(deviceID: deviceID, voiceProcessing: true))
+        } catch {
+            guard !request.cancelled else { throw error }
+            CtrlLogger.shared.warn("audio", "MicStreamer failed to start with VPIO AEC (\(error)); retrying without hardware AEC")
+            engine = try make(MicEngineOptions(deviceID: deviceID, voiceProcessing: false))
+        }
+        guard !request.cancelled else {
+            engine.tearDown()
+            throw CancellationError()
+        }
+        return engine
+    }
+
+    private func deliver(from sink: MicAudioSink) {
+        guard capture?.sink === sink else { return }
+        for chunk in sink.drain() {
+            guard capture?.sink === sink else { return }
+            onChunk?(chunk)
+        }
+    }
+
+    /// Stops capture, cancelling a start still under way, and returns the captured audio not yet passed to `onChunk` so
+    /// Push-to-Talk can add it to the clip that is ending. The engine itself shuts down in the background.
+    @discardableResult
+    public func stop() -> Data? {
+        recovery?.cancel()
+        recovery = nil
+        starting?.request.cancel()
+        starting = nil
+        guard let ending = capture else { return nil }
+        capture = nil
+        return release(ending)
+    }
+
+    /// Stops capture and waits for the engine to shut down, so quitting does not cut that short.
+    public func stopBeforeQuit(timeoutSeconds: Double = 2) {
+        stop()
+        let idle = DispatchSemaphore(value: 0)
+        engineQueue.async { idle.signal() }
+        if idle.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            CtrlLogger.shared.warn("audio", "Quit while the audio engine was still busy after \(timeoutSeconds)s")
+        }
+    }
+
+    @discardableResult
+    private func release(_ capture: Capture) -> Data? {
+        let tail = capture.sink.close()
+        engineQueue.async { capture.engine.tearDown() }
+        return tail
+    }
+
+    /// Rebuilds the engine after a CoreAudio route/sample-rate change (e.g. AirPods or headphones connected).
+    private func recoverFromConfigurationChange(of sink: MicAudioSink) {
+        guard capture?.sink === sink else { return }
+        recovery?.cancel()
+        recovery = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled, let self, let stopped = self.capture, stopped.sink === sink else { return }
+            CtrlLogger.shared.info("audio", "AVAudioEngine configuration changed; rebuilding MicStreamer on updated route")
+            self.capture = nil
+            self.release(stopped)
+            do {
+                try await self.start()
+                self.onConfigurationRecovered?()
+            } catch is CancellationError {
+                CtrlLogger.shared.info("audio", "MicStreamer was stopped while recovering from a route change")
+            } catch {
+                CtrlLogger.shared.error("audio", "MicStreamer recovery after route change failed: \(error)")
+                self.onConfigurationError?(error)
+            }
+        }
+    }
+
+    /// Plays WAV audio through the capture engine so hardware AEC cancels speaker bleed directly from the microphone
+    /// input. Returns `false` if the engine isn't running or decoding fails.
+    public func playWAVData(_ data: Data, rate: Float, onFinished: @escaping @Sendable () -> Void) -> Bool {
+        capture?.engine.playSpeech(data, rate: rate, onFinished: onFinished) ?? false
+    }
+
+    /// Plays a short WAV cue as `playWAVData` does, with lower latency and no speed control.
+    public func playCue(_ data: Data, onFinished: @escaping @Sendable () -> Void) -> Bool {
+        capture?.engine.playCue(data, onFinished: onFinished) ?? false
+    }
+
+    /// Immediately stops any integrated playback and invalidates pending completion callbacks.
+    public func stopPlayback() {
+        capture?.engine.stopPlayback()
+    }
+}
+
+/// `MicEngine` on `AVAudioEngine`: a microphone tap, macOS Voice Processing IO (hardware Acoustic Echo Cancellation), and
+/// an `AVAudioPlayerNode` -> `AVAudioUnitTimePitch` playback chain on the same engine so TTS playback is directly
+/// cancelled from the microphone stream for hands-free voice barge-in.
+final class VoiceMicEngine: MicEngine, @unchecked Sendable {
     /// Fixed canonical playback format for integrated VPIO echo-cancelled TTS output (24 kHz mono, as Paradee produces).
     private static let playbackFormat = AVAudioFormat(
         standardFormatWithSampleRate: 24_000,
         channels: 1
     )!
 
+    /// Released in `tearDown()` so that the engine, slow to dispose of, goes away on the queue that calls it.
     private var engine: AVAudioEngine?
-    private var playerNode: AVAudioPlayerNode?
-    private var timePitch: AVAudioUnitTimePitch?
+    private let playerNode = AVAudioPlayerNode()
+    private let timePitch = AVAudioUnitTimePitch()
     /// Skips `timePitch`, whose 85 ms latency delays the end of every sound.
-    private var cuePlayer: AVAudioPlayerNode?
-    private var converter: PCMConverter?
-    private var chunker = PCMChunker()
+    private let cuePlayer = AVAudioPlayerNode()
     private var configChangeObserver: NSObjectProtocol?
-    private var configRestartTask: Task<Void, Never>?
     private let playbackLock = NSLock()
     private var playbackGeneration: UInt64 = 0
-    private var _currentPlaybackRMS: Double = 0
+    private var _playbackRMS: Double = 0
+    let voiceProcessingActive: Bool
 
-    public var onChunk: ((Data) -> Void)?
-    public var onRawBuffer: ((AVAudioPCMBuffer) -> Void)?
-    public var onLevel: ((Double) -> Void)?
-    /// Called after `AVAudioEngineConfigurationChange` when the engine restarted on the updated audio route.
-    public var onConfigurationRecovered: (() -> Void)?
-    /// Called if recovering from `AVAudioEngineConfigurationChange` failed so callers can surface the error and update state.
-    public var onConfigurationError: ((Error) -> Void)?
-    public private(set) var running = false
-    /// Whether macOS Voice Processing IO (hardware AEC) is actively enabled on the running engine.
-    public private(set) var voiceProcessingActive = false
-    /// Enable Apple Voice Processing IO (AEC) when starting capture (default `true` for hands-free barge-in).
-    public var enableVoiceProcessing: Bool = true
-    /// Core Audio input device ID; `nil` = system default input.
-    public var deviceID: UInt32?
-
-    public var currentPlaybackRMS: Double {
+    var playbackRMS: Double {
         playbackLock.lock()
         defer { playbackLock.unlock() }
-        return _currentPlaybackRMS
+        return _playbackRMS
     }
 
-    public init() {}
+    var isRunning: Bool { engine?.isRunning ?? false }
 
-    public static var permission: AVAuthorizationStatus {
-        AVCaptureDevice.authorizationStatus(for: .audio)
-    }
-
-    public func start() throws {
-        guard !running else { return }
-        if enableVoiceProcessing {
-            do {
-                try buildAndStartEngine(useVoiceProcessing: true)
-                return
-            } catch {
-                CtrlLogger.shared.warn("audio", "MicStreamer failed to start with VPIO AEC (\(error)); retrying without hardware AEC")
-            }
-        }
-        try buildAndStartEngine(useVoiceProcessing: false)
-    }
-
-    private func buildAndStartEngine(useVoiceProcessing: Bool) throws {
+    init(
+        options: MicEngineOptions,
+        sink: MicAudioSink,
+        onConfigurationChange: @escaping @Sendable () -> Void
+    ) throws {
         let eng = AVAudioEngine()
         // Touch mainMixerNode BEFORE enabling VoiceProcessingIO so macOS connects mainMixerNode -> outputNode
         // in standard stereo 48 kHz; otherwise kAUInitialize fails with -10875 on Apple Silicon VPIO.
@@ -204,7 +463,7 @@ public final class MicStreamer: @unchecked Sendable {
         let input = eng.inputNode
         var vpActive = false
 
-        if useVoiceProcessing {
+        if options.voiceProcessing {
             do {
                 try input.setVoiceProcessingEnabled(true)
                 // Disable Automatic Gain Control while keeping VPIO active (never set isVoiceProcessingBypassed=true
@@ -223,7 +482,7 @@ public final class MicStreamer: @unchecked Sendable {
             }
         }
 
-        if var id = deviceID, let unit = input.audioUnit {
+        if var id = options.deviceID, let unit = input.audioUnit {
             // CoreAudio AUHAL/VoiceProcessingIO input bus is ALWAYS element 1 (element 0 is output when VPIO is active!).
             let inputElement: AudioUnitElement = 1
             var outputBefore: AudioDeviceID = 0
@@ -257,21 +516,18 @@ public final class MicStreamer: @unchecked Sendable {
         }
 
         // Attach TTS playback chain on the same engine so VPIO receives the exact digital echo reference.
-        let player = AVAudioPlayerNode()
-        let pitch = AVAudioUnitTimePitch()
-        eng.attach(player)
-        eng.attach(pitch)
-        eng.connect(player, to: pitch, format: Self.playbackFormat)
-        eng.connect(pitch, to: eng.mainMixerNode, format: Self.playbackFormat)
-        let cue = AVAudioPlayerNode()
-        eng.attach(cue)
-        eng.connect(cue, to: eng.mainMixerNode, format: Self.playbackFormat)
+        eng.attach(playerNode)
+        eng.attach(timePitch)
+        eng.connect(playerNode, to: timePitch, format: Self.playbackFormat)
+        eng.connect(timePitch, to: eng.mainMixerNode, format: Self.playbackFormat)
+        eng.attach(cuePlayer)
+        eng.connect(cuePlayer, to: eng.mainMixerNode, format: Self.playbackFormat)
 
         let fmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
-        converter = PCMConverter(from: fmt)
-        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in
-            self?.handle(buf)
+        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { buf, _ in
+            sink.receive(buf)
         }
+        voiceProcessingActive = vpActive
         do {
             try eng.start()
         } catch {
@@ -279,61 +535,22 @@ public final class MicStreamer: @unchecked Sendable {
             eng.stop()
             throw error
         }
-
-        if let oldObs = configChangeObserver {
-            NotificationCenter.default.removeObserver(oldObs)
-        }
+        engine = eng
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: eng,
             queue: nil
-        ) { [weak self] _ in
-            self?.scheduleConfigurationRecovery()
+        ) { _ in
+            onConfigurationChange()
         }
-
-        engine = eng
-        playerNode = player
-        timePitch = pitch
-        cuePlayer = cue
-        voiceProcessingActive = vpActive
-        running = true
         CtrlLogger.shared.info("audio", "MicStreamer started (aec=\(vpActive), agc=\(input.isVoiceProcessingAGCEnabled), sampleRate=\(Int(fmt.sampleRate))Hz, ch=\(fmt.channelCount))")
     }
 
-    /// Rebuilds the engine cleanly after a CoreAudio route/sample-rate change (e.g. AirPods or headphones connected).
-    private func scheduleConfigurationRecovery() {
-        configRestartTask?.cancel()
-        configRestartTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            guard !Task.isCancelled, let self, self.running else { return }
-            CtrlLogger.shared.info("audio", "AVAudioEngine configuration changed; rebuilding MicStreamer on updated route")
-            self.teardownEngine(flushTail: false)
-            do {
-                try self.start()
-                self.onConfigurationRecovered?()
-            } catch {
-                CtrlLogger.shared.error("audio", "MicStreamer recovery after route change failed: \(error)")
-                self.onConfigurationError?(error)
-            }
-        }
-    }
-
-    public static func tapFormat(hardware: AVAudioFormat, node: AVAudioFormat) -> AVAudioFormat {
+    private static func tapFormat(hardware: AVAudioFormat, node: AVAudioFormat) -> AVAudioFormat {
         hardware.sampleRate > 0 && hardware.channelCount > 0 ? hardware : node
     }
 
-    /// Stops capture and returns any buffered final PCM tail synchronously so Push-to-Talk can deliver it
-    /// to dictation before clearing `pttActive` (preventing end-of-clip bleed into the next capture).
-    @discardableResult
-    public func stop() -> Data? {
-        configRestartTask?.cancel()
-        configRestartTask = nil
-        guard running else { return nil }
-        return teardownEngine(flushTail: true)
-    }
-
-    @discardableResult
-    private func teardownEngine(flushTail: Bool) -> Data? {
+    func tearDown() {
         stopPlayback()
         if let obs = configChangeObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -344,34 +561,19 @@ public final class MicStreamer: @unchecked Sendable {
             eng.stop()
         }
         engine = nil
-        playerNode = nil
-        timePitch = nil
-        cuePlayer = nil
-        converter = nil
-        voiceProcessingActive = false
-        running = false
-        return flushTail ? chunker.flush() : { _ = chunker.flush(); return nil }()
     }
 
-    /// Plays WAV audio through the active VPIO `AVAudioEngine` so hardware AEC cancels speaker bleed
-    /// directly from the microphone input. Returns `false` if the engine isn't running or decoding fails.
-    public func playWAVData(_ data: Data, rate: Float, onFinished: @escaping @Sendable () -> Void) -> Bool {
-        guard let player = playerNode, let pitch = timePitch else { return false }
-        pitch.rate = min(max(rate, 0.5), 2.0)
-        return play(data, on: player, onFinished: onFinished)
+    func playSpeech(_ wav: Data, rate: Float, onFinished: @escaping @Sendable () -> Void) -> Bool {
+        timePitch.rate = min(max(rate, 0.5), 2.0)
+        return play(wav, on: playerNode, onFinished: onFinished)
     }
 
-    /// False while a device change has stopped the engine and it has yet to be rebuilt, when `running` is still true.
-    public var engineRunning: Bool { engine?.isRunning ?? false }
-
-    /// Plays a short WAV cue as `playWAVData` does, with lower latency and no speed control.
-    public func playCue(_ data: Data, onFinished: @escaping @Sendable () -> Void) -> Bool {
-        guard let player = cuePlayer else { return false }
-        return play(data, on: player, onFinished: onFinished)
+    func playCue(_ wav: Data, onFinished: @escaping @Sendable () -> Void) -> Bool {
+        play(wav, on: cuePlayer, onFinished: onFinished)
     }
 
     private func play(_ data: Data, on player: AVAudioPlayerNode, onFinished: @escaping @Sendable () -> Void) -> Bool {
-        guard running, let eng = engine, eng.isRunning else { return false }
+        guard isRunning else { return false }
         guard let buffer = Self.decodeWAVToCanonicalFloatBuffer(data) else {
             return false
         }
@@ -380,7 +582,7 @@ public final class MicStreamer: @unchecked Sendable {
         playbackLock.lock()
         playbackGeneration &+= 1
         let gen = playbackGeneration
-        _currentPlaybackRMS = rms
+        _playbackRMS = rms
         playbackLock.unlock()
 
         player.stop()
@@ -389,7 +591,7 @@ public final class MicStreamer: @unchecked Sendable {
             self.playbackLock.lock()
             let isCurrent = (self.playbackGeneration == gen)
             if isCurrent {
-                self._currentPlaybackRMS = 0
+                self._playbackRMS = 0
             }
             self.playbackLock.unlock()
             if isCurrent {
@@ -400,22 +602,13 @@ public final class MicStreamer: @unchecked Sendable {
         return true
     }
 
-    /// Immediately stops any integrated VPIO TTS playback and invalidates pending completion callbacks.
-    public func stopPlayback() {
+    func stopPlayback() {
         playbackLock.lock()
         playbackGeneration &+= 1
-        _currentPlaybackRMS = 0
+        _playbackRMS = 0
         playbackLock.unlock()
-        playerNode?.stop()
-        cuePlayer?.stop()
-    }
-
-    public func handle(_ buf: AVAudioPCMBuffer) {
-        onRawBuffer?(buf)
-        if converter == nil { converter = PCMConverter(from: buf.format) }
-        guard let samples = converter?.convert(buf), !samples.isEmpty else { return }
-        onLevel?(AudioLevel.level(samples))
-        for c in chunker.push(samples) { onChunk?(c) }
+        playerNode.stop()
+        cuePlayer.stop()
     }
 
     /// Decodes a WAV file into `Self.playbackFormat` (24 kHz mono Float32) without hitting disk for standard PCM WAVs.
