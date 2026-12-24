@@ -93,18 +93,9 @@ public struct ObservedInput: Equatable, Sendable {
     public var isOurs: Bool { userData == Ctrl.eventTag }
 }
 
-public enum PointerTolerance: String, CaseIterable, Codable, Sendable {
-    case sensitive
-    case standard
-    case assistive
-
-    public var moveThreshold: Int { self == .sensitive ? 2 : 3 }
-    public var moveWindow: Double { self == .assistive ? 0.5 : 0.25 }
-    public var minTravel: Double { self == .assistive ? 48 : 0 }
-}
-
 /// User-priority arbiter: ignores `Ctrl.eventTag` events and duplicate Karabiner `flagsChanged`
 /// events, yields on deliberate user input while busy, and triggers `.killAll` on `Esc Esc`.
+/// People keep using their mouse while ctrl works, so moving it is never a request to stop.
 public struct InputArbiter: Sendable {
     public enum Decision: Equatable, Sendable {
         case ignore
@@ -113,25 +104,10 @@ public struct InputArbiter: Sendable {
     }
 
     public var killSwitch = KillSwitch()
-    public var moveThreshold = 3
-    public var moveWindow = 0.25
-    public var minTravel = 0.0
-    private var moves: [(time: Double, x: Double?, y: Double?)] = []
     public private(set) var lastUserInput: Double?
     public private(set) var lastFlags: UInt64 = 0
 
     public init() {}
-
-    public init(tolerance: PointerTolerance) {
-        apply(tolerance)
-    }
-
-    public mutating func apply(_ t: PointerTolerance) {
-        moveThreshold = t.moveThreshold
-        moveWindow = t.moveWindow
-        minTravel = t.minTravel
-        moves.removeAll()
-    }
 
     public mutating func observe(_ e: ObservedInput, agentBusy: Bool) -> Decision {
         if e.isOurs { return .ignore }
@@ -150,14 +126,7 @@ public struct InputArbiter: Sendable {
         switch e.kind {
         case .keyDown, .mouseDown, .scroll, .mouseDrag, .flagsChanged:
             return .interrupt
-        case .mouseMove:
-            moves = moves.filter { e.time - $0.time <= moveWindow } + [(e.time, e.x, e.y)]
-            guard moves.count >= moveThreshold else { return .ignore }
-            guard minTravel > 0, let a = moves.first, let ax = a.x, let ay = a.y, let bx = e.x, let by = e.y else {
-                return .interrupt
-            }
-            return hypot(bx - ax, by - ay) >= minTravel ? .interrupt : .ignore
-        case .keyUp, .mouseUp:
+        case .keyUp, .mouseUp, .mouseMove:
             return .ignore
         }
     }

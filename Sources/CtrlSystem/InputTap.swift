@@ -63,10 +63,6 @@ public final class UserInputTap: @unchecked Sendable {
         )
     }
 
-    public var tolerance: PointerTolerance = .standard {
-        didSet { arbiter.apply(tolerance) }
-    }
-
     @discardableResult
     public func handle(_ input: ObservedInput) -> InputArbiter.Decision {
         if input.kind == .keyDown, input.keyCode == Keys.escapeKeyCode, !input.isOurs {

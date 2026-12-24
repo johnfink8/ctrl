@@ -274,7 +274,6 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     public var vadSensitivity: Double
     /// Trailing silence duration (ms) after speech before hands-free Live mode dispatches.
     public var vadSilenceMs: Int
-    public var pointerTolerance: PointerTolerance
     /// Bundle IDs where `ctrl` never captures AX/screen or posts input (e.g. password managers).
     public var excludedBundleIDs: [String]
     public var actionTimeoutSeconds: TimeInterval
@@ -330,7 +329,6 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         liveVADEnabled: Bool = false,
         vadSensitivity: Double = 0.5,
         vadSilenceMs: Int = 800,
-        pointerTolerance: PointerTolerance = .standard,
         excludedBundleIDs: [String] = CtrlConfig.defaultExcludedBundleIDs,
         actionTimeoutSeconds: TimeInterval = 15,
         visionTimeoutSeconds: TimeInterval = 60,
@@ -366,7 +364,6 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.liveVADEnabled = liveVADEnabled
         self.vadSensitivity = vadSensitivity
         self.vadSilenceMs = vadSilenceMs
-        self.pointerTolerance = pointerTolerance
         self.excludedBundleIDs = excludedBundleIDs
         self.actionTimeoutSeconds = actionTimeoutSeconds
         self.visionTimeoutSeconds = visionTimeoutSeconds
@@ -389,7 +386,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         case sttBackend, sttServerURL, sttModelID, sttLocaleIdentifier
         case pushToTalkTrigger, modifierHoldThresholdMs, commandBarShortcut, microphoneDeviceID, microphoneDeviceUID
         case liveVADEnabled, vadSensitivity, vadSilenceMs
-        case pointerTolerance, excludedBundleIDs
+        case excludedBundleIDs
         case actionTimeoutSeconds, visionTimeoutSeconds, sttTimeoutSeconds
         case maxScreenshotEdge, jpegQuality
         case ttsEnabled, ttsBackend, ttsParadeeVoice, ttsVoiceIdentifier, ttsRate
@@ -419,7 +416,6 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.liveVADEnabled = try c.decodeIfPresent(Bool.self, forKey: .liveVADEnabled) ?? d.liveVADEnabled
         self.vadSensitivity = try c.decodeIfPresent(Double.self, forKey: .vadSensitivity) ?? d.vadSensitivity
         self.vadSilenceMs = try c.decodeIfPresent(Int.self, forKey: .vadSilenceMs) ?? d.vadSilenceMs
-        self.pointerTolerance = try c.decodeIfPresent(PointerTolerance.self, forKey: .pointerTolerance) ?? d.pointerTolerance
         self.excludedBundleIDs = try c.decodeIfPresent([String].self, forKey: .excludedBundleIDs) ?? d.excludedBundleIDs
         self.actionTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .actionTimeoutSeconds) ?? d.actionTimeoutSeconds
         self.visionTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .visionTimeoutSeconds) ?? d.visionTimeoutSeconds

@@ -273,7 +273,6 @@ struct SettingsOwnershipTests {
         source.thinkingMode = .off
         source.thinkingParameterStyle = .standard
         source.coordinateSpace = .pixels
-        source.pointerTolerance = .assistive
         source.excludedBundleIDs = ["a"]
         source.actionTimeoutSeconds = 1
         source.visionTimeoutSeconds = 2

@@ -261,8 +261,7 @@ public final class GlobalInputMonitor: @unchecked Sendable {
                 onEscape?()
             }
             if !pttOutcome.exemptFromUserTakeover {
-                // People keep using their mouse while ctrl works, so moving it is never a request to stop.
-                let busy = observed.kind != .mouseMove && agentBusy()
+                let busy = agentBusy()
                 lock.lock()
                 let decision = arbiter.observe(observed, agentBusy: busy)
                 lock.unlock()

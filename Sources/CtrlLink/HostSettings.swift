@@ -9,7 +9,6 @@ public struct HostSettings: Codable, Equatable, Sendable {
     public var thinkingMode: ThinkingMode
     public var thinkingParameterStyle: ThinkingParameterStyle
     public var coordinateSpace: CoordinateSpace
-    public var pointerTolerance: PointerTolerance
     public var excludedBundleIDs: [String]
     public var actionTimeoutSeconds: TimeInterval
     public var visionTimeoutSeconds: TimeInterval
@@ -35,7 +34,6 @@ public extension CtrlConfig {
                 thinkingMode: thinkingMode,
                 thinkingParameterStyle: thinkingParameterStyle,
                 coordinateSpace: coordinateSpace,
-                pointerTolerance: pointerTolerance,
                 excludedBundleIDs: excludedBundleIDs,
                 actionTimeoutSeconds: actionTimeoutSeconds,
                 visionTimeoutSeconds: visionTimeoutSeconds,
@@ -57,7 +55,6 @@ public extension CtrlConfig {
             thinkingMode = newValue.thinkingMode
             thinkingParameterStyle = newValue.thinkingParameterStyle
             coordinateSpace = newValue.coordinateSpace
-            pointerTolerance = newValue.pointerTolerance
             excludedBundleIDs = newValue.excludedBundleIDs
             actionTimeoutSeconds = newValue.actionTimeoutSeconds
             visionTimeoutSeconds = newValue.visionTimeoutSeconds
