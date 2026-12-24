@@ -295,6 +295,68 @@ struct CtrlCoreTests {
         #expect(custom.handle(.keyUp(keyCode: 49, flags: optFlag, time: 2.0)) == .finishListening)
     }
 
+    // MARK: - ListeningGate
+
+    @Test("ListeningGate chimes on first audio, drops audio during the chime, and keeps everything after it")
+    func listeningGateHappyPath() {
+        var gate = ListeningGate(chimeTimeoutSeconds: 0.6)
+        #expect(gate.audioArrived(at: 0.5) == .drop) // not armed
+
+        let press = gate.arm()
+        #expect(!gate.isOpen)
+        #expect(gate.isAwaitingAudio)
+        #expect(gate.audioArrived(at: 1.00) == .playChime)
+        #expect(!gate.isAwaitingAudio)
+        #expect(gate.audioArrived(at: 1.10) == .drop)
+        #expect(gate.audioArrived(at: 1.20) == .drop)
+        #expect(gate.chimeEnded(press: press) == true)
+        #expect(gate.isOpen)
+        #expect(gate.audioArrived(at: 1.25) == .keep)
+        #expect(gate.audioArrived(at: 9.00) == .keep)
+        #expect(gate.chimeEnded(press: press) == false) // opens once
+    }
+
+    @Test("ListeningGate opens and reports a stall when the chime never signals its end")
+    func listeningGateStalledChime() {
+        var gate = ListeningGate(chimeTimeoutSeconds: 0.6)
+        _ = gate.arm()
+        #expect(gate.audioArrived(at: 1.00) == .playChime)
+        #expect(gate.audioArrived(at: 1.59) == .drop)
+        #expect(gate.audioArrived(at: 1.60) == .keepAfterStall)
+        #expect(gate.isOpen)
+        #expect(gate.audioArrived(at: 1.70) == .keep)
+    }
+
+    @Test("ListeningGate ignores a chime callback left over from an earlier press")
+    func listeningGateStaleCallback() {
+        var gate = ListeningGate(chimeTimeoutSeconds: 0.6)
+        let first = gate.arm()
+        #expect(gate.audioArrived(at: 1.00) == .playChime)
+        gate.close()
+        #expect(gate.chimeEnded(press: first) == false)
+        #expect(!gate.isOpen)
+
+        let second = gate.arm()
+        #expect(gate.audioArrived(at: 2.00) == .playChime)
+        #expect(gate.chimeEnded(press: first) == false)
+        #expect(gate.audioArrived(at: 2.10) == .drop)
+        #expect(gate.chimeEnded(press: second) == true)
+        #expect(gate.audioArrived(at: 2.20) == .keep)
+    }
+
+    @Test("ListeningGate chimes again when re-armed after the audio engine stopped under the first chime")
+    func listeningGateRearm() {
+        var gate = ListeningGate(chimeTimeoutSeconds: 0.6)
+        let stopped = gate.arm()
+        #expect(gate.audioArrived(at: 1.00) == .playChime)
+
+        let restarted = gate.arm()
+        #expect(gate.chimeEnded(press: stopped) == false)
+        #expect(gate.audioArrived(at: 9.00) == .playChime)
+        #expect(gate.chimeEnded(press: restarted) == true)
+        #expect(gate.audioArrived(at: 9.20) == .keep)
+    }
+
     // MARK: - LocalEOSDetector
 
     @Test("LocalEOSDetector detects speech onset, ignores brief clicks, and fires EOS after trailing silence")

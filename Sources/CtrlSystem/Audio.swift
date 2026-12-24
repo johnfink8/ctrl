@@ -88,7 +88,7 @@ public struct PCMChunker: Sendable {
     }
 }
 
-/// Fixed-capacity pre-roll ring buffer for VAD / Push-to-Talk speech capture so the first
+/// Fixed-capacity pre-roll ring buffer for hands-free VAD speech capture so the first
 /// syllable is never clipped when voice activity triggers.
 public struct AudioPreRollBuffer: Sendable {
     public let maxChunks: Int
@@ -146,6 +146,8 @@ public final class MicStreamer: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var timePitch: AVAudioUnitTimePitch?
+    /// Skips `timePitch`, whose 85 ms latency delays the end of every sound.
+    private var cuePlayer: AVAudioPlayerNode?
     private var converter: PCMConverter?
     private var chunker = PCMChunker()
     private var configChangeObserver: NSObjectProtocol?
@@ -261,6 +263,9 @@ public final class MicStreamer: @unchecked Sendable {
         eng.attach(pitch)
         eng.connect(player, to: pitch, format: Self.playbackFormat)
         eng.connect(pitch, to: eng.mainMixerNode, format: Self.playbackFormat)
+        let cue = AVAudioPlayerNode()
+        eng.attach(cue)
+        eng.connect(cue, to: eng.mainMixerNode, format: Self.playbackFormat)
 
         let fmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
         converter = PCMConverter(from: fmt)
@@ -289,6 +294,7 @@ public final class MicStreamer: @unchecked Sendable {
         engine = eng
         playerNode = player
         timePitch = pitch
+        cuePlayer = cue
         voiceProcessingActive = vpActive
         running = true
         CtrlLogger.shared.info("audio", "MicStreamer started (aec=\(vpActive), agc=\(input.isVoiceProcessingAGCEnabled), sampleRate=\(Int(fmt.sampleRate))Hz, ch=\(fmt.channelCount))")
@@ -340,6 +346,7 @@ public final class MicStreamer: @unchecked Sendable {
         engine = nil
         playerNode = nil
         timePitch = nil
+        cuePlayer = nil
         converter = nil
         voiceProcessingActive = false
         running = false
@@ -349,9 +356,22 @@ public final class MicStreamer: @unchecked Sendable {
     /// Plays WAV audio through the active VPIO `AVAudioEngine` so hardware AEC cancels speaker bleed
     /// directly from the microphone input. Returns `false` if the engine isn't running or decoding fails.
     public func playWAVData(_ data: Data, rate: Float, onFinished: @escaping @Sendable () -> Void) -> Bool {
-        guard running, let eng = engine, eng.isRunning, let player = playerNode, let pitch = timePitch else {
-            return false
-        }
+        guard let player = playerNode, let pitch = timePitch else { return false }
+        pitch.rate = min(max(rate, 0.5), 2.0)
+        return play(data, on: player, onFinished: onFinished)
+    }
+
+    /// False while a device change has stopped the engine and it has yet to be rebuilt, when `running` is still true.
+    public var engineRunning: Bool { engine?.isRunning ?? false }
+
+    /// Plays a short WAV cue as `playWAVData` does, with lower latency and no speed control.
+    public func playCue(_ data: Data, onFinished: @escaping @Sendable () -> Void) -> Bool {
+        guard let player = cuePlayer else { return false }
+        return play(data, on: player, onFinished: onFinished)
+    }
+
+    private func play(_ data: Data, on player: AVAudioPlayerNode, onFinished: @escaping @Sendable () -> Void) -> Bool {
+        guard running, let eng = engine, eng.isRunning else { return false }
         guard let buffer = Self.decodeWAVToCanonicalFloatBuffer(data) else {
             return false
         }
@@ -363,7 +383,6 @@ public final class MicStreamer: @unchecked Sendable {
         _currentPlaybackRMS = rms
         playbackLock.unlock()
 
-        pitch.rate = min(max(rate, 0.5), 2.0)
         player.stop()
         player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self else { return }
@@ -388,6 +407,7 @@ public final class MicStreamer: @unchecked Sendable {
         _currentPlaybackRMS = 0
         playbackLock.unlock()
         playerNode?.stop()
+        cuePlayer?.stop()
     }
 
     public func handle(_ buf: AVAudioPCMBuffer) {

@@ -131,6 +131,11 @@ final class AppController {
     private let clock = SessionClock()
     private var pillDismissTask: Task<Void, Never>?
     private var pttActive = false
+    private var pttPress: UInt64 = 0
+    private var pttStartedAt: Double = 0
+    /// Starting the microphone takes about a second, so a hold this long without audio means it is not working.
+    private static let pttSilentMicSeconds = 3.0
+    private var listeningGate = ListeningGate(chimeTimeoutSeconds: ReadyChime.durationSeconds + 0.4)
     private var liveSessionStarted = false
     private var liveHasTranscript = false
 
@@ -1128,7 +1133,46 @@ final class AppController {
         micAudioWatch.stop()
     }
 
+    private func playReadyChime() {
+        let press = pttPress
+        let started = mic.playCue(ReadyChime.wavData) { [weak self] in
+            Task { @MainActor [weak self] in self?.handleReadyChimeEnded(press: press) }
+        }
+        guard !started else { return }
+        guard mic.engineRunning else {
+            // An audio device change stops the engine and `MicStreamer` rebuilds it, so chime on its first audio instead.
+            CtrlLogger.shared.warn("audio", "Audio engine stopped before the ready chime; waiting for it to restart")
+            pttPress = listeningGate.arm()
+            return
+        }
+        CtrlLogger.shared.error("audio", "Ready chime failed to play; listening without it")
+        handleReadyChimeEnded(press: press)
+    }
+
+    private func handleReadyChimeEnded(press: UInt64) {
+        guard listeningGate.chimeEnded(press: press) else { return }
+        showPTTListening()
+    }
+
+    private func showPTTListening() {
+        let ms = Int(((clock.now() - pttStartedAt) * 1000).rounded())
+        CtrlLogger.shared.info("audio", "Push-to-Talk listening \(ms)ms after hold threshold")
+        setHUD(.listening(transcript: "Listening…", level: 0, liveMode: false))
+    }
+
     private func handlePTTChunk(_ pcm: Data) {
+        switch listeningGate.audioArrived(at: clock.now()) {
+        case .drop:
+            return
+        case .playChime:
+            playReadyChime()
+            return
+        case .keepAfterStall:
+            CtrlLogger.shared.warn("audio", "Ready chime never reported finishing; listening anyway")
+            showPTTListening()
+        case .keep:
+            break
+        }
         if config.sttBackend == .sfnx {
             sfnxPCMBuffer.append(pcm)
         } else {
@@ -1414,7 +1458,6 @@ final class AppController {
     private func handlePTTBeginPreCapture() {
         // M2: Do NOT start the microphone on initial modifier-down (<180ms hold threshold) so
         // ordinary `Ctrl+C`, `Ctrl+R`, and `Ctrl+Click` never touch the mic or flash the orange dot.
-        // If Live Mode already has the mic running, `preRoll` is already populated.
     }
 
     private func handlePTTCancelPreCapture() {
@@ -1422,9 +1465,11 @@ final class AppController {
         guard pttActive else { return }
         cancelVoiceCapture()
         setHUD(.idle)
+        flushQueuedUtterancesIfReady()
     }
 
     private func handlePTTStartListening() {
+        pttStartedAt = clock.now()
         cancelIdleCompaction()
         speaker.stop()
         guard MicStreamer.permission == .authorized else {
@@ -1448,10 +1493,8 @@ final class AppController {
         }
 
         configureMicRouter()
-        if !isLiveListening {
-            // Never carry leftover audio from a previous non-Live PTT clip into a new press.
-            preRoll = AudioPreRollBuffer(maxChunks: 20)
-        }
+        // Speech starts after the ready chime, so audio buffered before it never joins this clip.
+        preRoll = AudioPreRollBuffer(maxChunks: 20)
         if !mic.running {
             do {
                 try mic.start()
@@ -1468,12 +1511,8 @@ final class AppController {
         onStatusGlyphAccentChanged?(true)
         pillDismissTask?.cancel()
         sfnxPCMBuffer.removeAll(keepingCapacity: true)
-        var preRollBytes = Data()
-        for chunk in preRoll.drain() {
-            sfnxPCMBuffer.append(chunk)
-            preRollBytes.append(chunk)
-        }
-        setHUD(.listening(transcript: "Listening…", level: 0, liveMode: false))
+        pttPress = listeningGate.arm()
+        setHUD(.acting(status: "Get ready…"))
 
         // M12: Max 30 s PTT safety timeout so a missed key-up never strands the mic open forever.
         pttSafetyTimer?.cancel()
@@ -1488,12 +1527,25 @@ final class AppController {
         }
 
         if config.sttBackend == .appleDictation {
-            startStreamingDictation(liveMode: false, preRollPCM: preRollBytes)
+            startStreamingDictation(liveMode: false)
         }
     }
 
     private func handlePTTFinishListening() {
         guard pttActive else { return }
+        guard listeningGate.isOpen else {
+            let heldSeconds = clock.now() - pttStartedAt
+            let micSilent = listeningGate.isAwaitingAudio && heldSeconds >= Self.pttSilentMicSeconds
+            handlePTTCancelPreCapture()
+            if micSilent {
+                CtrlLogger.shared.error("audio", "Microphone delivered no audio in \(Int(heldSeconds))s of Push-to-Talk")
+                setHUD(.error("The microphone sent no audio."))
+                scheduleAutoDismiss(after: 3.0)
+            } else {
+                CtrlLogger.shared.info("audio", "Push-to-Talk released before the ready chime finished; nothing captured")
+            }
+            return
+        }
         pttSafetyTimer?.cancel()
         pttSafetyTimer = nil
         if !isLiveListening {
@@ -1507,11 +1559,13 @@ final class AppController {
             eosDetector.reset()
         }
         pttActive = false
+        listeningGate.close()
         finalizeVoiceAndDispatch(liveMode: false, hadLivePartial: true)
     }
 
     private func cancelVoiceCapture() {
         pttActive = false
+        listeningGate.close()
         pttSafetyTimer?.cancel()
         pttSafetyTimer = nil
         liveSessionStarted = false
@@ -1604,10 +1658,13 @@ final class AppController {
                 try await session.start()
             } catch {
                 CtrlLogger.shared.error("stt", "StreamingDictationSession start failed: \(error)")
+                let endsPress = !liveMode && self.pttActive && self.streamingSTT === session
+                if endsPress { self.cancelVoiceCapture() }
                 if !silentWhilePaused {
                     self.setHUD(.error("Dictation unavailable: \(error.localizedDescription)"))
                     self.scheduleAutoDismiss(after: 2.5)
                 }
+                if endsPress { self.flushQueuedUtterancesIfReady() }
             }
         }
     }

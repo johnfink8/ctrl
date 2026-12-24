@@ -1,3 +1,4 @@
+import AVFoundation
 import CtrlCore
 import CtrlSystem
 import Foundation
@@ -71,6 +72,34 @@ struct CtrlSystemTests {
         preRoll.append(Data([3]))
         #expect(preRoll.drain() == [Data([2]), Data([3])])
         #expect(preRoll.drain().isEmpty)
+    }
+
+    @Test("ReadyChime is a click-free 200 ms WAV whose second note is higher than its first")
+    func readyChimeWaveform() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ready-chime-\(UUID().uuidString).wav")
+        try ReadyChime.wavData.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try AVAudioFile(forReading: url)
+        #expect(file.fileFormat.sampleRate == 24_000)
+        #expect(file.fileFormat.channelCount == 1)
+        #expect(file.length == 4_800)
+
+        let buf = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4_800))
+        try file.read(into: buf)
+        let x = Array(UnsafeBufferPointer(start: try #require(buf.floatChannelData)[0], count: 4_800))
+
+        let peak = x.map(abs).max() ?? 0
+        #expect(peak > 0.2 && peak < 0.3)
+        #expect(abs(x[0]) < 0.001)
+        #expect(abs(x[4_799]) < 0.001)
+
+        // Upward zero crossings per second approximate pitch.
+        func pitch(_ range: Range<Int>) -> Double {
+            let rises = range.dropFirst().filter { x[$0 - 1] < 0 && x[$0] >= 0 }.count
+            return Double(rises) / (Double(range.count) / 24_000)
+        }
+        #expect(abs(pitch(120..<1_440) - 1_175) < 60)
+        #expect(abs(pitch(2_400..<4_300) - 1_760) < 60)
     }
 
     @Test("MenuBarInspector formats macOS AX menu shortcuts and normalizes breadcrumb paths")
