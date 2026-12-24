@@ -168,6 +168,12 @@ final class HostLab {
 
     deinit { try? FileManager.default.removeItem(at: folder) }
 
+    /// Connects again as a client that remembers nothing.
+    func reattach() {
+        received.removeAll()
+        host.attach { [weak self] in self?.take($0) }
+    }
+
     func bringToFront(_ name: String, _ bundleID: String) {
         front.app = FrontmostAppInfo(name: name, bundleID: bundleID, pid: 2)
     }

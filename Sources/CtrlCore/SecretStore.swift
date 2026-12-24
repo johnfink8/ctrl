@@ -47,75 +47,83 @@ private func account(_ key: SecretKey, _ server: URL) throws -> String {
     return "\(key.rawValue) \(origin)"
 }
 
-/// macOS Keychain-backed credential store (`kSecClassGenericPassword`, service `"com.ctrl.app"`).
-public final class KeychainSecretStore: SecretStore, Sendable {
-    public static let defaultService = "com.ctrl.app"
-
+/// Generic password items of one service in the macOS Keychain, each found by its account name.
+public struct KeychainItems: Sendable {
     public let service: String
 
-    public init(service: String = KeychainSecretStore.defaultService) {
+    public init(service: String) {
         self.service = service
     }
 
-    public func read(_ key: SecretKey, for server: URL) throws -> String? {
-        let query: [String: Any] = [
+    private func query(_ account: String) -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: try account(key, server),
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecAttrAccount as String: account,
         ]
+    }
+
+    public func read(_ account: String) throws -> Data? {
+        var query = query(account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound {
-            return nil
-        }
+        if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess else {
             throw SecretStoreError.keychain(operation: "read", status: status)
         }
-        guard let data = result as? Data,
-              let text = String(data: data, encoding: .utf8) else {
-            throw SecretStoreError.invalidUTF8(key)
+        guard let data = result as? Data else {
+            throw SecretStoreError.keychain(operation: "read", status: errSecDecode)
         }
-        return APIEndpointAuth.normalizedAPIKey(text)
+        return data
     }
 
-    public func write(_ value: String?, _ key: SecretKey, for server: URL) throws {
-        let normalized = APIEndpointAuth.normalizedAPIKey(value)
-        let matchQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: try account(key, server),
-        ]
-
-        guard let normalized else {
-            let status = SecItemDelete(matchQuery as CFDictionary)
+    /// Saves `data`, or deletes the item when it is nil.
+    public func write(_ data: Data?, _ account: String) throws {
+        let query = query(account)
+        guard let data else {
+            let status = SecItemDelete(query as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else {
                 throw SecretStoreError.keychain(operation: "delete", status: status)
             }
             return
         }
-
-        let data = Data(normalized.utf8)
-        let updateAttrs: [String: Any] = [
+        let values: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
-        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return
-        }
+        let updateStatus = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        if updateStatus == errSecSuccess { return }
         guard updateStatus == errSecItemNotFound else {
             throw SecretStoreError.keychain(operation: "update", status: updateStatus)
         }
-
-        var addQuery = matchQuery
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        let addStatus = SecItemAdd(query.merging(values) { $1 } as CFDictionary, nil)
         guard addStatus == errSecSuccess else {
             throw SecretStoreError.keychain(operation: "add", status: addStatus)
         }
+    }
+}
+
+/// macOS Keychain-backed credential store (`kSecClassGenericPassword`, service `"com.ctrl.app"`).
+public final class KeychainSecretStore: SecretStore, Sendable {
+    public static let defaultService = "com.ctrl.app"
+
+    private let items: KeychainItems
+    public var service: String { items.service }
+
+    public init(service: String = KeychainSecretStore.defaultService) {
+        items = KeychainItems(service: service)
+    }
+
+    public func read(_ key: SecretKey, for server: URL) throws -> String? {
+        guard let data = try items.read(try account(key, server)) else { return nil }
+        guard let text = String(data: data, encoding: .utf8) else { throw SecretStoreError.invalidUTF8(key) }
+        return APIEndpointAuth.normalizedAPIKey(text)
+    }
+
+    public func write(_ value: String?, _ key: SecretKey, for server: URL) throws {
+        try items.write(APIEndpointAuth.normalizedAPIKey(value).map { Data($0.utf8) }, try account(key, server))
     }
 }
 

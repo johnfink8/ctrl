@@ -1,35 +1,47 @@
 import Foundation
 
-/// The client's end of the link to the core.
+/// The client's end of the conversation with a core, wherever that core runs.
 @MainActor
 public final class HostConnection {
     public var onMessage: ((HostMessage) -> Void)?
 
-    private let transmit: (ClientMessage) -> Void
-    private var waiting: [UUID: CheckedContinuation<HostReply, Never>] = [:]
+    /// Returns false if the message could not be sent.
+    private let transmit: (ClientMessage) -> Bool
+    private var waiting: [UUID: CheckedContinuation<HostReply?, Never>] = [:]
 
-    public init(transmit: @escaping (ClientMessage) -> Void) {
+    public init(transmit: @escaping (ClientMessage) -> Bool) {
         self.transmit = transmit
     }
 
-    public func send(_ message: ClientMessage) {
+    @discardableResult
+    public func send(_ message: ClientMessage) -> Bool {
         transmit(message)
     }
 
-    public func request(_ request: HostRequest) async -> HostReply {
+    /// Returns nil if the core could not be reached, or the connection dropped before it answered.
+    public func request(_ request: HostRequest) async -> HostReply? {
         let id = UUID()
         return await withCheckedContinuation { continuation in
             waiting[id] = continuation
-            transmit(.request(id: id, request))
+            if !transmit(.request(id: id, request)) { settle(id, nil) }
         }
     }
 
     /// Takes a message arriving from the core.
     public func receive(_ message: HostMessage) {
         if case .reply(let id, let reply) = message {
-            waiting.removeValue(forKey: id)?.resume(returning: reply)
+            settle(id, reply)
         } else {
             onMessage?(message)
         }
+    }
+
+    /// Answers every open request with nil, because their replies will not come.
+    public func dropped() {
+        for id in Array(waiting.keys) { settle(id, nil) }
+    }
+
+    private func settle(_ id: UUID, _ reply: HostReply?) {
+        waiting.removeValue(forKey: id)?.resume(returning: reply)
     }
 }

@@ -23,6 +23,9 @@ public final class AgentHost {
     let speech: SpeechQueue
     var coordinator: TurnCoordinator?
     private var deliver: ((HostMessage) -> Void)?
+    /// What happened while no client was connected, oldest first.
+    private var missed: [HostMessage] = []
+    private static let missedLimit = 20
 
     // Requests (AgentHost+Requests.swift)
     /// Requests that arrived while ctrl was busy, merged into one when it is free.
@@ -111,10 +114,35 @@ public final class AgentHost {
         send(.memory(.inventory(services.inventory.formattedPromptBlock())))
         sentVocabulary = nil
         reloadMemory()
+        let missed = missed
+        self.missed.removeAll()
+        for message in missed { send(message) }
     }
 
+    /// The client is gone, perhaps without having received `undelivered`. A running task carries on, silently.
+    public func detach(undelivered: [HostMessage] = []) {
+        guard deliver != nil else { return }
+        deliver = nil
+        for message in undelivered { keep(message) }
+        userIsTalking = false
+        speech.clientLeft()
+        runWaitingIfReady()
+    }
+
+    var canSpeak: Bool { config.ttsEnabled && !userIsTalking && deliver != nil }
+
     func send(_ message: HostMessage) {
-        deliver?(message)
+        if let deliver {
+            deliver(message)
+        } else {
+            keep(message)
+        }
+    }
+
+    private func keep(_ message: HostMessage) {
+        guard message.isWorthKeeping else { return }
+        missed.append(message.silent)
+        if missed.count > Self.missedLimit { missed.removeFirst() }
     }
 
     public func receive(_ message: ClientMessage) {

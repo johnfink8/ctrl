@@ -171,6 +171,12 @@ let package = Package(
             linkerSettings: testLinkerSettings
         ),
         .testTarget(
+            name: "CtrlLinkTests",
+            dependencies: ["CtrlCore", "CtrlLink"],
+            swiftSettings: testSwiftSettings,
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
             name: "CtrlHostTests",
             dependencies: ["CtrlCore", "CtrlLink", "CtrlSystem", "CtrlInference", "CtrlAgent", "CtrlHost"],
             swiftSettings: testSwiftSettings,

@@ -121,6 +121,11 @@ final class SpeechQueue {
         send(.stopSpeaking(through: lastID))
     }
 
+    /// There is nobody left to play anything.
+    func clientLeft() {
+        ended(through: lastID, interrupted: true)
+    }
+
     private func drop(through id: Int) {
         pending.removeAll { $0.line.id <= id }
         guard let inFlight, inFlight <= id else { return }

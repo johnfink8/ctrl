@@ -145,7 +145,10 @@ final class AppController {
         self.config = initialConfig
         self.inputMonitor = inputMonitor
         self.agentHost = agentHost
-        self.connection = HostConnection { agentHost.receive($0) }
+        self.connection = HostConnection {
+            agentHost.receive($0)
+            return true
+        }
         self.eosDetector = LocalEOSDetector(
             sensitivity: initialConfig.vadSensitivity,
             silenceTimeoutMs: initialConfig.vadSilenceMs

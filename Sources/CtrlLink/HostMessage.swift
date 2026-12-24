@@ -31,6 +31,31 @@ public enum HostMessage: Codable, Equatable, Sendable {
     case reply(id: UUID, HostReply)
 }
 
+extension HostMessage {
+    /// The user would miss this if the connection dropped, so the core keeps it for when a client is back.
+    /// Everything else is either sent again on connecting or only matters at that moment.
+    public var isWorthKeeping: Bool {
+        switch self {
+        case .turnEnded(.answered), .turnEnded(.failed), .notice: true
+        default: false
+        }
+    }
+
+    /// The same message without speech, which cannot be played later.
+    public var silent: HostMessage {
+        switch self {
+        case .turnEnded(.answered(var answer)):
+            answer.speech = nil
+            return .turnEnded(.answered(answer))
+        case .notice(var notice):
+            notice.speech = nil
+            return .notice(notice)
+        default:
+            return self
+        }
+    }
+}
+
 /// What the client shows about the core. Sent whole whenever any of it changes.
 public struct HostState: Codable, Equatable, Sendable {
     public var connection: ServerConnectionState = .connecting
@@ -104,13 +129,15 @@ public enum Cancellation: String, Codable, Equatable, Sendable {
 
 /// Something the core has to say without being asked.
 public struct Notice: Codable, Equatable, Sendable {
+    public var id: UUID
     public var title: String
     public var text: String
     public var speech: [SpokenLine]?
     /// Show the panel even when the user has it turned off for spoken replies.
     public var alwaysShow: Bool
 
-    public init(title: String, text: String, speech: [SpokenLine]? = nil, alwaysShow: Bool = false) {
+    public init(id: UUID = UUID(), title: String, text: String, speech: [SpokenLine]? = nil, alwaysShow: Bool = false) {
+        self.id = id
         self.title = title
         self.text = text
         self.speech = speech

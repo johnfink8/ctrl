@@ -221,7 +221,7 @@ extension AgentHost {
         case .completed:
             if !result.answerText.isEmpty { log(prompt: prompt, reply: result.answerText) }
             // Never talk over the user. The client shows the answer instead.
-            let speaks = config.ttsEnabled && !result.speakText.isEmpty && !userIsTalking
+            let speaks = canSpeak && !result.speakText.isEmpty
             send(.turnEnded(.answered(Answer(
                 id: UUID(),
                 prompt: prompt,
@@ -279,11 +279,10 @@ extension AgentHost {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         log(prompt: title, reply: text)
-        let speaks = config.ttsEnabled && !userIsTalking
         send(.notice(Notice(
             title: title,
             text: text,
-            speech: speaks ? speech.add([SpeechTextSanitizer.cleanForSpeech(text)], config: config) : nil
+            speech: canSpeak ? speech.add([SpeechTextSanitizer.cleanForSpeech(text)], config: config) : nil
         )))
     }
 
