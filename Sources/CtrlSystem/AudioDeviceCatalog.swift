@@ -59,6 +59,19 @@ public enum AudioDeviceCatalog {
         return s.isEmpty ? nil : s
     }
 
+    /// `false` also when Core Audio does not say how the device is connected.
+    static func isBuiltIn(_ id: UInt32) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &transport)
+        return status == noErr && transport == kAudioDeviceTransportTypeBuiltIn
+    }
+
     public static func inputDevices() -> [AudioInputDevice] {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,

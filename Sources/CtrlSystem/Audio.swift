@@ -1,5 +1,6 @@
 import AudioToolbox
 @preconcurrency import AVFoundation
+import Synchronization
 import CtrlCore
 import Foundation
 
@@ -140,9 +141,11 @@ final class MicAudioSink: @unchecked Sendable {
     private var undelivered: [Data] = []
     private var closed = false
     private var reportedUnconvertible = false
+    private var ready = false
+    private var readyTaken = false
     private let onAudio: @Sendable (MicAudioSink) -> Void
 
-    /// - Parameter onAudio: Called on the tap thread when chunks become available after there were none.
+    /// - Parameter onAudio: Called on any thread when the microphone became ready, or chunks available after there were none.
     init(onAudio: @escaping @Sendable (MicAudioSink) -> Void) {
         self.onAudio = onAudio
     }
@@ -159,10 +162,40 @@ final class MicAudioSink: @unchecked Sendable {
             CtrlLogger.shared.error("audio", "Cannot convert microphone audio from \(buf.format)")
         }
         let wasEmpty = undelivered.isEmpty
-        if let samples = converter?.convert(buf) { undelivered += chunker.push(samples) }
+        var isNowReady = false
+        if let samples = converter?.convert(buf) {
+            undelivered += chunker.push(samples)
+            isNowReady = !ready && samples.contains { $0 != 0 }
+            if isNowReady { ready = true }
+        }
         let becameAvailable = wasEmpty && !undelivered.isEmpty
         lock.unlock()
-        if becameAvailable { onAudio(self) }
+        if becameAvailable || isNowReady { onAudio(self) }
+    }
+
+    /// Reports that the microphone is ready ahead of its audio: a tap gathers 100 ms before passing any on.
+    func becameReady() {
+        lock.lock()
+        let isNews = !closed && !ready
+        if isNews { ready = true }
+        lock.unlock()
+        if isNews { onAudio(self) }
+    }
+
+    /// True once `becameReady()` was called or any sound arrived.
+    var isReady: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ready
+    }
+
+    /// Returns `true` once, after the microphone became ready.
+    func takeReady() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard ready, !readyTaken else { return false }
+        readyTaken = true
+        return true
     }
 
     func drain() -> [Data] {
@@ -243,6 +276,9 @@ public final class MicStreamer {
     }
 
     public var onChunk: ((Data) -> Void)?
+    /// Called once per started engine when its microphone can hear the user. Chunks of digital silence can come earlier:
+    /// a Bluetooth headset sends them until its call link is up.
+    public var onReady: (() -> Void)?
     /// Called after `AVAudioEngineConfigurationChange` when the engine restarted on the updated audio route.
     public var onConfigurationRecovered: (() -> Void)?
     /// Called if recovering from `AVAudioEngineConfigurationChange` failed so callers can surface the error and update state.
@@ -260,6 +296,8 @@ public final class MicStreamer {
     public var running: Bool { capture != nil }
     /// False while a device change has stopped the engine and it has yet to be rebuilt, when `running` can still be true.
     public var engineRunning: Bool { capture?.engine.isRunning ?? false }
+    /// Whether the running engine's microphone can hear the user, as `onReady` reports.
+    public var isReady: Bool { capture?.sink.isReady ?? false }
     /// Whether macOS Voice Processing IO (hardware AEC) is actively enabled on the running engine.
     public var voiceProcessingActive: Bool { capture?.engine.voiceProcessingActive ?? false }
     public var currentPlaybackRMS: Double { capture?.engine.playbackRMS ?? 0 }
@@ -346,6 +384,7 @@ public final class MicStreamer {
 
     private func deliver(from sink: MicAudioSink) {
         guard capture?.sink === sink else { return }
+        if sink.takeReady() { onReady?() }
         for chunk in sink.drain() {
             guard capture?.sink === sink else { return }
             onChunk?(chunk)
@@ -421,6 +460,61 @@ public final class MicStreamer {
     }
 }
 
+/// Watches the microphone audio an I/O audio unit renders and reports once when the microphone is ready: at its first
+/// audio, or with `needsSound` at the first that is not digital silence.
+final class MicReadyWatch: @unchecked Sendable {
+    /// Element 1 is the microphone side of an I/O unit, and element 0 the speaker side.
+    private static let microphoneBus: UInt32 = 1
+    private static let callback: AURenderCallback = { context, flags, _, bus, _, audio in
+        guard bus == microphoneBus, flags.pointee.contains(.unitRenderAction_PostRender),
+              !flags.pointee.contains(.unitRenderAction_PostRenderError), let audio else { return noErr }
+        Unmanaged<MicReadyWatch>.fromOpaque(context).takeUnretainedValue().rendered(audio)
+        return noErr
+    }
+
+    /// Looks only at the first channel, the processed microphone. With voice processing on, the others can carry what the
+    /// speakers are playing.
+    static func hasSound(_ audio: UnsafePointer<AudioBufferList>) -> Bool {
+        let first = audio.pointee.mBuffers
+        guard audio.pointee.mNumberBuffers > 0, let data = first.mData else { return false }
+        let samples = UnsafeRawBufferPointer(start: data, count: Int(first.mDataByteSize)).bindMemory(to: Float.self)
+        return samples.contains { $0 != 0 }
+    }
+
+    private let seen = Atomic<Bool>(false)
+    /// Hands the report off the realtime audio thread, which must not block or allocate.
+    private let signal = DispatchSource.makeUserDataOrSource(queue: .global(qos: .userInteractive))
+    private let unit: AudioUnit
+    private let needsSound: Bool
+
+    init?(unit: AudioUnit, needsSound: Bool, report: @escaping @Sendable () -> Void) {
+        self.unit = unit
+        self.needsSound = needsSound
+        signal.setEventHandler(handler: report)
+        signal.activate()
+        let status = AudioUnitAddRenderNotify(unit, Self.callback, Unmanaged.passUnretained(self).toOpaque())
+        guard status == noErr else {
+            CtrlLogger.shared.warn("audio", "Cannot watch for the microphone to be ready (OSStatus \(status)); the ready chime will be later")
+            signal.cancel()
+            return nil
+        }
+    }
+
+    func rendered(_ audio: UnsafePointer<AudioBufferList>) {
+        guard !seen.load(ordering: .relaxed), !needsSound || Self.hasSound(audio),
+              !seen.exchange(true, ordering: .relaxed) else { return }
+        signal.or(data: 1)
+    }
+
+    /// Call after rendering stopped. The engine may have replaced its unit since, and then the watched one is gone.
+    func detach(from current: AudioUnit?) {
+        if current == unit {
+            AudioUnitRemoveRenderNotify(unit, Self.callback, Unmanaged.passUnretained(self).toOpaque())
+        }
+        signal.cancel()
+    }
+}
+
 /// `MicEngine` on `AVAudioEngine`: a microphone tap, macOS Voice Processing IO (hardware Acoustic Echo Cancellation), and
 /// an `AVAudioPlayerNode` -> `AVAudioUnitTimePitch` playback chain on the same engine so TTS playback is directly
 /// cancelled from the microphone stream for hands-free voice barge-in.
@@ -438,6 +532,7 @@ final class VoiceMicEngine: MicEngine, @unchecked Sendable {
     /// Skips `timePitch`, whose 85 ms latency delays the end of every sound.
     private let cuePlayer = AVAudioPlayerNode()
     private var configChangeObserver: NSObjectProtocol?
+    private var readyWatch: MicReadyWatch?
     private let playbackLock = NSLock()
     private var playbackGeneration: UInt64 = 0
     private var _playbackRMS: Double = 0
@@ -482,6 +577,7 @@ final class VoiceMicEngine: MicEngine, @unchecked Sendable {
             }
         }
 
+        var microphoneID = AudioDeviceCatalog.defaultInputDeviceID()
         if var id = options.deviceID, let unit = input.audioUnit {
             // CoreAudio AUHAL/VoiceProcessingIO input bus is ALWAYS element 1 (element 0 is output when VPIO is active!).
             let inputElement: AudioUnitElement = 1
@@ -500,6 +596,7 @@ final class VoiceMicEngine: MicEngine, @unchecked Sendable {
             if status != noErr {
                 CtrlLogger.shared.warn("audio", "Failed to select input device \(id) on element 1 (OSStatus \(status)); falling back to default")
             } else {
+                microphoneID = id
                 var verifyIn: AudioDeviceID = 0
                 var inSize = UInt32(MemoryLayout<AudioDeviceID>.size)
                 _ = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, inputElement, &verifyIn, &inSize)
@@ -528,11 +625,17 @@ final class VoiceMicEngine: MicEngine, @unchecked Sendable {
             sink.receive(buf)
         }
         voiceProcessingActive = vpActive
+        if let unit = input.audioUnit {
+            // The built-in microphone has no link to wait for, and making it prove itself with sound delays the chime 0.1 s.
+            let builtIn = microphoneID.map(AudioDeviceCatalog.isBuiltIn) ?? false
+            readyWatch = MicReadyWatch(unit: unit, needsSound: !builtIn) { sink.becameReady() }
+        }
         do {
             try eng.start()
         } catch {
             input.removeTap(onBus: 0)
             eng.stop()
+            readyWatch?.detach(from: input.audioUnit)
             throw error
         }
         engine = eng
@@ -559,6 +662,8 @@ final class VoiceMicEngine: MicEngine, @unchecked Sendable {
         if let eng = engine {
             eng.inputNode.removeTap(onBus: 0)
             eng.stop()
+            readyWatch?.detach(from: eng.inputNode.audioUnit)
+            readyWatch = nil
         }
         engine = nil
     }

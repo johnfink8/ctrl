@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import CoreGraphics
 import CtrlCore
@@ -237,6 +238,122 @@ struct MicStreamerTests {
         mic.onChunk = { heard.append(samples($0)[0]) }
         try await mic.start()
         #expect(heard == [7])
+    }
+
+    @Test("Silence from a headset that is still connecting is delivered, but only real sound makes it ready")
+    func silenceIsNotSound() async throws {
+        let lab = EngineLab()
+        let mic = lab.makeMic()
+        var events: [String] = []
+        mic.onReady = { events.append("sound") }
+        mic.onChunk = { events.append(samples($0).contains { $0 != 0 } ? "loud chunk" : "silent chunk") }
+        #expect(!mic.isReady)
+        try await mic.start()
+        let sink = lab.engines.values[0].sink
+        sink.receive(audio(0, frames: chunk))
+        await eventually("the silent chunk") { events.count == 1 }
+        #expect(!mic.isReady)
+
+        sink.receive(audio(1, frames: chunk / 2)) // reported before there is a whole chunk to deliver
+        await eventually("the first sound") { events.count == 2 }
+        #expect(mic.isReady)
+        sink.receive(audio(1, frames: chunk / 2))
+        await eventually("the loud chunk") { events.count == 3 }
+        #expect(events == ["silent chunk", "sound", "loud chunk"])
+
+        mic.stop()
+        #expect(!mic.isReady)
+    }
+
+    @Test("Only the processed microphone channel counts as sound, not what the speakers are playing")
+    func soundChannel() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 64))
+        buffer.frameLength = 64
+        let channels = try #require(buffer.floatChannelData)
+        for i in 0..<64 {
+            channels[0][i] = -0.0
+            channels[1][i] = 0.5
+        }
+        #expect(!MicReadyWatch.hasSound(buffer.audioBufferList))
+        channels[0][63] = 1e-6
+        #expect(MicReadyWatch.hasSound(buffer.audioBufferList))
+    }
+
+    @Test("The built-in microphone is ready at its first audio, and any other at its first sound, reported once")
+    func readyWatch() async throws {
+        var generic = AudioComponentDescription(
+            componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_GenericOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0
+        )
+        let component = try #require(AudioComponentFindNext(nil, &generic))
+        var created: AudioUnit?
+        #expect(AudioComponentInstanceNew(component, &created) == noErr)
+        let unit = try #require(created)
+        defer { AudioComponentInstanceDispose(unit) }
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8))
+        buffer.frameLength = 8
+        let channel = try #require(buffer.floatChannelData)[0]
+
+        for needsSound in [false, true] {
+            let reports = Recorder<String>()
+            let watch = try #require(MicReadyWatch(unit: unit, needsSound: needsSound) { reports.add("ready") })
+            for i in 0..<8 { channel[i] = 0 }
+            watch.rendered(buffer.audioBufferList)
+            try await Task.sleep(nanoseconds: 20_000_000)
+            #expect(reports.values.count == (needsSound ? 0 : 1))
+            channel[3] = 0.1
+            watch.rendered(buffer.audioBufferList)
+            await eventually("ready") { reports.values.count == 1 }
+            watch.rendered(buffer.audioBufferList)
+            try await Task.sleep(nanoseconds: 20_000_000)
+            #expect(reports.values.count == 1)
+            watch.detach(from: unit)
+        }
+    }
+
+    @Test("Only a device Core Audio calls built in counts as built in")
+    func builtInDevices() {
+        #expect(!AudioDeviceCatalog.isBuiltIn(0))
+        for device in AudioDeviceCatalog.inputDevices() where device.uid == "BuiltInMicrophoneDevice" {
+            #expect(AudioDeviceCatalog.isBuiltIn(device.id))
+        }
+    }
+
+    @Test("Ready is reported once, before the first audio, however early the engine knows")
+    func readyComesFirst() async throws {
+        for early in [false, true] {
+            let mic = MicStreamer { _, sink, changeRoute in
+                if early { sink.becameReady() } // before the start itself is reported
+                return FakeEngine(EngineLab(), sink, changeRoute)
+            }
+            var events: [String] = []
+            mic.onReady = { events.append("ready") }
+            mic.onChunk = { _ in events.append("audio") }
+            try await mic.start()
+            #expect(events == (early ? ["ready"] : []))
+
+            let lab = EngineLab()
+            let other = lab.makeMic()
+            var otherEvents: [String] = []
+            other.onReady = { otherEvents.append("ready") }
+            other.onChunk = { _ in otherEvents.append("audio") }
+            try await other.start()
+            let sink = lab.engines.values[0].sink
+            if early { sink.becameReady() }
+            sink.receive(audio(1, frames: chunk))
+            await eventually("audio") { otherEvents.contains("audio") }
+            sink.becameReady()
+            sink.receive(audio(2, frames: chunk))
+            await eventually("more audio") { otherEvents.count == 3 }
+            #expect(otherEvents == ["ready", "audio", "audio"])
+
+            other.stop()
+            sink.becameReady()
+            try await Task.sleep(nanoseconds: 20_000_000)
+            #expect(otherEvents.count == 3)
+        }
     }
 
     @Test("Without echo cancellation the microphone still starts, and a total failure is reported and retryable")

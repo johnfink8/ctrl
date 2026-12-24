@@ -152,7 +152,10 @@ final class AppController {
     private var pttStartedAt: Double = 0
     /// Starting the microphone can take over a second, so a hold this long without audio means it is not working.
     private static let pttSilentMicSeconds = 3.0
-    private var listeningGate = ListeningGate(chimeTimeoutSeconds: ReadyChime.durationSeconds + 0.4)
+    private var listeningGate = ListeningGate(
+        chimeTimeoutSeconds: ReadyChime.durationSeconds + 0.4,
+        silenceLimitSeconds: 1.0
+    )
     private var liveSessionStarted = false
     private var liveHasTranscript = false
 
@@ -1263,6 +1266,10 @@ final class AppController {
     /// so holding `⌃` while Live is active smoothly takes over the mic without dropping frames.
     private func configureMicRouter() {
         mic.deviceID = resolvedMicrophoneDeviceID()
+        mic.onReady = { [weak self] in
+            guard let self, self.pttActive, self.listeningGate.micBecameReady(at: self.clock.now()) else { return }
+            self.playReadyChime()
+        }
         mic.onChunk = { [weak self] pcm in
             guard let self else { return }
             _ = self.micAudioWatch.pcm(now: self.clock.now())
@@ -1395,7 +1402,7 @@ final class AppController {
         }
         guard !started else { return }
         guard mic.engineRunning else {
-            // An audio device change stops the engine and `MicStreamer` rebuilds it, so chime on its first audio instead.
+            // An audio device change stops the engine and `MicStreamer` rebuilds it, so chime once that one is ready.
             CtrlLogger.shared.warn("audio", "Audio engine stopped before the ready chime; waiting for it to restart")
             pttPress = listeningGate.arm()
             return
@@ -1416,14 +1423,22 @@ final class AppController {
     }
 
     private func handlePTTChunk(_ pcm: Data) {
-        switch listeningGate.audioArrived(at: clock.now()) {
+        switch listeningGate.audioArrived(at: clock.now(), micReady: mic.isReady) {
         case .drop:
             return
         case .playChime:
             playReadyChime()
             return
+        case .playChimeDespiteSilence:
+            CtrlLogger.shared.warn(
+                "audio", "Microphone sent only silence for \(listeningGate.silenceLimitSeconds)s; it may be muted"
+            )
+            playReadyChime()
+            return
         case .keepAfterStall:
             CtrlLogger.shared.warn("audio", "Ready chime never reported finishing; listening anyway")
+            showPTTListening()
+        case .keepAfterChime:
             showPTTListening()
         case .keep:
             break
