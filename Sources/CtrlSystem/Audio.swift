@@ -137,7 +137,7 @@ public enum AudioLevel {
 /// `AVAudioPlayerNode` -> `AVAudioUnitTimePitch` playback chain on the same `AVAudioEngine` so TTS
 /// playback is directly cancelled from the microphone stream for hands-free voice barge-in.
 public final class MicStreamer: @unchecked Sendable {
-    /// Fixed canonical playback format for integrated VPIO echo-cancelled TTS output (matches Pocket TTS 24 kHz mono).
+    /// Fixed canonical playback format for integrated VPIO echo-cancelled TTS output (24 kHz mono, as Paradee produces).
     private static let playbackFormat = AVAudioFormat(
         standardFormatWithSampleRate: 24_000,
         channels: 1

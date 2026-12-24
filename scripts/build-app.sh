@@ -29,6 +29,8 @@ rm -f "$RESOURCES_DIR/skills/"*.md
 if compgen -G "$ROOT_DIR/skills/*.md" >/dev/null; then
   cp "$ROOT_DIR/skills/"*.md "$RESOURCES_DIR/skills/"
 fi
+rm -rf "$RESOURCES_DIR/speech"
+cp -R "$ROOT_DIR/speech" "$RESOURCES_DIR/speech"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

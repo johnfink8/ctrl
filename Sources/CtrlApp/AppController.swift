@@ -4,6 +4,7 @@ import CtrlAgent
 import CtrlCore
 import CtrlInference
 import CtrlSystem
+import CtrlTTS
 import Foundation
 import Observation
 
@@ -118,7 +119,7 @@ final class AppController {
     let skillStore = SkillStore()
     let watchManager: WatchManager
     let replyLog = ReplyLogWriter()
-    let speaker = SpeechSpeaker()
+    let speaker = SpeechSpeaker(engines: [.paradee: ParadeeEngine()])
     /// Why there is no agent, so a reachable server is not reported as ready to use.
     private var agentInitError: String?
     /// Identifies the latest server check. An older one still waiting for its server must not report its result.
@@ -264,6 +265,7 @@ final class AppController {
         mic.onConfigurationRecovered = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.speaker.integratedPlaybackInterrupted()
                 self.refreshPermissionsAndDevices()
                 self.eosDetector.reset()
                 self.bargeInDetector.reset()
@@ -273,6 +275,7 @@ final class AppController {
         mic.onConfigurationError = { [weak self] error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.speaker.integratedPlaybackInterrupted()
                 self.isLiveListening = false
                 self.isLivePaused = false
                 self.stopMicWatchdog()
@@ -326,7 +329,7 @@ final class AppController {
         cancelIdleCompaction()
         stopAnswerExpiryTimer()
         stopMicWatchdog()
-        speaker.shutdown()
+        speaker.stop()
         watchWakeupTask?.cancel()
         watchWakeupTask = nil
         utteranceQueue.clear()
@@ -365,6 +368,7 @@ final class AppController {
         let oldLocale = config.sttLocaleIdentifier
         let oldSTTBackend = config.sttBackend
         let oldTTSEnabled = config.ttsEnabled
+        let oldTTSBackend = config.ttsBackend
         mutate(&config)
         do {
             try configStore.save(config)
@@ -455,7 +459,7 @@ final class AppController {
             let nextLocale = config.sttLocaleIdentifier
             Task { await ensureSTTLocaleAssets(nextLocale) }
         }
-        if !config.ttsEnabled {
+        if !config.ttsEnabled || oldTTSBackend != config.ttsBackend {
             speaker.stop()
         }
         speaker.prepareBackend(for: config)

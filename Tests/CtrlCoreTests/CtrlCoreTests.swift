@@ -232,12 +232,28 @@ struct CtrlCoreTests {
         #expect(decoded.sttBackend == .appleDictation)
         #expect(decoded.sttLocaleIdentifier == "en_US")
         #expect(decoded.ttsEnabled == true)
-        #expect(decoded.ttsBackend == .pocketTTS)
-        #expect(decoded.ttsPocketLanguage == "english_18m_2026-10")
-        #expect(decoded.ttsPocketVoice == "mary")
+        #expect(decoded.ttsBackend == .paradee)
+        #expect(decoded.ttsParadeeVoice == "af_heart")
         #expect(decoded.showAnswerPanelWithTTS == true)
         #expect(decoded.commandBarShortcut == "option+space")
         #expect(decoded.vadSilenceMs == 800)
+    }
+
+    @Test("Settings saved with the Pocket TTS voice move to Paradee and keep everything else")
+    func configMovesPocketTTSToParadee() throws {
+        let saved = """
+        {"modelID":"my-model","ttsBackend":"pocket_tts","ttsPocketLanguage":"english_18m_2026-10","ttsPocketVoice":"mary","ttsRate":1.5}
+        """
+        let decoded = try JSONDecoder().decode(CtrlConfig.self, from: Data(saved.utf8))
+        #expect(decoded.ttsBackend == .paradee)
+        #expect(decoded.ttsRate == 1.5)
+        #expect(decoded.modelID == "my-model")
+
+        let resaved = try JSONDecoder().decode(CtrlConfig.self, from: JSONEncoder().encode(decoded))
+        #expect(resaved == decoded)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(CtrlConfig.self, from: Data(#"{"ttsBackend":"no_such_voice"}"#.utf8))
+        }
     }
 
     // MARK: - PushToTalkStateMachine (Bare ⌃ Control + Chord Safety)

@@ -218,16 +218,30 @@ public enum STTBackendChoice: String, Codable, CaseIterable, Equatable, Sendable
 }
 
 public enum TTSBackendChoice: String, Codable, CaseIterable, Equatable, Sendable {
-    case pocketTTS = "pocket_tts"
+    case paradee
     case appleSystem = "apple_system"
     case openAICompatible = "openai_compatible"
 
     public var displayName: String {
         switch self {
-        case .pocketTTS: return "Pocket TTS (Local Neural)"
+        case .paradee: return "Paradee (Built In)"
         case .appleSystem: return "macOS Built-in Voices"
         case .openAICompatible: return "OpenAI-Compatible Server (/v1/audio/speech)"
         }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        // Settings saved with "pocket_tts", a voice ctrl no longer has, move to the built-in voice.
+        guard let choice = raw == "pocket_tts" ? .paradee : TTSBackendChoice(rawValue: raw) else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Unknown TTSBackendChoice value '\(raw)'"
+                )
+            )
+        }
+        self = choice
     }
 }
 
@@ -270,10 +284,8 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     public var jpegQuality: Double
     public var ttsEnabled: Bool
     public var ttsBackend: TTSBackendChoice
-    /// Pocket TTS model variant (`english_18m_2026-10`, `english_7m_2026-10`, `english`, etc.).
-    public var ttsPocketLanguage: String
-    /// Pocket TTS built-in voice name (`mary`, `alba`, `jane`, `marius`, etc.).
-    public var ttsPocketVoice: String
+    /// Paradee voice ID (`af_heart` or `am_puck`).
+    public var ttsParadeeVoice: String
     /// Selected macOS `AVSpeechSynthesisVoice` identifier, or `nil` for auto best installed voice.
     public var ttsVoiceIdentifier: String?
     /// Relative speech rate multiplier (`0.75...1.65`, default `1.20`).
@@ -326,9 +338,8 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         maxScreenshotEdge: Int = 1280,
         jpegQuality: Double = 0.78,
         ttsEnabled: Bool = true,
-        ttsBackend: TTSBackendChoice = .pocketTTS,
-        ttsPocketLanguage: String = "english_18m_2026-10",
-        ttsPocketVoice: String = "mary",
+        ttsBackend: TTSBackendChoice = .paradee,
+        ttsParadeeVoice: String = "af_heart",
         ttsVoiceIdentifier: String? = nil,
         ttsRate: Double = 1.20,
         ttsServerURL: URL? = nil,
@@ -364,8 +375,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.jpegQuality = jpegQuality
         self.ttsEnabled = ttsEnabled
         self.ttsBackend = ttsBackend
-        self.ttsPocketLanguage = ttsPocketLanguage
-        self.ttsPocketVoice = ttsPocketVoice
+        self.ttsParadeeVoice = ttsParadeeVoice
         self.ttsVoiceIdentifier = ttsVoiceIdentifier
         self.ttsRate = ttsRate
         self.ttsServerURL = ttsServerURL
@@ -382,7 +392,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         case pointerTolerance, excludedBundleIDs
         case actionTimeoutSeconds, visionTimeoutSeconds, sttTimeoutSeconds
         case maxScreenshotEdge, jpegQuality
-        case ttsEnabled, ttsBackend, ttsPocketLanguage, ttsPocketVoice, ttsVoiceIdentifier, ttsRate
+        case ttsEnabled, ttsBackend, ttsParadeeVoice, ttsVoiceIdentifier, ttsRate
         case ttsServerURL, ttsServerModel, ttsServerVoice, showAnswerPanelWithTTS
     }
 
@@ -418,8 +428,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.jpegQuality = try c.decodeIfPresent(Double.self, forKey: .jpegQuality) ?? d.jpegQuality
         self.ttsEnabled = try c.decodeIfPresent(Bool.self, forKey: .ttsEnabled) ?? d.ttsEnabled
         self.ttsBackend = try c.decodeIfPresent(TTSBackendChoice.self, forKey: .ttsBackend) ?? d.ttsBackend
-        self.ttsPocketLanguage = try c.decodeIfPresent(String.self, forKey: .ttsPocketLanguage) ?? d.ttsPocketLanguage
-        self.ttsPocketVoice = try c.decodeIfPresent(String.self, forKey: .ttsPocketVoice) ?? d.ttsPocketVoice
+        self.ttsParadeeVoice = try c.decodeIfPresent(String.self, forKey: .ttsParadeeVoice) ?? d.ttsParadeeVoice
         self.ttsVoiceIdentifier = try c.decodeIfPresent(String.self, forKey: .ttsVoiceIdentifier)
         self.ttsRate = try c.decodeIfPresent(Double.self, forKey: .ttsRate) ?? d.ttsRate
         self.ttsServerURL = try c.decodeIfPresent(URL.self, forKey: .ttsServerURL)

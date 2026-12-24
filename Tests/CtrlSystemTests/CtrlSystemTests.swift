@@ -242,6 +242,102 @@ struct CtrlSystemTests {
         #expect(failedTexts.isEmpty)
     }
 
+    @Test("SpeechSpeaker plays an in-process engine's sentences in order and reports the one that fails")
+    @MainActor
+    func speechSpeakerUsesInProcessEngine() async {
+        struct FakeEngine: SpeechEngine {
+            struct Failure: Error {}
+            func prepare() async throws {}
+            func unload() async {}
+            func synthesize(_ text: String, config: CtrlConfig) async throws -> Data {
+                if text == "Broken." { throw Failure() }
+                return Data(text.utf8)
+            }
+        }
+        let speaker = SpeechSpeaker(engines: [.paradee: FakeEngine()])
+        var played: [String] = []
+        var failed: [String] = []
+        speaker.playIntegratedWAV = { data, rate, onFinished in
+            played.append("\(String(decoding: data, as: UTF8.self)) \(rate)")
+            onFinished()
+            return true
+        }
+        speaker.onSpeechFailed = { text, _ in failed.append(text) }
+
+        var cfg = CtrlConfig()
+        cfg.ttsBackend = .paradee
+        cfg.ttsRate = 1.5
+        speaker.prepareBackend(for: cfg)
+        for sentence in ["One.", "Broken.", "Two."] { speaker.speakSentence(sentence, config: cfg) }
+        #expect(speaker.hasPendingSpeech)
+        for _ in 0..<80 where speaker.hasPendingSpeech { try? await Task.sleep(for: .milliseconds(25)) }
+
+        #expect(played == ["One. 1.5", "Two. 1.5"])
+        #expect(failed == ["Broken."])
+        #expect(!speaker.isSpeaking)
+        #expect(speaker.backendStatus == "Ready")
+
+        let withoutEngine = SpeechSpeaker()
+        withoutEngine.onSpeechFailed = { text, _ in failed.append(text) }
+        withoutEngine.speakSentence("Nobody can say this.", config: cfg)
+        for _ in 0..<80 where withoutEngine.hasPendingSpeech { try? await Task.sleep(for: .milliseconds(25)) }
+        #expect(failed.last == "Nobody can say this.")
+    }
+
+    private struct SlowEngine: SpeechEngine {
+        func prepare() async throws {}
+        func unload() async {}
+        func synthesize(_ text: String, config: CtrlConfig) async throws -> Data {
+            // Like the real voice, keeps going when its caller is cancelled.
+            await Task.detached { try? await Task.sleep(for: .milliseconds(80)) }.value
+            return Data(text.utf8)
+        }
+    }
+
+    @Test("A sentence spoken straight after a stop stays pending until it plays, and the stopped one never does")
+    @MainActor
+    func speechSpeakerRestartsAfterStop() async {
+        let speaker = SpeechSpeaker(engines: [.paradee: SlowEngine()])
+        var played: [String] = []
+        speaker.playIntegratedWAV = { data, _, _ in
+            played.append(String(decoding: data, as: UTF8.self))
+            return true
+        }
+        speaker.speakSentence("Old.", config: CtrlConfig())
+        try? await Task.sleep(for: .milliseconds(30))
+        speaker.stop()
+        speaker.speakSentence("New.", config: CtrlConfig())
+        for _ in 0..<200 where played.isEmpty {
+            #expect(speaker.isSpeaking && speaker.hasPendingSpeech)
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(played == ["New."])
+    }
+
+    @Test("A device change that cuts off one sentence moves on to the next, and a lone emoji is skipped")
+    @MainActor
+    func speechSpeakerSurvivesDeviceChange() async {
+        let speaker = SpeechSpeaker(engines: [.paradee: SlowEngine()])
+        var played: [String] = []
+        var failed: [String] = []
+        speaker.playIntegratedWAV = { data, _, _ in
+            played.append(String(decoding: data, as: UTF8.self))
+            return true
+        }
+        speaker.onSpeechFailed = { text, _ in failed.append(text) }
+        for sentence in ["One.", "🎉", "Two."] { speaker.speakSentence(sentence, config: CtrlConfig()) }
+        try? await Task.sleep(for: .milliseconds(400))
+        #expect(played == ["One."])
+
+        speaker.integratedPlaybackInterrupted()
+        #expect(played == ["One.", "Two."])
+        speaker.integratedPlaybackInterrupted()
+        #expect(!speaker.isSpeaking)
+        speaker.integratedPlaybackInterrupted()
+        #expect(played.count == 2)
+        #expect(failed.isEmpty)
+    }
+
     @Test("BrowserInspector.closeTab refuses tab_index <= 0 instead of closing active tab (#16)")
     func browserCloseTabRefusesNonPositiveIndex() {
         let zero = BrowserInspector.closeTab(app: "Safari", tabIndex: 0, titleContains: nil, dryRun: true)

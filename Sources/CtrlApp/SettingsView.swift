@@ -3,6 +3,7 @@ import AVFoundation
 import CtrlCore
 import CtrlInference
 import CtrlSystem
+import CtrlTTS
 import SwiftUI
 
 /// Comprehensive 4-pane native macOS Settings window controlling EVERYTHING in `ctrl`.
@@ -630,22 +631,14 @@ private struct InteractionSettingsPane: View {
                         }
                     }
 
-                    if controller.config.ttsBackend == .pocketTTS {
-                        Picker("Model", selection: Binding(
-                            get: { controller.config.ttsPocketLanguage },
-                            set: { lang in controller.applyConfig { $0.ttsPocketLanguage = lang } }
-                        )) {
-                            ForEach(PocketTTSVariant.all) { variant in
-                                Text(variant.label).tag(variant.language)
-                            }
-                        }
+                    if controller.config.ttsBackend == .paradee {
                         HStack {
                             Picker("Voice", selection: Binding(
-                                get: { controller.config.ttsPocketVoice },
-                                set: { v in controller.applyConfig { $0.ttsPocketVoice = v } }
+                                get: { controller.config.ttsParadeeVoice },
+                                set: { v in controller.applyConfig { $0.ttsParadeeVoice = v } }
                             )) {
-                                ForEach(SpeechSpeaker.pocketTTSVoices, id: \.self) { v in
-                                    Text(v.capitalized).tag(v)
+                                ForEach(ParadeeEngine.voices) { v in
+                                    Text(v.name).tag(v.id)
                                 }
                             }
                             Button("Test") {

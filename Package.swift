@@ -39,9 +39,17 @@ let package = Package(
         .library(name: "CtrlSystem", targets: ["CtrlSystem"]),
         .library(name: "CtrlInference", targets: ["CtrlInference"]),
         .library(name: "CtrlAgent", targets: ["CtrlAgent"]),
+        .library(name: "CtrlTTS", targets: ["CtrlTTS"]),
         .executable(name: "ctrl", targets: ["ctrl"]),
         .executable(name: "CtrlApp", targets: ["CtrlApp"]),
         .executable(name: "CtrlFixtureApp", targets: ["CtrlFixtureApp"]),
+    ],
+    dependencies: [
+        .package(
+            url: "https://github.com/FluidInference/FluidAudio.git",
+            exact: "0.18.8",
+            traits: ["TTS", "NemoTextProcessing"]
+        ),
     ],
     targets: [
         .target(
@@ -80,13 +88,22 @@ let package = Package(
             name: "CtrlAgent",
             dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference"]
         ),
+        .target(
+            name: "MisakiG2P",
+            exclude: ["LICENSE", "README.md"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .target(
+            name: "CtrlTTS",
+            dependencies: ["CtrlCore", "MisakiG2P", .product(name: "FluidAudio", package: "FluidAudio")]
+        ),
         .executableTarget(
             name: "ctrl",
             dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent"]
         ),
         .executableTarget(
             name: "CtrlApp",
-            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent"],
+            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent", "CtrlTTS"],
             linkerSettings: [.linkedFramework("AppKit")]
         ),
         .executableTarget(
@@ -108,6 +125,12 @@ let package = Package(
         .testTarget(
             name: "CtrlSystemTests",
             dependencies: ["CtrlCore", "CtrlSystem"],
+            swiftSettings: testSwiftSettings,
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
+            name: "CtrlTTSTests",
+            dependencies: ["CtrlCore", "CtrlTTS"],
             swiftSettings: testSwiftSettings,
             linkerSettings: testLinkerSettings
         ),
