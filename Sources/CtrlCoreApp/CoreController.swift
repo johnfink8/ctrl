@@ -100,9 +100,10 @@ final class CoreController {
     }
 
     func start() {
-        // Without this macOS slows down an app that has no windows, and the connection with it.
+        // Nobody sits at this machine, so macOS would let its screen lock, and ctrl cannot use apps behind a lock screen.
+        // It would also slow down an app that has no windows.
         activity = ProcessInfo.processInfo.beginActivity(
-            options: .userInitiatedAllowingIdleSystemSleep, reason: "Answering ctrl clients"
+            options: [.userInitiated, .idleDisplaySleepDisabled], reason: "Answering ctrl clients"
         )
         link.start(port: port)
         if link.pairedClients.isEmpty { link.startPairing() }
