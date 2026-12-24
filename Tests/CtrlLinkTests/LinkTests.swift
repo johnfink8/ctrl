@@ -58,7 +58,7 @@ private final class Client {
 }
 
 private extension LinkTiming {
-    static let test = LinkTiming(greetingSeconds: 2, pingSeconds: 0.1, silenceSeconds: 0.5, retrySeconds: [0.05])
+    static let test = LinkTiming(greetingSeconds: 3, pingSeconds: 0.1, unansweredPings: 4, retrySeconds: [0.05])
 }
 
 /// Passes bytes between a client and a core, and can go quiet the way a dropped Wi-Fi connection does.
@@ -286,7 +286,8 @@ struct ConnectionTests {
         await first.connected()
         let second = Client(try await core.pair("Second"))
         await second.connected()
-        await eventually("the first to stop") { first.link.state == .stopped(.replaced) }
+        await eventually("the first to notice") { first.link.state != .connected }
+        #expect(first.link.state == .stopped(.replaced))
         #expect(core.server.connectedClient?.name == "Second")
         #expect(core.undelivered == [[]])
 
@@ -295,6 +296,25 @@ struct ConnectionTests {
         first.link.start()
         await first.connected()
         await eventually("the second to stop") { second.link.state == .stopped(.replaced) }
+    }
+
+    @Test("A client that is busy sending still learns that another one took over")
+    func takeoverWhileSending() async throws {
+        let core = try await Core()
+        let first = Client(try await core.pair("First"))
+        await first.connected()
+        let paired = try await core.pair("Second")
+        let sending = Task {
+            while !Task.isCancelled {
+                for _ in 0..<20 { first.link.send(.submit(text: String(repeating: "x", count: 20_000), source: .commandBar)) }
+                await Task.yield()
+            }
+        }
+        let second = Client(paired)
+        await second.connected()
+        await eventually("the first to notice") { first.link.state != .connected }
+        sending.cancel()
+        #expect(first.link.state == .stopped(.replaced))
     }
 
     @Test("After a restart of the core, the client reconnects by itself without pairing again")
@@ -351,6 +371,17 @@ struct ConnectionTests {
         #expect(core.server.connectedClient != nil)
     }
 
+    @Test("A stall in this process is not mistaken for a dead connection")
+    func stall() async throws {
+        let core = try await Core()
+        let client = Client(try await core.pair())
+        await client.connected()
+        usleep(700_000)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(client.states == [.connected])
+        #expect(core.undelivered.isEmpty)
+    }
+
     @Test("Nothing answering is reported in words, and tried again")
     func nobody() async throws {
         let core = try await Core()
@@ -390,7 +421,8 @@ struct ConnectionTests {
         nonsense.onOpen = { nonsense.send(.text(Data(#"{"stopTask":{}}"#.utf8))) }
         nonsense.onEnd = { ends.append($0) }
         nonsense.start()
-        await eventually("the nonsense to end") { ends == [.closed(.notUnderstood)] }
+        await eventually("the nonsense to end") { !ends.isEmpty }
+        #expect(ends == [.closed(.notUnderstood)])
         let silent = LinkSocket(to: core.address, timing: .test) { _ in true }
         silent.onEnd = { ends.append($0) }
         silent.start()

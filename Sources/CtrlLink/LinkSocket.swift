@@ -6,9 +6,11 @@ import Network
 struct LinkTiming: Sendable {
     /// Time to connect, encrypt and be let in.
     var greetingSeconds = 8.0
-    var pingSeconds = 5.0
-    /// Without a sign of life for this long, the connection is gone.
-    var silenceSeconds = 12.0
+    var pingSeconds = 4.0
+    /// After this many pings in a row without a sign of life, the connection is gone.
+    ///
+    /// Counted rather than timed: when this half was the one that stalled, the answers are still waiting to be read.
+    var unansweredPings = 2
     /// Waits between attempts to connect again. The last one repeats.
     var retrySeconds = [0.5, 1, 2, 4, 5]
     var pairingCodeSeconds = 600.0
@@ -36,7 +38,7 @@ final class LinkSocket {
     private let timing: LinkTiming
     private var ended = false
     private var keepAlive: Task<Void, Never>?
-    private var lastHeard = ContinuousClock.now
+    private var pingsSinceHeard = 0
     private var pingsSent: UInt64 = 0
     private var awaitingPong: [Data: @MainActor () -> Void] = [:]
 
@@ -81,7 +83,6 @@ final class LinkSocket {
     private func changed(to state: NWConnection.State) {
         switch state {
         case .ready:
-            lastHeard = .now
             receiveNext()
             startKeepAlive()
             onOpen()
@@ -120,26 +121,31 @@ final class LinkSocket {
 
     private func received(_ data: Data?, _ context: NWConnection.ContentContext?, _ error: NWError?) {
         guard !ended else { return }
-        lastHeard = .now
+        pingsSinceHeard = 0
         if let error { return end(.lost(Self.explain(error, path: connection.currentPath))) }
         guard let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata else {
             return end(.lost("The connection was closed."))
         }
         switch metadata.opcode {
-        case .text: onFrame(.text(data ?? Data()))
+        case .text:
+            let text = data ?? Data()
+            if let code = Self.farewell(in: text) { return end(.closed(code)) }
+            onFrame(.text(text))
         case .binary: onFrame(.binary(data ?? Data()))
-        case .close: return end(.closed(Self.reason(for: metadata.closeCode)))
+        case .close: return end(.closed(nil))
         case .pong: awaitingPong.removeValue(forKey: data ?? Data())?()
         default: break
         }
         if !ended { receiveNext() }
     }
 
-    private static func reason(for code: NWProtocolWebSocket.CloseCode) -> LinkCloseCode? {
-        switch code {
-        case .applicationCode(let value), .privateCode(let value): LinkCloseCode(rawValue: value)
-        default: nil
-        }
+    /// WebSocket's own close codes would do, but Network drops them when the half being closed is still sending.
+    /// Every other text message is JSON, so it cannot look like this.
+    private static let farewellPrefix = "bye "
+
+    private static func farewell(in text: Data) -> LinkCloseCode? {
+        guard text.starts(with: farewellPrefix.utf8) else { return nil }
+        return UInt16(String(decoding: text.dropFirst(farewellPrefix.utf8.count), as: UTF8.self)).flatMap(LinkCloseCode.init)
     }
 
     // MARK: - Sending
@@ -167,7 +173,10 @@ final class LinkSocket {
         let context = NWConnection.ContentContext(identifier: "ctrl", metadata: [metadata])
         connection.send(content: data, contentContext: context, completion: .contentProcessed { [weak self] error in
             guard let error else { return }
-            MainActor.assumeIsolated { self?.end(.lost(error.localizedDescription)) }
+            // Sending also fails once the other half has hung up, and then the reason is still waiting to be read.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                MainActor.assumeIsolated { self?.end(.lost(error.localizedDescription)) }
+            }
         })
     }
 
@@ -176,9 +185,10 @@ final class LinkSocket {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(timing.pingSeconds))
                 guard !Task.isCancelled, let self else { return }
-                if ContinuousClock.now - self.lastHeard > .seconds(timing.silenceSeconds) {
+                if self.pingsSinceHeard >= timing.unansweredPings {
                     return self.end(.lost("The other half of ctrl stopped answering."))
                 }
+                self.pingsSinceHeard += 1
                 self.ping {}
             }
         }
@@ -190,14 +200,28 @@ final class LinkSocket {
     func close(_ code: LinkCloseCode, done: @escaping @MainActor () -> Void = {}) {
         guard !ended else { return done() }
         finish()
-        let metadata = NWProtocolWebSocket.Metadata(opcode: .close)
-        metadata.closeCode = .privateCode(code.rawValue)
-        let context = NWConnection.ContentContext(identifier: "close", metadata: [metadata])
+        let context = NWConnection.ContentContext(identifier: "bye", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
+        let farewell = Data((Self.farewellPrefix + String(code.rawValue)).utf8)
         let connection = connection
-        connection.send(content: nil, contentContext: context, completion: .contentProcessed { _ in
-            connection.cancel()
-            MainActor.assumeIsolated { done() }
+        connection.send(content: farewell, contentContext: context, completion: .contentProcessed { _ in
+            MainActor.assumeIsolated {
+                Self.waitForHangUp(connection)
+                done()
+            }
         })
+    }
+
+    /// Lets the other half read why, and hang up first. Cancelling while it is still sending makes TCP throw the reason
+    /// away, and it would take this for a lost connection.
+    private static func waitForHangUp(_ connection: NWConnection) {
+        func drain() {
+            connection.receiveMessage { _, context, _, error in
+                if error != nil || context?.protocolMetadata.isEmpty != false { return connection.cancel() }
+                drain()
+            }
+        }
+        drain()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { connection.cancel() }
     }
 
     private func end(_ reason: LinkEnd) {
