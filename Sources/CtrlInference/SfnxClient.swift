@@ -1,29 +1,62 @@
 import CtrlCore
 import Foundation
 
-/// Pure-Swift OpenAI-compatible HTTP/2 + SSE client tailored to `sfnx` (`qwen4-35b-a3b`).
+/// Backward-compatible alias for `OpenAIClient`.
+public typealias SfnxClient = OpenAIClient
+
+/// Pure-Swift OpenAI-compatible HTTP/2 + SSE client supporting local/LAN servers
+/// (`llama-server`, `vLLM`, `Ollama`, `LM Studio`, `sfnx`) and remote APIs
+/// (`OpenAI`, `OpenRouter`, `Gemini OpenAI-compatible`, custom gateways).
 ///
 /// Enforces:
-/// - `connectionProxyDictionary = [:]` (never routes LAN inference through system proxies)
-/// - Explicit `"chat_template_kwargs": {"enable_thinking": ...}` on every request
-/// - Canonical sorted-key JSON encoding + sorted tool order for 100% Zone 0 prefix KV-cache invariance
+/// - Optional `Authorization: Bearer <key>` header on all requests when configured
+/// - Direct LAN proxy bypass (`connectionProxyDictionary = [:]`) ONLY for local/LAN hosts;
+///   preserves macOS system proxies for remote/cloud endpoints
+/// - Configurable `chat_template_kwargs.enable_thinking` emission (omitted on remote/standard OpenAI endpoints)
+/// - Canonical sorted-key JSON encoding + sorted tool order for prefix KV-cache invariance
 /// - `usage.prompt_tokens_details.cached_tokens` telemetry extraction
 /// - Defensive tool-argument coercion via `ToolCall.parse`
-public final class SfnxClient: @unchecked Sendable {
+public final class OpenAIClient: InferenceClient, @unchecked Sendable {
     public let baseURL: URL
+    public let apiKey: String?
+    public let thinkingParameterStyle: ThinkingParameterStyle
     public let session: URLSession
 
-    public init(baseURL: URL = Ctrl.defaultServerURL, sessionConfiguration: URLSessionConfiguration? = nil) {
+    public init(
+        baseURL: URL = Ctrl.defaultServerURL,
+        apiKey: String? = nil,
+        thinkingParameterStyle: ThinkingParameterStyle = .auto,
+        sessionConfiguration: URLSessionConfiguration? = nil
+    ) {
         self.baseURL = baseURL
-        let cfg = sessionConfiguration ?? Self.makeLANConfiguration()
+        self.apiKey = APIEndpointAuth.normalizedAPIKey(apiKey)
+        self.thinkingParameterStyle = thinkingParameterStyle
+        let cfg = sessionConfiguration ?? Self.makeSessionConfiguration(for: baseURL)
         self.session = URLSession(configuration: cfg)
     }
 
-    /// URLSessionConfiguration that bypasses macOS system proxies for direct LAN connections.
-    /// `waitsForConnectivity = true` allows macOS 15+/26 Local Network privacy (`nehelper`) to
-    /// authorize the first LAN connection cleanly instead of failing immediately with `-1009 offline`.
-    /// Default resource timeout is 300 s so per-request `timeoutSeconds` (e.g. 60 s vision/thinking)
-    /// governs the actual deadline instead of cutting off every reply at 25 s.
+    /// URLSessionConfiguration tailored to `baseURL`:
+    /// - For local/LAN hosts, clears `connectionProxyDictionary` so macOS system proxies never intercept
+    ///   direct LAN traffic.
+    /// - For remote/cloud hosts, preserves macOS system proxy settings.
+    /// - `waitsForConnectivity = true` allows macOS Local Network privacy authorization cleanly.
+    /// - Default resource timeout is 300 s so per-request `timeoutSeconds` governs the deadline.
+    public static func makeSessionConfiguration(
+        for baseURL: URL,
+        resourceTimeoutSeconds: TimeInterval = 300
+    ) -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        if APIEndpointAuth.isLocalOrLANHost(baseURL) {
+            cfg.connectionProxyDictionary = [:]
+        }
+        cfg.waitsForConnectivity = true
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = max(8, resourceTimeoutSeconds)
+        cfg.httpMaximumConnectionsPerHost = 4
+        return cfg
+    }
+
+    /// Direct-LAN URLSessionConfiguration that bypasses macOS system proxies.
     public static func makeLANConfiguration(resourceTimeoutSeconds: TimeInterval = 300) -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
@@ -41,9 +74,11 @@ public final class SfnxClient: @unchecked Sendable {
         var req = URLRequest(url: url, timeoutInterval: timeoutSeconds)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        applyAuthorization(to: &req)
 
         // M11: Bound connectivity wait to the requested probe timeout while preserving injected protocolClasses.
-        let probeCfg = (session.configuration.copy() as? URLSessionConfiguration) ?? Self.makeLANConfiguration(resourceTimeoutSeconds: timeoutSeconds)
+        let probeCfg = (session.configuration.copy() as? URLSessionConfiguration)
+            ?? Self.makeSessionConfiguration(for: baseURL, resourceTimeoutSeconds: timeoutSeconds)
         probeCfg.timeoutIntervalForResource = max(1, timeoutSeconds)
         let probeSession = URLSession(configuration: probeCfg)
         defer { probeSession.finishTasksAndInvalidate() }
@@ -105,27 +140,39 @@ public final class SfnxClient: @unchecked Sendable {
         return final
     }
 
-    /// Encodes a canonical chat-completion JSON body (sorted keys, sorted tools, explicit `enable_thinking`).
+    /// Encodes a canonical chat-completion JSON body (sorted keys, sorted tools, optional `enable_thinking`).
     /// Public so unit tests can assert byte-for-byte prefix invariance across turns.
     public static func encodeChatBody(
         messages: [ChatMessage],
         tools: [ToolDefinition],
         options: ChatRequestOptions,
-        stream: Bool
+        stream: Bool,
+        includeChatTemplateKwargs: Bool = true,
+        isOpenAI: Bool = false
     ) throws -> Data {
+        let model = options.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else {
+            throw InferenceError.missingModel
+        }
         var root: [String: JSONValue] = [
-            "model": .string(options.model),
+            "model": .string(model),
             "messages": .array(messages.map(encodeMessage)),
             "stream": .bool(stream),
-            "chat_template_kwargs": .object([
-                "enable_thinking": .bool(options.enableThinking),
-            ]),
         ]
+        if includeChatTemplateKwargs {
+            root["chat_template_kwargs"] = .object([
+                "enable_thinking": .bool(options.enableThinking),
+            ])
+        }
         if stream {
             root["stream_options"] = .object(["include_usage": .bool(true)])
         }
         if let maxTokens = options.maxTokens {
-            root["max_tokens"] = .int(maxTokens)
+            // OpenAI's own models reject `max_tokens`; most compatible servers know nothing else.
+            root[isOpenAI ? "max_completion_tokens" : "max_tokens"] = .int(maxTokens)
+        }
+        if isOpenAI, !tools.isEmpty, needsReasoningOffForTools(model: model) {
+            root["reasoning_effort"] = .string("none")
         }
         if let temperature = options.temperature {
             root["temperature"] = .double(temperature)
@@ -140,10 +187,22 @@ public final class SfnxClient: @unchecked Sendable {
         return try enc.encode(JSONValue.object(root))
     }
 
+    /// GPT-5 and later take tools on Chat Completions only with reasoning off; earlier models reject the setting.
+    static func needsReasoningOffForTools(model: String) -> Bool {
+        let name = model.lowercased()
+        return name.hasPrefix("gpt-") && !name.hasPrefix("gpt-3") && !name.hasPrefix("gpt-4")
+    }
+
     // MARK: - Internals
 
     private func endpoint(_ path: String) -> URL {
         baseURL.appendingPathComponent(path)
+    }
+
+    private func applyAuthorization(to request: inout URLRequest) {
+        if let apiKey {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
     }
 
     private func performData(_ req: URLRequest) async throws -> (Data, URLResponse) {
@@ -170,12 +229,21 @@ public final class SfnxClient: @unchecked Sendable {
         options: ChatRequestOptions,
         continuation: AsyncThrowingStream<ChatStreamEvent, Error>.Continuation
     ) async throws {
-        let body = try Self.encodeChatBody(messages: messages, tools: tools, options: options, stream: true)
+        let includeThinkingKwargs = thinkingParameterStyle.shouldSendChatTemplateKwargs(for: baseURL)
+        let body = try Self.encodeChatBody(
+            messages: messages,
+            tools: tools,
+            options: options,
+            stream: true,
+            includeChatTemplateKwargs: includeThinkingKwargs,
+            isOpenAI: baseURL.host()?.lowercased() == "api.openai.com"
+        )
         var req = URLRequest(url: endpoint("chat/completions"), timeoutInterval: options.timeoutSeconds)
         req.httpMethod = "POST"
         req.httpBody = body
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        applyAuthorization(to: &req)
 
         let tStart = DispatchTime.now().uptimeNanoseconds
         // Enforce a per-request total stream deadline matching at least `options.timeoutSeconds` (and honoring
@@ -207,7 +275,14 @@ public final class SfnxClient: @unchecked Sendable {
         var sawDone = false
         var usage = TokenUsage()
         var ttftMs: Double?
-        var toolAccum: [Int: (id: String, name: String, args: String)] = [:]
+        var toolAccum: [Int: (id: String, name: String, args: String, extra: JSONValue?)] = [:]
+
+        /// Gemini can leave out the index, which would merge parallel calls into one.
+        func toolSlot(withoutIndexFor id: String?) -> Int {
+            let last = toolAccum.keys.max()
+            guard let id, !id.isEmpty else { return last ?? 0 }
+            return toolAccum.first { $0.value.id == id }?.key ?? (last ?? -1) + 1
+        }
 
         func markFirstTokenIfNeeded() {
             if ttftMs == nil {
@@ -242,7 +317,7 @@ public final class SfnxClient: @unchecked Sendable {
             if let fr = choice.finish_reason { finishReason = fr }
 
             if let delta = choice.delta {
-                if let rc = delta.reasoning_content, !rc.isEmpty {
+                if let rc = delta.reasoning_content ?? delta.reasoning, !rc.isEmpty {
                     markFirstTokenIfNeeded()
                     reasoning.append(rc)
                     continuation.yield(.reasoningDelta(rc))
@@ -255,11 +330,12 @@ public final class SfnxClient: @unchecked Sendable {
                 if let tcs = delta.tool_calls {
                     for tc in tcs {
                         markFirstTokenIfNeeded()
-                        let idx = tc.index ?? 0
-                        var cur = toolAccum[idx] ?? (id: "", name: "", args: "")
+                        let idx = tc.index ?? toolSlot(withoutIndexFor: tc.id)
+                        var cur = toolAccum[idx] ?? (id: "", name: "", args: "", extra: nil)
                         if let id = tc.id, !id.isEmpty { cur.id = id }
                         if let name = tc.function?.name, !name.isEmpty { cur.name.append(name) }
                         if let args = tc.function?.arguments, !args.isEmpty { cur.args.append(args) }
+                        if let extra = tc.extra_content { cur.extra = extra }
                         toolAccum[idx] = cur
                     }
                 }
@@ -301,6 +377,10 @@ public final class SfnxClient: @unchecked Sendable {
             }
         }
 
+        if finishReason == "content_filter" {
+            throw InferenceError.refused("the provider's content filter stopped the reply")
+        }
+
         // Fail loudly if the connection dropped mid-stream without [DONE] or a terminal finish_reason.
         if !sawDone && finishReason == nil {
             throw InferenceError.truncatedStream("stream closed prematurely without [DONE] or finish_reason")
@@ -315,7 +395,8 @@ public final class SfnxClient: @unchecked Sendable {
         for idx in sortedIndices {
             let entry = toolAccum[idx]!
             let callID = entry.id.isEmpty ? "call_\(idx)" : entry.id
-            let parsed = ToolCall.parseCapturingError(id: callID, name: entry.name, rawArguments: entry.args)
+            var parsed = ToolCall.parseCapturingError(id: callID, name: entry.name, rawArguments: entry.args)
+            parsed.extraContent = entry.extra
             parsedCalls.append(parsed)
         }
 
@@ -356,7 +437,7 @@ public final class SfnxClient: @unchecked Sendable {
             }
             return .object(["role": .string("user"), "content": .array(encodedParts)])
 
-        case .assistant(let content, let toolCalls):
+        case .assistant(let content, let toolCalls, _):
             var obj: [String: JSONValue] = ["role": .string("assistant")]
             if let content {
                 obj["content"] = .string(content)
@@ -365,14 +446,16 @@ public final class SfnxClient: @unchecked Sendable {
             }
             if !toolCalls.isEmpty {
                 obj["tool_calls"] = .array(toolCalls.map { tc in
-                    .object([
+                    var call: [String: JSONValue] = [
                         "id": .string(tc.id),
                         "type": .string("function"),
                         "function": .object([
                             "name": .string(tc.name),
                             "arguments": .string(tc.rawArguments),
                         ]),
-                    ])
+                    ]
+                    call["extra_content"] = tc.extraContent
+                    return .object(call)
                 })
             }
             return .object(obj)
@@ -401,9 +484,11 @@ private struct StreamChunk: Decodable {
                 let index: Int?
                 let id: String?
                 let function: FunctionDelta?
+                let extra_content: JSONValue?
             }
             let content: String?
             let reasoning_content: String?
+            let reasoning: String?
             let tool_calls: [ToolCallDelta]?
         }
         let delta: Delta?

@@ -199,7 +199,7 @@ struct CtrlCoreTests {
     @Test("ParsedCLIArgs stops flag parsing at first positional and clamps huge limits")
     func cliArgParserSafety() throws {
         let parsed = try ParsedCLIArgs.parse(
-            ["--url", "http://192.168.1.31:8080/v1", "check", "--live", "status"],
+            ["--url", "http://localhost:8080/v1", "check", "--live", "status"],
             booleanFlags: ["--live", "--dry-run", "--no-ax"],
             valueFlags: ["--url", "--model"]
         )
@@ -1277,5 +1277,171 @@ struct CtrlCoreTests {
         } else {
             Issue.record("Expected hardDeny for explicit ?secret= exfil after reading Mail")
         }
+    }
+
+    // MARK: - Generalized API Defaults, Auth & Secret Storage
+
+    @Test("Default CtrlConfig uses generic localhost URL and empty modelID without personal server references")
+    func defaultConfigIsGeneric() {
+        let cfg = CtrlConfig()
+        #expect(cfg.apiProtocol == .openAICompatible)
+        #expect(cfg.serverBaseURL == URL(string: "http://localhost:8080/v1")!)
+        #expect(cfg.modelID.isEmpty)
+        #expect(cfg.thinkingParameterStyle == .auto)
+        #expect(cfg.sttServerURL == nil)
+        #expect(cfg.ttsServerURL == nil)
+        let anthropicPreset = APIProviderPreset.all.first { $0.id == "anthropic" }
+        #expect(anthropicPreset?.apiProtocol == .anthropic)
+        #expect(anthropicPreset?.baseURL == URL(string: "https://api.anthropic.com/v1")!)
+    }
+
+    @Test("CtrlConfig decodes legacy sfnx sttBackend raw value as openAICompatible")
+    func legacySTTBackendDecoding() throws {
+        let legacyJSON = """
+        {"sttBackend":"sfnx","serverBaseURL":"http://localhost:8080/v1","modelID":"test-model"}
+        """
+        let decoded = try JSONDecoder().decode(CtrlConfig.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.sttBackend == .openAICompatible)
+        #expect(decoded.thinkingParameterStyle == .auto)
+        #expect(decoded.sttServerURL == nil)
+    }
+
+    @Test("APIEndpointAuth classifies local/LAN hosts vs remote cloud hosts accurately")
+    func localVsRemoteHostClassification() {
+        let localURLs = [
+            "http://localhost:8080/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:8080/v1",
+            "http://infer.local:8080/v1",
+            "http://10.0.0.5:8080/v1",
+            "http://172.16.0.10:8080/v1",
+            "http://172.31.255.1:8080/v1",
+            "http://192.168.1.50:8080/v1",
+            "http://169.254.1.2:8080/v1",
+            "http://infer:8080/v1",
+            "http://studio.lan:8080/v1",
+            "http://studio.tail1234.ts.net:8080/v1",
+            "http://100.100.1.2:8080/v1",
+            "http://localhost.:8080/v1",
+        ]
+        for raw in localURLs {
+            let url = URL(string: raw)!
+            #expect(APIEndpointAuth.isLocalOrLANHost(url), "Expected local/LAN for \(raw)")
+            #expect(ThinkingParameterStyle.auto.shouldSendChatTemplateKwargs(for: url))
+        }
+
+        let remoteURLs = [
+            "https://api.openai.com/v1",
+            "https://openrouter.ai/api/v1",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://172.32.0.1/v1",
+            "https://8.8.8.8/v1",
+            "https://100.128.0.1/v1",
+            "https://studio.lan.example.com/v1",
+            "https://local.example/v1",
+        ]
+        for raw in remoteURLs {
+            let url = URL(string: raw)!
+            #expect(!APIEndpointAuth.isLocalOrLANHost(url), "Expected remote for \(raw)")
+            #expect(!ThinkingParameterStyle.auto.shouldSendChatTemplateKwargs(for: url))
+            #expect(ThinkingParameterStyle.chatTemplateKwargs.shouldSendChatTemplateKwargs(for: url))
+            #expect(!ThinkingParameterStyle.standard.shouldSendChatTemplateKwargs(for: url))
+        }
+    }
+
+    private static let openAI = URL(string: "https://api.openai.com/v1")!
+    private static let openRouter = URL(string: "https://openrouter.ai/api/v1")!
+    private static let anthropic = URL(string: "https://api.anthropic.com/v1")!
+    private static let lan = URL(string: "http://192.168.1.50:8080/v1")!
+
+    @Test("A saved key is only returned for the server it was saved for", arguments: [false, true])
+    func keysBelongToOneServer(cached: Bool) throws {
+        let memory = InMemorySecretStore()
+        let store: SecretStore = cached ? CachingSecretStore(memory) : memory
+        #expect(try store.read(.inferenceAPIKey, for: Self.openAI) == nil)
+
+        try store.write("  sk-openai \n", .inferenceAPIKey, for: Self.openAI)
+        #expect(try store.read(.inferenceAPIKey, for: Self.openAI) == "sk-openai")
+        #expect(try store.read(.inferenceAPIKey, for: URL(string: "HTTPS://API.OpenAI.com:443/other")!) == "sk-openai")
+        for other in [
+            Self.openRouter, Self.lan, URL(string: "http://api.openai.com/v1")!, URL(string: "https://api.openai.com:8443/v1")!,
+            URL(string: "https://api.openai.com.evil.example/v1")!, URL(string: "https://api.openai.com@evil.example/v1")!,
+        ] {
+            #expect(try store.read(.inferenceAPIKey, for: other) == nil, "\(other)")
+        }
+
+        try store.write("sk-router", .inferenceAPIKey, for: Self.openRouter)
+        #expect(try store.read(.inferenceAPIKey, for: Self.openAI) == "sk-openai")
+        try store.write("   ", .inferenceAPIKey, for: Self.openAI)
+        #expect(try store.read(.inferenceAPIKey, for: Self.openAI) == nil)
+        #expect(try store.read(.inferenceAPIKey, for: Self.openRouter) == "sk-router")
+        #expect(throws: SecretStoreError.self) { try store.read(.inferenceAPIKey, for: URL(string: "api.openai.com")!) }
+    }
+
+    @Test("A speech server uses its own key, then the inference key for that same server, and no other")
+    func speechKeys() throws {
+        let store = InMemorySecretStore()
+        try store.write("sk-openai", .inferenceAPIKey, for: Self.openAI)
+        #expect(try store.speechKey(.ttsAPIKey, for: Self.openAI) == "sk-openai")
+        #expect(try store.speechKey(.ttsAPIKey, for: Self.lan) == nil)
+
+        try store.write("sk-speech", .ttsAPIKey, for: Self.openAI)
+        #expect(try store.speechKey(.ttsAPIKey, for: Self.openAI) == "sk-speech")
+        #expect(try store.speechKey(.sttAPIKey, for: Self.openAI) == "sk-openai")
+        #expect(try store.speechKey(.ttsAPIKey, for: Self.openRouter) == nil)
+    }
+
+    @Test("Connecting to another server drops settings that came with the provider being left, and keeps chosen ones")
+    func connectingToAnotherServer() {
+        var config = CtrlConfig()
+        config.connect(to: Self.anthropic)
+        #expect(config.apiProtocol == .anthropic)
+        config.connect(to: Self.lan)
+        #expect(config.apiProtocol == .openAICompatible)
+        #expect(config.thinkingParameterStyle == .auto)
+
+        config.connect(to: Self.openAI)
+        #expect(config.thinkingParameterStyle == .standard)
+        config.connect(to: Self.lan)
+        #expect(config.thinkingParameterStyle == .auto)
+
+        config.apiProtocol = .anthropic
+        config.connect(to: URL(string: "https://claude-proxy.example.com/v1")!)
+        #expect(config.apiProtocol == .anthropic)
+    }
+
+    @Test("Command-line server options never point a provider's protocol at the wrong saved server")
+    func commandLineServerOptions() throws {
+        var fresh = CtrlConfig()
+        try fresh.apply(url: nil, apiProtocol: .anthropic, model: "claude")
+        #expect(fresh.serverBaseURL == Self.anthropic)
+        #expect(fresh.modelID == "claude")
+
+        var saved = CtrlConfig()
+        saved.connect(to: Self.lan)
+        #expect(throws: CLIParseError.protocolNeedsURL(.anthropic, saved: Self.lan)) {
+            try saved.apply(url: nil, apiProtocol: .anthropic, model: nil)
+        }
+        #expect(throws: CLIParseError.invalidURL("localhost:1234")) {
+            try saved.apply(url: "localhost:1234", apiProtocol: nil, model: nil)
+        }
+        try saved.apply(url: "http://10.0.0.9:9000/v1", apiProtocol: .anthropic, model: nil)
+        #expect(saved.apiProtocol == .anthropic)
+        #expect(saved.serverBaseURL.host() == "10.0.0.9")
+    }
+
+    @Test("Speech shares the main server unless that is Anthropic, which has no speech service")
+    func speechServer() {
+        var config = CtrlConfig()
+        #expect(config.sttBaseURL == config.serverBaseURL)
+        #expect(config.ttsBaseURL == config.serverBaseURL)
+        config.apiProtocol = .anthropic
+        #expect(config.sttBaseURL == nil)
+        #expect(config.ttsBaseURL == nil)
+        let speech = URL(string: "http://localhost:9000/v1")!
+        config.sttServerURL = speech
+        config.ttsServerURL = speech
+        #expect(config.sttBaseURL == speech)
+        #expect(config.ttsBaseURL == speech)
     }
 }

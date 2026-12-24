@@ -4,8 +4,8 @@ public enum Ctrl {
     /// Event tag placed in `kCGEventSourceUserData` on every synthetic CGEvent `ctrl` posts,
     /// so `UserInputTap` ignores our own input and never mistakes it for user takeover.
     public static let eventTag: Int64 = 0x05C7_D1C7
-    public static let defaultServerURL = URL(string: "http://192.168.1.31:8080/v1")!
-    public static let defaultModelID = "qwen4-35b-a3b"
+    public static let defaultServerURL = URL(string: "http://localhost:8080/v1")!
+    public static let defaultModelID = ""
 }
 
 public enum MouseButton: String, Codable, Equatable, Sendable {
@@ -27,6 +27,147 @@ public enum ThinkingMode: String, Codable, Equatable, Sendable {
     case on
 }
 
+/// Wire protocol used for chat/vision inference and model discovery.
+public enum APIProtocol: String, Codable, CaseIterable, Equatable, Sendable {
+    case openAICompatible = "openai_compatible"
+    case anthropic = "anthropic"
+
+    public var displayName: String {
+        switch self {
+        case .openAICompatible: return "OpenAI-Compatible (/v1/chat/completions)"
+        case .anthropic: return "Anthropic Messages (/v1/messages)"
+        }
+    }
+}
+
+/// Controls whether non-standard `chat_template_kwargs: { enable_thinking: Bool }` is sent
+/// in Chat Completions requests.
+public enum ThinkingParameterStyle: String, Codable, CaseIterable, Equatable, Sendable {
+    /// Send `chat_template_kwargs` only for local/LAN servers; omit for remote/cloud endpoints.
+    case auto = "auto"
+    /// Strict OpenAI Chat Completions schema (never sends `chat_template_kwargs`).
+    case standard = "standard"
+    /// Always send `chat_template_kwargs: { enable_thinking: Bool }` (vLLM, SGLang, llama.cpp, sfnx).
+    case chatTemplateKwargs = "chat_template_kwargs"
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto (Local/LAN only)"
+        case .standard: return "Standard OpenAI (Omit)"
+        case .chatTemplateKwargs: return "chat_template_kwargs (vLLM / llama.cpp)"
+        }
+    }
+
+    public func shouldSendChatTemplateKwargs(for baseURL: URL) -> Bool {
+        switch self {
+        case .auto: return APIEndpointAuth.isLocalOrLANHost(baseURL)
+        case .standard: return false
+        case .chatTemplateKwargs: return true
+        }
+    }
+}
+
+/// Quick-fill endpoint presets for Settings → Server. Selecting a preset populates the Base URL
+/// and parameter style without locking the user out of custom URLs or models.
+public struct APIProviderPreset: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let baseURL: URL
+    public let apiProtocol: APIProtocol
+    public let thinkingParameterStyle: ThinkingParameterStyle
+    public let requiresAPIKey: Bool
+    public let suggestedModelPlaceholder: String
+
+    public init(
+        id: String,
+        name: String,
+        baseURL: URL,
+        apiProtocol: APIProtocol = .openAICompatible,
+        thinkingParameterStyle: ThinkingParameterStyle,
+        requiresAPIKey: Bool,
+        suggestedModelPlaceholder: String
+    ) {
+        self.id = id
+        self.name = name
+        self.baseURL = baseURL
+        self.apiProtocol = apiProtocol
+        self.thinkingParameterStyle = thinkingParameterStyle
+        self.requiresAPIKey = requiresAPIKey
+        self.suggestedModelPlaceholder = suggestedModelPlaceholder
+    }
+
+    /// The provider served from the same place as `url`, if it is a known one.
+    public static func matching(_ url: URL) -> APIProviderPreset? {
+        all.first { APIEndpointAuth.sameOrigin($0.baseURL, url) }
+    }
+
+    public static let all: [APIProviderPreset] = [
+        APIProviderPreset(
+            id: "local",
+            name: "Local OpenAI-Compatible (localhost:8080)",
+            baseURL: URL(string: "http://localhost:8080/v1")!,
+            apiProtocol: .openAICompatible,
+            thinkingParameterStyle: .auto,
+            requiresAPIKey: false,
+            suggestedModelPlaceholder: "local model ID"
+        ),
+        APIProviderPreset(
+            id: "ollama",
+            name: "Ollama (localhost:11434)",
+            baseURL: URL(string: "http://localhost:11434/v1")!,
+            apiProtocol: .openAICompatible,
+            thinkingParameterStyle: .standard,
+            requiresAPIKey: false,
+            suggestedModelPlaceholder: "qwen2.5vl:7b"
+        ),
+        APIProviderPreset(
+            id: "lmstudio",
+            name: "LM Studio (localhost:1234)",
+            baseURL: URL(string: "http://localhost:1234/v1")!,
+            apiProtocol: .openAICompatible,
+            thinkingParameterStyle: .standard,
+            requiresAPIKey: false,
+            suggestedModelPlaceholder: "loaded model ID"
+        ),
+        APIProviderPreset(
+            id: "openai",
+            name: "OpenAI",
+            baseURL: URL(string: "https://api.openai.com/v1")!,
+            apiProtocol: .openAICompatible,
+            thinkingParameterStyle: .standard,
+            requiresAPIKey: true,
+            suggestedModelPlaceholder: "gpt-6-luna"
+        ),
+        APIProviderPreset(
+            id: "anthropic",
+            name: "Anthropic (Claude)",
+            baseURL: URL(string: "https://api.anthropic.com/v1")!,
+            apiProtocol: .anthropic,
+            thinkingParameterStyle: .standard,
+            requiresAPIKey: true,
+            suggestedModelPlaceholder: "claude-sonnet-4-6"
+        ),
+        APIProviderPreset(
+            id: "openrouter",
+            name: "OpenRouter",
+            baseURL: URL(string: "https://openrouter.ai/api/v1")!,
+            apiProtocol: .openAICompatible,
+            thinkingParameterStyle: .standard,
+            requiresAPIKey: true,
+            suggestedModelPlaceholder: "anthropic/claude-sonnet-4"
+        ),
+        APIProviderPreset(
+            id: "gemini",
+            name: "Google Gemini (OpenAI-Compatible)",
+            baseURL: URL(string: "https://generativelanguage.googleapis.com/v1beta/openai")!,
+            apiProtocol: .openAICompatible,
+            thinkingParameterStyle: .standard,
+            requiresAPIKey: true,
+            suggestedModelPlaceholder: "gemini-2.5-flash"
+        ),
+    ]
+}
+
 /// Configurable Push-to-Talk trigger. Defaults to bare `Control` (`⌃`, our namesake),
 /// with chord-safe modifier detection so normal shortcuts like `Ctrl+C` never misfire.
 public enum PushToTalkTrigger: Codable, Equatable, Sendable {
@@ -46,12 +187,32 @@ public enum PushToTalkTrigger: Codable, Equatable, Sendable {
 
 public enum STTBackendChoice: String, Codable, CaseIterable, Equatable, Sendable {
     case appleDictation = "apple_dictation"
-    case sfnx = "sfnx"
+    case openAICompatible = "openai_compatible"
+
+    /// Backward-compatible alias for older code referencing `.sfnx`.
+    public static let sfnx: STTBackendChoice = .openAICompatible
 
     public var displayName: String {
         switch self {
         case .appleDictation: return "Apple On-Device (ANE)"
-        case .sfnx: return "Inference Server (/v1/audio/transcriptions)"
+        case .openAICompatible: return "OpenAI-Compatible Server (/v1/audio/transcriptions)"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "apple_dictation":
+            self = .appleDictation
+        case "openai_compatible", "sfnx":
+            self = .openAICompatible
+        default:
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Unknown STTBackendChoice value '\(raw)'"
+                )
+            )
         }
     }
 }
@@ -65,7 +226,7 @@ public enum TTSBackendChoice: String, Codable, CaseIterable, Equatable, Sendable
         switch self {
         case .pocketTTS: return "Pocket TTS (Local Neural)"
         case .appleSystem: return "macOS Built-in Voices"
-        case .openAICompatible: return "Local / LAN Server (/v1/audio/speech)"
+        case .openAICompatible: return "OpenAI-Compatible Server (/v1/audio/speech)"
         }
     }
 }
@@ -74,11 +235,15 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 2
 
     public var schemaVersion: Int
+    public var apiProtocol: APIProtocol
     public var serverBaseURL: URL
     public var modelID: String
     public var thinkingMode: ThinkingMode
+    public var thinkingParameterStyle: ThinkingParameterStyle
     public var coordinateSpace: CoordinateSpace
     public var sttBackend: STTBackendChoice
+    /// Optional OpenAI-compatible `/v1/audio/transcriptions` base URL (defaults to `serverBaseURL` when nil).
+    public var sttServerURL: URL?
     public var sttModelID: String
     /// BCP-47 / Apple locale identifier for `DictationTranscriber` (e.g. `"en_US"`, `"es_ES"`, `"ja_JP"`).
     public var sttLocaleIdentifier: String
@@ -120,6 +285,12 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     /// When `ttsEnabled` is true, whether to also display the floating text panel alongside speech.
     public var showAnswerPanelWithTTS: Bool
 
+    /// Where dictation requests go. `nil` when a server must be set, because Anthropic has no speech service to share.
+    public var sttBaseURL: URL? { sttServerURL ?? (apiProtocol == .anthropic ? nil : serverBaseURL) }
+    /// Where spoken-reply requests go, under the same rule as `sttBaseURL`.
+    public var ttsBaseURL: URL? { ttsServerURL ?? (apiProtocol == .anthropic ? nil : serverBaseURL) }
+    public static let missingSpeechServer = "Anthropic has no speech service. Set a speech server URL in Settings."
+
     public static let defaultExcludedBundleIDs: [String] = [
         "com.1password.1password",
         "com.agilebits.onepassword7",
@@ -129,11 +300,14 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
 
     public init(
         schemaVersion: Int = CtrlConfig.currentSchemaVersion,
+        apiProtocol: APIProtocol = .openAICompatible,
         serverBaseURL: URL = Ctrl.defaultServerURL,
         modelID: String = Ctrl.defaultModelID,
         thinkingMode: ThinkingMode = .on,
+        thinkingParameterStyle: ThinkingParameterStyle = .auto,
         coordinateSpace: CoordinateSpace = .norm1000,
         sttBackend: STTBackendChoice = .appleDictation,
+        sttServerURL: URL? = nil,
         sttModelID: String = "whisper-1",
         sttLocaleIdentifier: String = "en_US",
         pushToTalkTrigger: PushToTalkTrigger = .controlKey,
@@ -163,11 +337,14 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         showAnswerPanelWithTTS: Bool = true
     ) {
         self.schemaVersion = schemaVersion
+        self.apiProtocol = apiProtocol
         self.serverBaseURL = serverBaseURL
         self.modelID = modelID
         self.thinkingMode = thinkingMode
+        self.thinkingParameterStyle = thinkingParameterStyle
         self.coordinateSpace = coordinateSpace
         self.sttBackend = sttBackend
+        self.sttServerURL = sttServerURL
         self.sttModelID = sttModelID
         self.sttLocaleIdentifier = sttLocaleIdentifier
         self.pushToTalkTrigger = pushToTalkTrigger
@@ -198,8 +375,8 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case schemaVersion, serverBaseURL, modelID, thinkingMode, coordinateSpace
-        case sttBackend, sttModelID, sttLocaleIdentifier
+        case schemaVersion, apiProtocol, serverBaseURL, modelID, thinkingMode, thinkingParameterStyle, coordinateSpace
+        case sttBackend, sttServerURL, sttModelID, sttLocaleIdentifier
         case pushToTalkTrigger, modifierHoldThresholdMs, commandBarShortcut, microphoneDeviceID, microphoneDeviceUID
         case liveVADEnabled, vadSensitivity, vadSilenceMs
         case pointerTolerance, excludedBundleIDs
@@ -214,11 +391,14 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = CtrlConfig()
         self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? d.schemaVersion
+        self.apiProtocol = try c.decodeIfPresent(APIProtocol.self, forKey: .apiProtocol) ?? d.apiProtocol
         self.serverBaseURL = try c.decodeIfPresent(URL.self, forKey: .serverBaseURL) ?? d.serverBaseURL
         self.modelID = try c.decodeIfPresent(String.self, forKey: .modelID) ?? d.modelID
         self.thinkingMode = try c.decodeIfPresent(ThinkingMode.self, forKey: .thinkingMode) ?? d.thinkingMode
+        self.thinkingParameterStyle = try c.decodeIfPresent(ThinkingParameterStyle.self, forKey: .thinkingParameterStyle) ?? d.thinkingParameterStyle
         self.coordinateSpace = try c.decodeIfPresent(CoordinateSpace.self, forKey: .coordinateSpace) ?? d.coordinateSpace
         self.sttBackend = try c.decodeIfPresent(STTBackendChoice.self, forKey: .sttBackend) ?? d.sttBackend
+        self.sttServerURL = try c.decodeIfPresent(URL.self, forKey: .sttServerURL)
         self.sttModelID = try c.decodeIfPresent(String.self, forKey: .sttModelID) ?? d.sttModelID
         self.sttLocaleIdentifier = try c.decodeIfPresent(String.self, forKey: .sttLocaleIdentifier) ?? d.sttLocaleIdentifier
         self.pushToTalkTrigger = try c.decodeIfPresent(PushToTalkTrigger.self, forKey: .pushToTalkTrigger) ?? d.pushToTalkTrigger

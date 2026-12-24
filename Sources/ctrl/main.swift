@@ -51,27 +51,91 @@ struct CtrlCLI {
         ctrl — native macOS voice-and-screen assistant CLI
 
         USAGE:
-          ctrl probe [--url <base>] [--model <id>] [--thinking]
+          ctrl probe [--url <base>] [--protocol openai|anthropic] [--model <id>] [--api-key <key>] [--thinking]
           ctrl ax    [--app <name>] [--limit <n>] [--json]
           ctrl snap  [--scope window|display] [--app <name>] [--max-edge <px>] [--out <file.jpg>]
-          ctrl ask   [--dry-run | --live] [--persist] [--live-mic] [--url <base>] [--model <id>] [--no-ax] [--] "<prompt>"
-          ctrl trace list [--limit <n>] | show <trace_id> | replay <trace_id> [--url <base>] [--model <id>]
+          ctrl ask   [--dry-run | --live] [--persist] [--live-mic] [--url <base>] [--protocol openai|anthropic] [--model <id>] [--api-key <key>] [--no-ax] [--] "<prompt>"
+          ctrl trace list [--limit <n>] | show <trace_id> | replay <trace_id> [--url <base>] [--protocol openai|anthropic] [--model <id>] [--api-key <key>]
           ctrl skills [list | show <name> | pending | approve <name> | reject <name>]
-          ctrl eval  [--url <base>] [--model <id>] [<suite.json>]
+          ctrl eval  [--url <base>] [--protocol openai|anthropic] [--model <id>] [--api-key <key>] [<suite.json>]
+
+        AUTH:
+          API keys are resolved in order: --api-key, CTRL_API_KEY, then ANTHROPIC_API_KEY or OPENAI_API_KEY (only for
+          api.anthropic.com or api.openai.com), then the key saved in Ctrl's Settings for that server.
         """)
+    }
+
+    static func parseAPIProtocol(_ raw: String?) throws -> APIProtocol? {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "openai", "openai_compatible", "openai-compatible":
+            return .openAICompatible
+        case "anthropic", "claude":
+            return .anthropic
+        default:
+            throw InferenceError.invalidURL("unknown --protocol '\(raw)' (expected 'openai' or 'anthropic')")
+        }
+    }
+
+    static func applyServerOptions(_ parsed: ParsedCLIArgs, to config: inout CtrlConfig) throws {
+        try config.apply(
+            url: parsed.option("--url"),
+            apiProtocol: parseAPIProtocol(parsed.option("--protocol")),
+            model: parsed.option("--model")
+        )
+    }
+
+    static func resolveCLIAPIKey(flagValue: String?, server: URL) -> (key: String?, source: String) {
+        if let key = APIEndpointAuth.normalizedAPIKey(flagValue) {
+            return (key, "--api-key")
+        }
+        let env = ProcessInfo.processInfo.environment
+        if let key = APIEndpointAuth.normalizedAPIKey(env["CTRL_API_KEY"]) {
+            return (key, "CTRL_API_KEY")
+        }
+        let providerEnvVars = ["anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"]
+        if let name = APIProviderPreset.matching(server).flatMap({ providerEnvVars[$0.id] }),
+           let key = APIEndpointAuth.normalizedAPIKey(env[name]) {
+            return (key, name)
+        }
+        do {
+            if let key = try KeychainSecretStore().read(.inferenceAPIKey, for: server) {
+                return (key, "Keychain")
+            }
+        } catch {
+            fputs("WARNING: Could not read API key from Keychain: \(error)\n", stderr)
+        }
+        return (nil, "none")
+    }
+
+    static func makeInferenceClient(
+        config: CtrlConfig,
+        baseURL: URL? = nil,
+        apiKey: String?
+    ) -> any InferenceClient & InferenceBackend {
+        let url = baseURL ?? config.serverBaseURL
+        switch config.apiProtocol {
+        case .openAICompatible:
+            return OpenAIClient(
+                baseURL: url,
+                apiKey: apiKey,
+                thinkingParameterStyle: config.thinkingParameterStyle
+            )
+        case .anthropic:
+            return AnthropicClient(baseURL: url, apiKey: apiKey)
+        }
     }
 
     // MARK: - ctrl probe
 
     static func runProbe(_ args: [String]) async throws {
-        let parsed = try ParsedCLIArgs.parse(args, booleanFlags: ["--thinking"], valueFlags: ["--url", "--model"])
-        let config = CtrlConfigStore().load()
-        let urlString = parsed.option("--url") ?? config.serverBaseURL.absoluteString
-        guard let baseURL = URL(string: urlString) else {
-            throw InferenceError.invalidURL(urlString)
-        }
+        let parsed = try ParsedCLIArgs.parse(args, booleanFlags: ["--thinking"], valueFlags: ["--url", "--protocol", "--model", "--api-key"])
+        var config = CtrlConfigStore().load()
+        try applyServerOptions(parsed, to: &config)
+        let baseURL = config.serverBaseURL
         let requestedModel = parsed.option("--model")
         let thinking = parsed.hasFlag("--thinking")
+        let auth = resolveCLIAPIKey(flagValue: parsed.option("--api-key"), server: config.serverBaseURL)
 
         print("=== macOS Permissions ===")
         print("  Accessibility:    \(AXPermission.trusted ? "GRANTED" : "MISSING")")
@@ -87,8 +151,8 @@ struct CtrlCLI {
         print("  Microphone:       \(micStatus)")
         print("  Displays:         \(Displays.all().map { "\($0.id) (\(Int($0.widthPt))x\(Int($0.heightPt))pt @\($0.scale)x)" }.joined(separator: ", "))")
 
-        print("\n=== Inference Server (\(baseURL.absoluteString)) ===")
-        let client = SfnxClient(baseURL: baseURL)
+        print("\n=== Inference Server (\(baseURL.absoluteString) | protocol=\(config.apiProtocol.rawValue) | auth=\(auth.source)) ===")
+        let client = makeInferenceClient(config: config, baseURL: baseURL, apiKey: auth.key)
         let models = try await client.listModels()
         for m in models {
             let ctx = m.nCtx.map { "\($0)" } ?? "?"
@@ -97,20 +161,24 @@ struct CtrlCLI {
             print("  • \(m.id) [status=\(status), n_ctx=\(ctx), in=[\(mods)]]")
         }
 
+        let configuredModel = config.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         let modelID = requestedModel
-            ?? models.first(where: { $0.id == config.modelID })?.id
+            ?? (!configuredModel.isEmpty ? models.first(where: { $0.id == configuredModel })?.id : nil)
             ?? models.first(where: { $0.status == "loaded" })?.id
             ?? models.first?.id
-            ?? config.modelID
+            ?? configuredModel
+        guard !modelID.isEmpty else {
+            throw InferenceError.missingModel
+        }
 
         let systemPrompt = try PromptLoader.load("system.md")
         let probeTools = ToolRegistry.tier1Tools
-        let sessionProfile = """
+        let storedProfile = (try? CtrlStore().loadProfile())?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sessionProfile = storedProfile.isEmpty ? """
         User profile:
-        - Preferred terminal: Ghostty
-        - Primary repo: ~/projects/ctrl
-        - Inference server: infer (192.168.1.31:8080/v1) running sfnx with qwen4-35b-a3b
-        """
+        - Inference endpoint: \(baseURL.absoluteString)
+        - Model: \(modelID)
+        """ : storedProfile
         let sysMsg = ThreadSession(
             systemPrompt: systemPrompt,
             profileText: sessionProfile,
@@ -124,7 +192,7 @@ struct CtrlCLI {
         printTurn("Turn 1 (cold root)", r1)
 
         let turn2Messages: [ChatMessage] = turn1Messages + [
-            .assistant(content: r1.toolCalls.isEmpty ? r1.content : nil, toolCalls: r1.toolCalls),
+            .assistant(content: r1.toolCalls.isEmpty ? r1.content : nil, toolCalls: r1.toolCalls, thinkingBlocks: r1.thinkingBlocks),
             .userText("Open my preferred terminal."),
         ]
         let r2 = try await client.chat(messages: turn2Messages, tools: probeTools, options: opts)
@@ -238,16 +306,14 @@ struct CtrlCLI {
         let parsed = try ParsedCLIArgs.parse(
             args,
             booleanFlags: ["--dry-run", "--live", "--persist", "--no-ax", "--live-mic"],
-            valueFlags: ["--url", "--model"]
+            valueFlags: ["--url", "--protocol", "--model", "--api-key"]
         )
         var config = CtrlConfigStore().load()
-        if let rawURL = parsed.option("--url") {
-            guard let u = URL(string: rawURL) else { throw InferenceError.invalidURL(rawURL) }
-            config.serverBaseURL = u
+        try applyServerOptions(parsed, to: &config)
+        guard !config.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw InferenceError.missingModel
         }
-        if let model = parsed.option("--model") {
-            config.modelID = model
-        }
+        let auth = resolveCLIAPIKey(flagValue: parsed.option("--api-key"), server: config.serverBaseURL)
         let live = parsed.hasFlag("--live") && !parsed.hasFlag("--dry-run")
         let dryRun = !live
         let persist = live || parsed.hasFlag("--persist")
@@ -264,7 +330,7 @@ struct CtrlCLI {
         // Dry-run CLI invocations use an in-memory store unless --persist is passed,
         // so ad-hoc smoke tests never pollute the live Ctrl.app traces/history database.
         let store = try persist ? CtrlStore() : CtrlStore(path: ":memory:")
-        let client = SfnxClient(baseURL: config.serverBaseURL)
+        let client = makeInferenceClient(config: config, apiKey: auth.key)
         let env = LiveDesktopEnvironment(dryRun: dryRun)
         let skillStore = SkillStore()
         // Finding #9: Leave `watch` out of one-shot `ctrl ask --live` since the CLI exits after one turn
@@ -363,9 +429,16 @@ struct CtrlCLI {
             print(String(decoding: data, as: UTF8.self))
 
         case "replay":
-            let parsed = try ParsedCLIArgs.parse(subRest, booleanFlags: [], valueFlags: ["--url", "--model"])
-            guard let id = parsed.positionals.first else {
-                fputs("USAGE: ctrl trace replay <trace_id> [--url <base>] [--model <id>]\n", stderr)
+            // Options may come before or after the trace ID.
+            let idFirst = subRest.first.map { !$0.hasPrefix("-") } ?? false
+            let parsed = try ParsedCLIArgs.parse(
+                idFirst ? Array(subRest.dropFirst()) : Array(subRest),
+                booleanFlags: [], valueFlags: ["--url", "--protocol", "--model", "--api-key"]
+            )
+            let positionals = (idFirst ? [subRest[subRest.startIndex]] : []) + parsed.positionals
+            if positionals.count > 1 { throw CLIParseError.unexpectedArgument(positionals[1]) }
+            guard let id = positionals.first else {
+                fputs("USAGE: ctrl trace replay <trace_id> [--url <base>] [--protocol openai|anthropic] [--model <id>] [--api-key <key>]\n", stderr)
                 exit(2)
             }
             guard let orig = try store.loadTrace(id: id) else {
@@ -373,14 +446,14 @@ struct CtrlCLI {
                 exit(1)
             }
             var config = CtrlConfigStore().load()
-            if let rawURL = parsed.option("--url") {
-                guard let u = URL(string: rawURL) else { throw InferenceError.invalidURL(rawURL) }
-                config.serverBaseURL = u
+            try applyServerOptions(parsed, to: &config)
+            guard !config.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw InferenceError.missingModel
             }
-            if let model = parsed.option("--model") { config.modelID = model }
+            let auth = resolveCLIAPIKey(flagValue: parsed.option("--api-key"), server: config.serverBaseURL)
 
             let systemPrompt = try PromptLoader.load("system.md")
-            let client = SfnxClient(baseURL: config.serverBaseURL)
+            let client = makeInferenceClient(config: config, apiKey: auth.key)
             let env = LiveDesktopEnvironment(dryRun: true)
             let replayStore = try CtrlStore(path: ":memory:")
             let coord = try TurnCoordinator(
@@ -476,17 +549,15 @@ struct CtrlCLI {
     // MARK: - ctrl eval
 
     static func runEval(_ args: [String]) async throws {
-        let parsed = try ParsedCLIArgs.parse(args, booleanFlags: [], valueFlags: ["--url", "--model"])
+        let parsed = try ParsedCLIArgs.parse(args, booleanFlags: [], valueFlags: ["--url", "--protocol", "--model", "--api-key"])
         var config = CtrlConfigStore().load()
-        if let rawURL = parsed.option("--url") {
-            guard let u = URL(string: rawURL) else { throw InferenceError.invalidURL(rawURL) }
-            config.serverBaseURL = u
+        try applyServerOptions(parsed, to: &config)
+        guard !config.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw InferenceError.missingModel
         }
-        if let model = parsed.option("--model") {
-            config.modelID = model
-        }
+        let auth = resolveCLIAPIKey(flagValue: parsed.option("--api-key"), server: config.serverBaseURL)
         let systemPrompt = try PromptLoader.load("system.md")
-        let client = SfnxClient(baseURL: config.serverBaseURL)
+        let client = makeInferenceClient(config: config, apiKey: auth.key)
 
         let results: [EvalCaseResult]
         if let suitePath = parsed.positionals.first {

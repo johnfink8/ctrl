@@ -102,6 +102,8 @@ public struct ToolCall: Equatable, Sendable {
     /// Non-nil when the model emitted malformed JSON arguments; lets `TurnCoordinator` return
     /// a structured tool error so the model self-corrects on the next step instead of crashing the turn.
     public var parseError: String?
+    /// Provider data that must go back with the call. Gemini 3 rejects the next request without its thought signature.
+    public var extraContent: JSONValue?
 
     public init(id: String, name: String, rawArguments: String, arguments: ToolArguments, parseError: String? = nil) {
         self.id = id
@@ -144,10 +146,17 @@ public struct ToolCall: Equatable, Sendable {
     }
 }
 
+/// Signed reasoning block returned by Anthropic extended thinking and echoed back
+/// across multi-turn tool-use exchanges so thinking verification succeeds.
+public enum ThinkingBlock: Equatable, Sendable {
+    case thinking(text: String, signature: String)
+    case redacted(data: String)
+}
+
 public enum ChatMessage: Equatable, Sendable {
     case system(String)
     case user([ContentPart])
-    case assistant(content: String?, toolCalls: [ToolCall])
+    case assistant(content: String?, toolCalls: [ToolCall], thinkingBlocks: [ThinkingBlock] = [])
     case tool(callID: String, name: String, content: String)
 
     public static func userText(_ text: String) -> ChatMessage {
@@ -227,6 +236,7 @@ public struct TokenUsage: Equatable, Sendable, Codable {
 public struct ChatResponse: Equatable, Sendable {
     public var content: String
     public var reasoning: String
+    public var thinkingBlocks: [ThinkingBlock]
     public var toolCalls: [ToolCall]
     public var finishReason: String?
     public var usage: TokenUsage
@@ -236,6 +246,7 @@ public struct ChatResponse: Equatable, Sendable {
     public init(
         content: String,
         reasoning: String = "",
+        thinkingBlocks: [ThinkingBlock] = [],
         toolCalls: [ToolCall] = [],
         finishReason: String? = nil,
         usage: TokenUsage = TokenUsage(),
@@ -244,11 +255,50 @@ public struct ChatResponse: Equatable, Sendable {
     ) {
         self.content = content
         self.reasoning = reasoning
+        self.thinkingBlocks = thinkingBlocks
         self.toolCalls = toolCalls
         self.finishReason = finishReason
         self.usage = usage
         self.ttftMs = ttftMs
         self.totalMs = totalMs
+    }
+}
+
+/// Shared protocol for HTTP inference clients (`OpenAIClient`, `AnthropicClient`).
+public protocol InferenceClient: Sendable {
+    func listModels(timeoutSeconds: TimeInterval) async throws -> [ModelInfo]
+    func streamChat(
+        messages: [ChatMessage],
+        tools: [ToolDefinition],
+        options: ChatRequestOptions
+    ) -> AsyncThrowingStream<ChatStreamEvent, Error>
+    func chat(
+        messages: [ChatMessage],
+        tools: [ToolDefinition],
+        options: ChatRequestOptions
+    ) async throws -> ChatResponse
+}
+
+public extension InferenceClient {
+    func listModels() async throws -> [ModelInfo] {
+        try await listModels(timeoutSeconds: 10)
+    }
+
+    func chat(
+        messages: [ChatMessage],
+        tools: [ToolDefinition] = [],
+        options: ChatRequestOptions = ChatRequestOptions()
+    ) async throws -> ChatResponse {
+        var final: ChatResponse?
+        for try await event in streamChat(messages: messages, tools: tools, options: options) {
+            if case .completed(let resp) = event {
+                final = resp
+            }
+        }
+        guard let final else {
+            throw InferenceError.invalidResponse("stream ended without completion event")
+        }
+        return final
     }
 }
 
@@ -260,18 +310,22 @@ public enum ChatStreamEvent: Equatable, Sendable {
 
 public enum InferenceError: Error, LocalizedError, Equatable, CustomStringConvertible, Sendable {
     case invalidURL(String)
+    case missingModel
     case httpStatus(Int, String)
     case serverError(String)
     case truncatedStream(String)
     case invalidResponse(String)
     case invalidToolArguments(tool: String, raw: String, detail: String)
     case transport(String)
+    /// The model or its provider declined to answer. The reply is incomplete, including any tool calls in it.
+    case refused(String)
 
     public var errorDescription: String? { description }
 
     public var description: String {
         switch self {
         case .invalidURL(let s): return "invalid inference URL: \(s)"
+        case .missingModel: return "no model configured — select or enter a model ID in Settings → Server (or pass --model)"
         case .httpStatus(let code, let body): return "HTTP \(code): \(body.prefix(300))"
         case .serverError(let detail): return "inference engine error: \(detail)"
         case .truncatedStream(let detail): return "truncated inference stream: \(detail)"
@@ -279,6 +333,7 @@ public enum InferenceError: Error, LocalizedError, Equatable, CustomStringConver
         case .invalidToolArguments(let tool, let raw, let detail):
             return "invalid JSON arguments for tool '\(tool)' (\(detail)): \(raw.prefix(200))"
         case .transport(let detail): return "inference transport error: \(detail)"
+        case .refused(let reason): return "the model declined this request: \(reason)"
         }
     }
 }

@@ -15,10 +15,12 @@ public struct STTResult: Equatable, Sendable {
     }
 }
 
-public enum STTError: Error, CustomStringConvertible, Sendable {
+public enum STTError: Error, LocalizedError, CustomStringConvertible, Sendable {
     case unsupportedLocale(String)
     case assetUnavailable(String)
     case transcriptionFailed(String)
+
+    public var errorDescription: String? { description }
 
     public var description: String {
         switch self {
@@ -143,24 +145,30 @@ public final class AppleDictationSTT: STTProvider, Sendable {
     }
 }
 
-/// Optional LAN OpenAI-compatible `/v1/audio/transcriptions` STT backend (e.g. `sfnx`).
-public final class SfnxSTTClient: STTProvider, @unchecked Sendable {
+/// Backward-compatible alias for `OpenAISTTClient`.
+public typealias SfnxSTTClient = OpenAISTTClient
+
+/// Optional OpenAI-compatible `/v1/audio/transcriptions` STT backend (local/LAN or cloud).
+public final class OpenAISTTClient: STTProvider, @unchecked Sendable {
     public let baseURL: URL
+    public let apiKey: String?
     public let model: String
     public let timeoutSeconds: TimeInterval
     public let session: URLSession
-    public var name: String { "sfnx-stt(\(model))" }
+    public var name: String { "openai-stt(\(model))" }
 
     public init(
         baseURL: URL = Ctrl.defaultServerURL,
+        apiKey: String? = nil,
         model: String = "whisper-1",
         timeoutSeconds: TimeInterval = 15,
         sessionConfiguration: URLSessionConfiguration? = nil
     ) {
         self.baseURL = baseURL
+        self.apiKey = APIEndpointAuth.normalizedAPIKey(apiKey)
         self.model = model
         self.timeoutSeconds = timeoutSeconds
-        self.session = URLSession(configuration: sessionConfiguration ?? SfnxClient.makeLANConfiguration())
+        self.session = URLSession(configuration: sessionConfiguration ?? OpenAIClient.makeSessionConfiguration(for: baseURL))
     }
 
     public func transcribe(audioFileURL: URL, hotwords: [String] = []) async throws -> STTResult {
@@ -187,6 +195,9 @@ public final class SfnxSTTClient: STTProvider, @unchecked Sendable {
         var req = URLRequest(url: baseURL.appendingPathComponent("audio/transcriptions"), timeoutInterval: timeoutSeconds)
         req.httpMethod = "POST"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        if let apiKey {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
         req.httpBody = body
 
         let t0 = DispatchTime.now().uptimeNanoseconds

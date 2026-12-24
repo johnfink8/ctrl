@@ -47,7 +47,10 @@ let package = Package(
         .target(
             name: "CtrlCore",
             dependencies: [],
-            linkerSettings: [.linkedLibrary("sqlite3")]
+            linkerSettings: [
+                .linkedLibrary("sqlite3"),
+                .linkedFramework("Security"),
+            ]
         ),
         .target(
             name: "CtrlSystem",

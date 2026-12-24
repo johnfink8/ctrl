@@ -68,14 +68,59 @@ public struct ParsedCLIArgs: Equatable, Sendable {
     }
 }
 
+public extension CtrlConfig {
+    /// Points at another server. The protocol and thinking style follow a known provider; when they came with the
+    /// provider being left, they return to the defaults instead of being applied to a server they do not fit.
+    mutating func connect(to url: URL) {
+        let previous = APIProviderPreset.matching(serverBaseURL)
+        serverBaseURL = url
+        let next = APIProviderPreset.matching(url)
+        guard next != previous else { return }
+        if let next {
+            apiProtocol = next.apiProtocol
+            thinkingParameterStyle = next.thinkingParameterStyle
+        } else if let previous {
+            if apiProtocol == previous.apiProtocol { apiProtocol = .openAICompatible }
+            if thinkingParameterStyle == previous.thinkingParameterStyle { thinkingParameterStyle = .auto }
+        }
+    }
+
+    /// Applies the `--url`, `--protocol` and `--model` options shared by the commands that talk to a model.
+    mutating func apply(url rawURL: String?, apiProtocol chosen: APIProtocol?, model: String?) throws {
+        if let rawURL {
+            guard let url = URL(string: rawURL), APIEndpointAuth.origin(url) != nil else {
+                throw CLIParseError.invalidURL(rawURL)
+            }
+            connect(to: url)
+        }
+        if let chosen, chosen != apiProtocol {
+            if rawURL == nil {
+                guard serverBaseURL == Ctrl.defaultServerURL, let provider = APIProviderPreset.all.first(where: { $0.apiProtocol == chosen }) else {
+                    throw CLIParseError.protocolNeedsURL(chosen, saved: serverBaseURL)
+                }
+                serverBaseURL = provider.baseURL
+            }
+            apiProtocol = chosen
+        }
+        if let model { modelID = model }
+    }
+}
+
 public enum CLIParseError: Error, Equatable, CustomStringConvertible, Sendable {
     case missingValue(String)
     case unknownFlag(String)
+    case unexpectedArgument(String)
+    case invalidURL(String)
+    case protocolNeedsURL(APIProtocol, saved: URL)
 
     public var description: String {
         switch self {
         case .missingValue(let flag): return "Missing value for option '\(flag)'"
         case .unknownFlag(let flag): return "Unknown option '\(flag)'"
+        case .unexpectedArgument(let arg): return "Unexpected argument '\(arg)'"
+        case .invalidURL(let raw): return "'\(raw)' is not an http:// or https:// URL"
+        case .protocolNeedsURL(let proto, let saved):
+            return "--protocol \(proto.rawValue) needs --url: the saved server \(saved.absoluteString) uses another protocol"
         }
     }
 }

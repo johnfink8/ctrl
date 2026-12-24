@@ -14,7 +14,8 @@ public protocol InferenceBackend: Sendable {
     ) -> AsyncThrowingStream<ChatStreamEvent, Error>
 }
 
-extension SfnxClient: InferenceBackend {}
+extension OpenAIClient: InferenceBackend {}
+extension AnthropicClient: InferenceBackend {}
 
 public struct FrontmostAppInfo: Equatable, Sendable {
     public var name: String?
@@ -1841,7 +1842,11 @@ public actor TurnCoordinator {
             let retryPrompt = resp.finishReason == "length"
                 ? "Your previous compaction JSON was truncated at max_tokens. Return a tighter, shorter valid JSON object (keep thread_summary under 150 words and at most 3 episodic_entries, no tool calls)."
                 : "Do not call any tools during compaction. Return ONLY the single valid JSON reflection object."
-            reflectionMessages.append(.assistant(content: resp.toolCalls.isEmpty ? resp.content : nil, toolCalls: resp.toolCalls))
+            reflectionMessages.append(.assistant(
+                content: resp.toolCalls.isEmpty ? resp.content : nil,
+                toolCalls: resp.toolCalls,
+                thinkingBlocks: resp.thinkingBlocks
+            ))
             for tc in resp.toolCalls {
                 reflectionMessages.append(.tool(callID: tc.id, name: tc.name, content: "{\"ok\":false,\"error\":\"tools_disabled_during_compaction\"}"))
             }
@@ -2018,7 +2023,7 @@ public actor TurnCoordinator {
                 model: config.modelID,
                 enableThinking: warmThink,
                 maxTokens: warmThink ? 96 : 32,
-                timeoutSeconds: config.actionTimeoutSeconds
+                timeoutSeconds: requestTimeout()
             )
             let warmResp = try await collectStream(messages: seedMessages, options: warmOpts, onEvent: nil)
             try Task.checkCancellation()
@@ -2225,7 +2230,7 @@ public actor TurnCoordinator {
             model: config.modelID,
             enableThinking: warmThink,
             maxTokens: warmThink ? 96 : 32,
-            timeoutSeconds: config.actionTimeoutSeconds
+            timeoutSeconds: requestTimeout()
         )
         let resp = try await collectStream(messages: seedMessages, options: opts, onEvent: nil)
         let seedReply = (try? StructuredReply.parse(resp.content, ttsEnabled: config.ttsEnabled)) != nil
@@ -2565,6 +2570,13 @@ public actor TurnCoordinator {
         let activeShotsBeforeTurn = activeShotsByHash
         let loadedFingerprintsBeforeTurn = loadedSkillFingerprints
         let observedUntrustedBeforeTurn = threadObservedUntrustedContent
+        func rollBackThread() {
+            thread = threadBeforeTurn
+            userTurnsInThread = userTurnsBeforeTurn
+            activeShotsByHash = activeShotsBeforeTurn
+            loadedSkillFingerprints = loadedFingerprintsBeforeTurn
+            threadObservedUntrustedContent = observedUntrustedBeforeTurn
+        }
 
         // Apply deletion/stale-fingerprint state updates for this turn (rolled back if `.ignored`).
         for slug in deletedLoadedSlugs {
@@ -2649,7 +2661,7 @@ public actor TurnCoordinator {
                 model: config.modelID,
                 enableThinking: shouldThink,
                 maxTokens: shouldThink ? 4096 : 2048,
-                timeoutSeconds: (shouldThink || isVisionTurn) ? config.visionTimeoutSeconds : config.actionTimeoutSeconds
+                timeoutSeconds: requestTimeout(isSlow: shouldThink || isVisionTurn)
             )
             lastStepHadFailure = false
 
@@ -2672,6 +2684,8 @@ public actor TurnCoordinator {
                         ttft: firstTTFT, startNanos: tStart, error: cancelReason ?? "cancelled", hadNarration: hadPreToolNarration
                     )
                 }
+                // A model that declined goes on declining while the conversation still holds that request.
+                if case InferenceError.refused = error { rollBackThread() }
                 return finishTurn(
                     traceID: traceID, status: .failed, userText: userText, frontApp: initialFront?.name,
                     answer: finalAnswer, invocations: invocations, steps: step,
@@ -2693,7 +2707,7 @@ public actor TurnCoordinator {
             // #2: Detect truncated text replies (`finish_reason == "length"`) — retry once asking for a
             // concise valid JSON reply before failing loudly!
             if response.toolCalls.isEmpty && response.finishReason == "length" {
-                thread.appendAssistant(content: response.content, toolCalls: [])
+                thread.appendAssistant(content: response.content, toolCalls: [], thinkingBlocks: response.thinkingBlocks)
                 if lengthRetryCount == 0 && step < limits.maxSteps {
                     lengthRetryCount += 1
                     let schema = config.ttsEnabled ? "{\"speak\": \"...\", \"print\": \"...\"}" : "{\"print\": \"...\"}"
@@ -2716,7 +2730,7 @@ public actor TurnCoordinator {
             }
 
             // Append assistant message (automatically strips pre-tool narration before storing in Zone 2)
-            thread.appendAssistant(content: response.content, toolCalls: response.toolCalls)
+            thread.appendAssistant(content: response.content, toolCalls: response.toolCalls, thinkingBlocks: response.thinkingBlocks)
 
             // #19: Tool calls cut off at `finish_reason == "length"` — tell the model the call was too long
             // so it splits large text into smaller chunks instead of retrying the same oversized call as "Malformed JSON".
@@ -2746,11 +2760,7 @@ public actor TurnCoordinator {
                     // Ignored `live-mic` room audio (zero tools, empty speak & print):
                     // roll back Zone 2 to the pre-turn cached prefix and skip SQLite turns persistence.
                     if inputSource == .liveVoice && invocations.isEmpty && parsed.speak.isEmpty && parsed.print.isEmpty {
-                        self.thread = threadBeforeTurn
-                        self.userTurnsInThread = userTurnsBeforeTurn
-                        self.activeShotsByHash = activeShotsBeforeTurn
-                        self.loadedSkillFingerprints = loadedFingerprintsBeforeTurn
-                        self.threadObservedUntrustedContent = observedUntrustedBeforeTurn
+                        rollBackThread()
                         return finishTurn(
                             traceID: traceID, status: .ignored, userText: userText, frontApp: initialFront?.name,
                             answer: "", speakText: "", printText: "",
@@ -4282,7 +4292,7 @@ public actor TurnCoordinator {
                             excludedBundleIDs: config.excludedBundleIDs
                         )
                         loadedSkillFingerprints[doc.metadata.name] = doc.metadata.fingerprint
-                        let note = "Saved skill '\(doc.metadata.name)'. Zone 1 will refresh on the next thread."
+                        let note = "Saved skill '\(doc.metadata.name)'. It is live now: use skill(action=\"read\", name=\"\(doc.metadata.name)\") in this thread. Only the skills index in the system prompt waits for the next thread to refresh."
                         let out: [String: JSONValue] = [
                             "ok": .bool(true),
                             "status": .string("saved"),
@@ -4327,7 +4337,7 @@ public actor TurnCoordinator {
                             "ok": .bool(true),
                             "approved": .string(doc.metadata.name),
                             "path": .string(doc.metadata.filePath),
-                            "note": .string("Approved and saved skill '\(doc.metadata.name)'. Zone 1 will refresh on the next thread."),
+                            "note": .string("Approved and saved skill '\(doc.metadata.name)'. It is live now: use skill(action=\"read\", name=\"\(doc.metadata.name)\") in this thread. Only the skills index in the system prompt waits for the next thread to refresh."),
                         ]
                         return DispatchOutcome(ok: true, detail: "Approved skill '\(doc.metadata.name)'", json: encodeToolJSON(out))
                     } catch let err as SkillError {
@@ -4478,6 +4488,12 @@ public actor TurnCoordinator {
         case .keyChord(let combo):
             return await environment.keyChord(combo, repeatCount: 1)
         }
+    }
+
+    /// Claude 5 and later think on every request, so each one gets the longer limit.
+    private func requestTimeout(isSlow: Bool = false) -> TimeInterval {
+        let alwaysThinks = config.apiProtocol == .anthropic && AnthropicClient.thinksByDefault(model: config.modelID)
+        return isSlow || alwaysThinks ? config.visionTimeoutSeconds : config.actionTimeoutSeconds
     }
 
     private func collectStream(

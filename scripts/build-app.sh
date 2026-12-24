@@ -63,7 +63,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
         <true/>
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>ctrl connects to your local LAN inference server (infer) over HTTP.</string>
+    <string>ctrl connects to your local or LAN inference server over HTTP.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>ctrl uses your microphone for local on-device voice commands.</string>
     <key>NSAppleEventsUsageDescription</key>

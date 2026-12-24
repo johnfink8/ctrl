@@ -291,8 +291,8 @@ struct CtrlAgentTests {
         let msgs = await coord.thread.messages
         // Strictly alternating: user1, assistant1, user2, assistant2
         #expect(msgs.count == 4)
-        if case .user = msgs[0], case .assistant(let a1, _) = msgs[1],
-           case .user = msgs[2], case .assistant(let a2, _) = msgs[3] {
+        if case .user = msgs[0], case .assistant(let a1, _, _) = msgs[1],
+           case .user = msgs[2], case .assistant(let a2, _, _) = msgs[3] {
             #expect(a1 == "{\"speak\":\"\",\"print\":\"Reply 1\"}")
             #expect(a2 == "{\"speak\":\"\",\"print\":\"Reply 2\"}")
         } else {
@@ -389,7 +389,7 @@ struct CtrlAgentTests {
         #expect(reqs.count == 3)
         #expect(Array(reqs[1].prefix(reqs[0].count)) == reqs[0])
         #expect(Array(reqs[2].prefix(reqs[1].count)) == reqs[1])
-        if case .assistant(let storedContent, let storedCalls) = reqs[1][2] {
+        if case .assistant(let storedContent, let storedCalls, _) = reqs[1][2] {
             #expect(storedContent == nil)
             #expect(storedCalls.count == 1)
         } else {
@@ -572,6 +572,59 @@ struct CtrlAgentTests {
         #expect(!hasImage(session.messages[0]))
         #expect(!hasImage(session.messages[1]))
         #expect(hasImage(session.messages[2]))
+    }
+
+    @Test("Removing an old screenshot drops the signed thinking after it, which Claude would reject")
+    func compactionDropsLaterThinking() {
+        func thinking(_ session: ThreadSession) -> [[ThinkingBlock]] {
+            session.messages.compactMap { if case .assistant(_, _, let blocks) = $0 { blocks } else { nil } }
+        }
+        let img = Data([0xFF, 0xD8, 0x01, 0xFF, 0xD9])
+        let signed = ["a", "b", "c"].map { ThinkingBlock.thinking(text: "", signature: $0) }
+        var session = ThreadSession(systemPrompt: "System.")
+        session.appendAssistant(content: "one", toolCalls: [], thinkingBlocks: [signed[0]])
+        session.appendVisionObservation(shotID: "s1", jpeg: img, caption: "[Shot s1]")
+        session.appendAssistant(content: "two", toolCalls: [], thinkingBlocks: [signed[1]])
+        session.appendVisionObservation(shotID: "s2", jpeg: img, caption: "[Shot s2]")
+        session.appendAssistant(content: "three", toolCalls: [], thinkingBlocks: [signed[2]])
+
+        #expect(session.compactOldScreenshots(keepRecent: 2).isEmpty)
+        #expect(thinking(session) == signed.map { [$0] })
+        #expect(session.compactOldScreenshots(keepRecent: 1) == ["s1"])
+        #expect(thinking(session) == [[signed[0]], [], []])
+    }
+
+    @Test("A declined request fails with the reason and leaves the conversation as it was")
+    func refusalRollsBack() async throws {
+        struct RefusingBackend: InferenceBackend {
+            func streamChat(
+                messages: [ChatMessage], tools: [ToolDefinition], options: ChatRequestOptions
+            ) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+                AsyncThrowingStream { $0.finish(throwing: InferenceError.refused("Not allowed.")) }
+            }
+        }
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Notes", bundleID: "com.apple.Notes", elements: []))
+        let coord = try TurnCoordinator(inference: RefusingBackend(), environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        let before = await coord.thread.messages
+        let res = await coord.runTurn(userText: "Do it", captureAX: false)
+        #expect(res.status == .failed)
+        #expect(res.error == "the model declined this request: Not allowed.")
+        #expect(await coord.thread.messages == before)
+    }
+
+    @Test("A model that always thinks gets the longer time limit", arguments: [
+        (APIProtocol.anthropic, "claude-opus-5-6", true), (.anthropic, "claude-opus-4-8", false), (.openAICompatible, "claude-opus-5-6", false),
+    ])
+    func alwaysThinkingTimeout(apiProtocol: APIProtocol, model: String, isLong: Bool) async throws {
+        var config = CtrlConfig()
+        config.apiProtocol = apiProtocol
+        config.modelID = model
+        config.thinkingMode = .off
+        let mock = ScriptedInferenceBackend([])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Notes", bundleID: "com.apple.Notes", elements: []))
+        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), config: config, systemPrompt: "System.")
+        _ = await coord.runTurn(userText: "Hi", captureAX: false)
+        #expect(mock.recordedOptions.first?.timeoutSeconds == (isLong ? config.visionTimeoutSeconds : config.actionTimeoutSeconds))
     }
 
     @Test("Phase 3: look_at_screen reuses unchanged frame hashes and attaches new JPEGs after tool batch")

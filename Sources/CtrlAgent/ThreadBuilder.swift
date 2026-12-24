@@ -232,6 +232,7 @@ public struct ThreadSession: Sendable {
         attachedShots = Array(attachedShots.dropFirst(toCompactCount))
 
         var compactedIDs: [String] = []
+        var firstChanged: Int?
         for entry in toCompact {
             compactedIDs.append(entry.shotID)
             guard entry.messageIndex < messages.count,
@@ -245,6 +246,16 @@ public struct ThreadSession: Sendable {
                 }
             }
             messages[entry.messageIndex] = .user(replaced)
+            firstChanged = min(firstChanged ?? entry.messageIndex, entry.messageIndex)
+        }
+
+        // Claude rejects signed thinking once anything before it has changed.
+        if let firstChanged {
+            for index in messages.indices where index > firstChanged {
+                if case .assistant(let content, let toolCalls, let thinking) = messages[index], !thinking.isEmpty {
+                    messages[index] = .assistant(content: content, toolCalls: toolCalls)
+                }
+            }
         }
         return compactedIDs
     }
@@ -358,9 +369,13 @@ public struct ThreadSession: Sendable {
 
     /// Strips pre-tool narration (`content: nil`) before appending tool-call assistant messages to Zone 2.
     @discardableResult
-    public mutating func appendAssistant(content: String?, toolCalls: [ToolCall]) -> ChatMessage {
+    public mutating func appendAssistant(
+        content: String?,
+        toolCalls: [ToolCall],
+        thinkingBlocks: [ThinkingBlock] = []
+    ) -> ChatMessage {
         let sanitizedContent: String? = toolCalls.isEmpty ? content : nil
-        let msg = ChatMessage.assistant(content: sanitizedContent, toolCalls: toolCalls)
+        let msg = ChatMessage.assistant(content: sanitizedContent, toolCalls: toolCalls, thinkingBlocks: thinkingBlocks)
         messages.append(msg)
         return msg
     }

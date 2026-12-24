@@ -91,6 +91,9 @@ public final class SpeechSpeaker: NSObject {
         return 0
     }
 
+    /// Optional resolver returning the Bearer API key for `.openAICompatible` `/v1/audio/speech` requests.
+    public var resolveOpenAITTSAPIKey: ((CtrlConfig) -> String?)?
+
     private let synthesizer = AVSpeechSynthesizer()
     private var audioPlayer: AVAudioPlayer?
     private var playingIntegrated: Bool = false
@@ -111,6 +114,12 @@ public final class SpeechSpeaker: NSObject {
     private let lanSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
+        cfg.timeoutIntervalForRequest = 20
+        return URLSession(configuration: cfg)
+    }()
+
+    private let remoteSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
         return URLSession(configuration: cfg)
     }()
@@ -573,11 +582,14 @@ public final class SpeechSpeaker: NSObject {
     }
 
     private func fetchOpenAITTS(text: String, config: CtrlConfig) async -> SynthOutcome {
-        let baseURL = config.ttsServerURL ?? config.serverBaseURL
+        guard let baseURL = config.ttsBaseURL else { return .failed(CtrlConfig.missingSpeechServer) }
         let endpoint = baseURL.appendingPathComponent("audio/speech")
         var req = URLRequest(url: endpoint, timeoutInterval: 20)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let apiKey = APIEndpointAuth.normalizedAPIKey(resolveOpenAITTSAPIKey?(config)) {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
         let payload: [String: Any] = [
             "model": config.ttsServerModel,
             "voice": config.ttsServerVoice,
@@ -585,9 +597,10 @@ public final class SpeechSpeaker: NSObject {
             "speed": min(max(config.ttsRate, 0.5), 2.0),
             "response_format": "wav",
         ]
+        let session = APIEndpointAuth.isLocalOrLANHost(baseURL) ? lanSession : remoteSession
         do {
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-            let (data, resp) = try await lanSession.data(for: req)
+            let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
                 return .failed("Server TTS HTTP \(code) at \(endpoint.absoluteString)")

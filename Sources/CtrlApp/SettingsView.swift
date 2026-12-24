@@ -69,39 +69,112 @@ private struct ServerSettingsPane: View {
     let controller: AppController
     @State private var urlDraft: String = ""
     @State private var urlValidationError: String?
+    @State private var apiKeyDraft: String = ""
+    @State private var modelDraft: String = ""
+    @State private var sttURLDraft: String = ""
+    @State private var sttURLValidationError: String?
+    @State private var sttAPIKeyDraft: String = ""
     @State private var sttModelDraft: String = ""
 
-    private func commitServerURL() {
-        let trimmed = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let u = URL(string: trimmed), (u.scheme == "http" || u.scheme == "https"), u.host != nil else {
+    private func commitServerConnection() {
+        let trimmedURL = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let u = URL(string: trimmedURL), (u.scheme == "http" || u.scheme == "https"), u.host != nil else {
             urlValidationError = "Enter a valid http:// or https:// URL"
             return
         }
         urlValidationError = nil
-        if u != controller.config.serverBaseURL {
-            controller.applyConfig { $0.serverBaseURL = u }
-        } else {
-            Task { await controller.discoverAndWarmUp() }
+
+        let trimmedKey = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok = controller.updateServerConnection(
+            url: u,
+            modelID: modelDraft,
+            newAPIKey: trimmedKey.isEmpty ? nil : trimmedKey
+        )
+        if ok && !trimmedKey.isEmpty {
+            apiKeyDraft = ""
+        }
+    }
+
+    private func commitModelDraft() {
+        let clean = modelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean != controller.config.modelID {
+            controller.applyConfig { $0.modelID = clean }
+        }
+    }
+
+    private var statusDotColor: Color {
+        switch controller.serverConnectionState {
+        case .ready: return .green
+        case .connecting: return .secondary
+        case .warning: return .orange
+        case .error: return .red
+        }
+    }
+
+    @discardableResult
+    private func commitSTTServerURL() -> Bool {
+        let trimmed = sttURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = URL(string: trimmed)
+        guard trimmed.isEmpty || url.flatMap(APIEndpointAuth.origin) != nil else {
+            sttURLValidationError = "Enter a valid http:// or https:// URL, or leave blank to reuse the inference server"
+            return false
+        }
+        sttURLValidationError = nil
+        controller.applyConfig { $0.sttServerURL = trimmed.isEmpty ? nil : url }
+        return true
+    }
+
+    /// Applies the URL first, so the key is saved for the server on screen.
+    private func saveSTTAPIKey() {
+        let clean = sttAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty, commitSTTServerURL(), controller.setAPIKey(clean, for: .sttAPIKey) {
+            sttAPIKeyDraft = ""
         }
     }
 
     var body: some View {
         Form {
-            Section("Inference Server (OpenAI-Compatible)") {
-                HStack {
-                    TextField("Base URL", text: $urlDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { commitServerURL() }
-                    Button {
-                        commitServerURL()
-                    } label: {
-                        if controller.isDiscoveringModels {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Text("Connect")
-                        }
+            Section("Inference API") {
+                Picker("Protocol", selection: Binding(
+                    get: { controller.config.apiProtocol },
+                    set: { proto in controller.applyConfig { $0.apiProtocol = proto } }
+                )) {
+                    ForEach(APIProtocol.allCases, id: \.self) { proto in
+                        Text(proto.displayName).tag(proto)
                     }
-                    .disabled(controller.isDiscoveringModels)
+                }
+
+                LabeledContent("Base URL") {
+                    HStack(spacing: 8) {
+                        TextField("", text: $urlDraft, prompt: Text("http://localhost:8080/v1"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { commitServerConnection() }
+                        Menu("Presets") {
+                            ForEach(APIProviderPreset.all) { preset in
+                                Button(preset.name) {
+                                    urlDraft = preset.baseURL.absoluteString
+                                    urlValidationError = nil
+                                    controller.applyProviderPreset(preset)
+                                }
+                            }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        Button {
+                            commitServerConnection()
+                        } label: {
+                            ZStack {
+                                Text("Connect")
+                                    .opacity(controller.isDiscoveringModels ? 0 : 1)
+                                if controller.isDiscoveringModels {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(controller.isDiscoveringModels)
+                    }
                 }
                 if let urlValidationError {
                     Text(urlValidationError)
@@ -109,26 +182,75 @@ private struct ServerSettingsPane: View {
                         .foregroundStyle(.red)
                 }
 
-                LabeledContent("Status") {
-                    HStack(alignment: .top, spacing: 6) {
-                        Circle()
-                            .fill(controller.isServerReachable ? Color.green : Color.orange)
-                            .frame(width: 8, height: 8)
-                            .padding(.top, 4)
-                        Text(controller.serverStatusText)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.trailing)
-                            .fixedSize(horizontal: false, vertical: true)
+                LabeledContent("API Key") {
+                    HStack(spacing: 8) {
+                        SecureField(
+                            "",
+                            text: $apiKeyDraft,
+                            prompt: Text(
+                                controller.hasInferenceAPIKey
+                                    ? "Saved for this server (type to replace)"
+                                    : "Optional — saved in Keychain for this server"
+                            )
+                        )
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { commitServerConnection() }
+                        Button("Save") { commitServerConnection() }
+                            .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("Clear", role: .destructive) {
+                            apiKeyDraft = ""
+                            _ = controller.setAPIKey(nil, for: .inferenceAPIKey)
+                        }
+                        .disabled(!controller.hasInferenceAPIKey)
                     }
                 }
+                if let err = controller.secretStoreError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
 
-                Picker("Chat / Vision Model", selection: Binding(
-                    get: { controller.config.modelID },
-                    set: { id in controller.applyConfig { $0.modelID = id } }
-                )) {
-                    let ids = Set([controller.config.modelID] + controller.discoveredModels.map(\.id)).sorted()
-                    ForEach(ids, id: \.self) { id in
-                        Text(id).tag(id)
+                LabeledContent("Status") {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 8, height: 8)
+                        Text(controller.serverStatusText)
+                            .foregroundStyle(controller.serverConnectionState == .error ? .red : .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .help(controller.serverStatusText)
+                }
+
+                LabeledContent("Model") {
+                    HStack(spacing: 8) {
+                        TextField(
+                            "",
+                            text: $modelDraft,
+                            prompt: Text(
+                                controller.config.apiProtocol == .anthropic
+                                    ? "claude-sonnet-4-6"
+                                    : "gpt-6-luna, qwen3-32b"
+                            )
+                        )
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { commitModelDraft() }
+                        Menu("Models") {
+                            ForEach(controller.discoveredModels.map(\.id).sorted(), id: \.self) { id in
+                                Button(id) {
+                                    modelDraft = id
+                                    controller.applyConfig { $0.modelID = id }
+                                }
+                            }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .disabled(controller.discoveredModels.isEmpty)
+                        Button("Apply") { commitModelDraft() }
+                            .disabled(modelDraft.trimmingCharacters(in: .whitespacesAndNewlines) == controller.config.modelID)
                     }
                 }
 
@@ -139,6 +261,26 @@ private struct ServerSettingsPane: View {
                     Text("Always On (Recommended)").tag(ThinkingMode.on)
                     Text("Escalate on complex / stuck").tag(ThinkingMode.escalate)
                     Text("Off (Fastest)").tag(ThinkingMode.off)
+                }
+
+                if controller.config.apiProtocol == .openAICompatible {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("Thinking Parameter", selection: Binding(
+                            get: { controller.config.thinkingParameterStyle },
+                            set: { style in controller.applyConfig { $0.thinkingParameterStyle = style } }
+                        )) {
+                            ForEach(ThinkingParameterStyle.allCases, id: \.self) { style in
+                                Text(style.displayName).tag(style)
+                            }
+                        }
+                        Text("Controls whether chat_template_kwargs.enable_thinking is sent. Auto enables it for local/LAN servers and omits it for cloud APIs.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Uses native Anthropic Messages API with extended thinking and ephemeral prompt caching.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Picker("Visual Coordinates", selection: Binding(
@@ -184,12 +326,52 @@ private struct ServerSettingsPane: View {
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    TextField("Server STT Model", text: $sttModelDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: sttModelDraft) { _, next in
-                            let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !clean.isEmpty { controller.applyConfig { $0.sttModelID = clean } }
+                    LabeledContent("STT Base URL") {
+                        HStack(spacing: 8) {
+                            TextField("", text: $sttURLDraft, prompt: Text(controller.config.sttBaseURL == nil ? "Required with Anthropic" : "Blank = reuse inference server"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { commitSTTServerURL() }
+                            Button("Apply") { commitSTTServerURL() }
                         }
+                    }
+                    if let sttURLValidationError {
+                        Text(sttURLValidationError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    LabeledContent("STT API Key") {
+                        HStack(spacing: 8) {
+                            SecureField(
+                                "",
+                                text: $sttAPIKeyDraft,
+                                prompt: Text(
+                                    controller.hasSTTAPIKey
+                                        ? "Saved for this server (type to replace)"
+                                        : "Blank = reuse inference key on same server"
+                                )
+                            )
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { saveSTTAPIKey() }
+                            Button("Save") { saveSTTAPIKey() }
+                            .disabled(sttAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("Clear", role: .destructive) {
+                                sttAPIKeyDraft = ""
+                                _ = controller.setAPIKey(nil, for: .sttAPIKey)
+                            }
+                            .disabled(!controller.hasSTTAPIKey)
+                        }
+                    }
+                    LabeledContent("STT Model") {
+                        TextField("", text: $sttModelDraft, prompt: Text("whisper-1"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: sttModelDraft) { _, next in
+                                let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !clean.isEmpty { controller.applyConfig { $0.sttModelID = clean } }
+                            }
+                    }
                 }
             }
 
@@ -217,7 +399,20 @@ private struct ServerSettingsPane: View {
         .formStyle(.grouped)
         .onAppear {
             urlDraft = controller.config.serverBaseURL.absoluteString
+            modelDraft = controller.config.modelID
+            sttURLDraft = controller.config.sttServerURL?.absoluteString ?? ""
             sttModelDraft = controller.config.sttModelID
+        }
+        .onChange(of: controller.config.modelID) { _, next in
+            if modelDraft != next {
+                modelDraft = next
+            }
+        }
+        .onChange(of: controller.config.serverBaseURL) { _, next in
+            let nextStr = next.absoluteString
+            if urlDraft != nextStr {
+                urlDraft = nextStr
+            }
         }
     }
 }
@@ -229,6 +424,8 @@ private struct InteractionSettingsPane: View {
     @State private var customPTTDraft = ""
     @State private var commandBarDraft = ""
     @State private var ttsURLDraft = ""
+    @State private var ttsURLValidationError: String?
+    @State private var ttsAPIKeyDraft = ""
     @State private var ttsModelDraft = ""
     @State private var ttsVoiceDraft = ""
     @State private var shortcutError: String?
@@ -481,26 +678,66 @@ private struct InteractionSettingsPane: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        HStack {
-                            TextField("TTS Server Base URL (blank = inference server)", text: $ttsURLDraft)
-                                .textFieldStyle(.roundedBorder)
-                                .onSubmit { commitTTSServerURL() }
-                            Button("Apply") { commitTTSServerURL() }
-                            Button("Test") { controller.testTTSVoice() }
+                        LabeledContent("TTS Base URL") {
+                            HStack(spacing: 8) {
+                                TextField("", text: $ttsURLDraft, prompt: Text(controller.config.ttsBaseURL == nil ? "Required with Anthropic" : "Blank = reuse inference server"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .onSubmit { commitTTSServerURL() }
+                                Button("Apply") { commitTTSServerURL() }
+                                Button("Test") { controller.testTTSVoice() }
+                            }
                         }
-                        HStack {
-                            TextField("Model (e.g. kokoro)", text: $ttsModelDraft)
+                        if let ttsURLValidationError {
+                            Text(ttsURLValidationError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                        LabeledContent("TTS API Key") {
+                            HStack(spacing: 8) {
+                                SecureField(
+                                    "",
+                                    text: $ttsAPIKeyDraft,
+                                    prompt: Text(
+                                        controller.hasTTSAPIKey
+                                            ? "Saved for this server (type to replace)"
+                                            : "Blank = reuse inference key on same server"
+                                    )
+                                )
+                                .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
-                                .onChange(of: ttsModelDraft) { _, next in
-                                    let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !clean.isEmpty { controller.applyConfig { $0.ttsServerModel = clean } }
+                                .onSubmit { saveTTSAPIKey() }
+                                Button("Save") { saveTTSAPIKey() }
+                                .disabled(ttsAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                Button("Clear", role: .destructive) {
+                                    ttsAPIKeyDraft = ""
+                                    _ = controller.setAPIKey(nil, for: .ttsAPIKey)
                                 }
-                            TextField("Voice (e.g. af_heart)", text: $ttsVoiceDraft)
-                                .textFieldStyle(.roundedBorder)
-                                .onChange(of: ttsVoiceDraft) { _, next in
-                                    let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !clean.isEmpty { controller.applyConfig { $0.ttsServerVoice = clean } }
-                                }
+                                .disabled(!controller.hasTTSAPIKey)
+                            }
+                        }
+                        if let err = controller.secretStoreError {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                        LabeledContent("Model & Voice") {
+                            HStack(spacing: 8) {
+                                TextField("", text: $ttsModelDraft, prompt: Text("kokoro"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .onChange(of: ttsModelDraft) { _, next in
+                                        let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        if !clean.isEmpty { controller.applyConfig { $0.ttsServerModel = clean } }
+                                    }
+                                TextField("", text: $ttsVoiceDraft, prompt: Text("af_heart"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .onChange(of: ttsVoiceDraft) { _, next in
+                                        let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        if !clean.isEmpty { controller.applyConfig { $0.ttsServerVoice = clean } }
+                                    }
+                            }
                         }
                     }
 
@@ -544,14 +781,24 @@ private struct InteractionSettingsPane: View {
         }
     }
 
-    private func commitTTSServerURL() {
+    @discardableResult
+    private func commitTTSServerURL() -> Bool {
         let trimmed = ttsURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            controller.applyConfig { $0.ttsServerURL = nil }
-            return
+        let url = URL(string: trimmed)
+        guard trimmed.isEmpty || url.flatMap(APIEndpointAuth.origin) != nil else {
+            ttsURLValidationError = "Enter a valid http:// or https:// URL, or leave blank to reuse the inference server"
+            return false
         }
-        if let u = URL(string: trimmed), (u.scheme == "http" || u.scheme == "https"), u.host != nil {
-            controller.applyConfig { $0.ttsServerURL = u }
+        ttsURLValidationError = nil
+        controller.applyConfig { $0.ttsServerURL = trimmed.isEmpty ? nil : url }
+        return true
+    }
+
+    /// Applies the URL first, so the key is saved for the server on screen.
+    private func saveTTSAPIKey() {
+        let clean = ttsAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty, commitTTSServerURL(), controller.setAPIKey(clean, for: .ttsAPIKey) {
+            ttsAPIKeyDraft = ""
         }
     }
 }

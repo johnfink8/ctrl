@@ -15,6 +15,13 @@ public enum HUDState: Equatable {
     case error(String)
 }
 
+public enum ServerConnectionState: Equatable {
+    case connecting
+    case ready
+    case warning
+    case error
+}
+
 /// Central `@MainActor` controller for `Ctrl.app`.
 /// Owns Settings (`CtrlConfigStore`), SQLite (`CtrlStore`), `TurnCoordinator`, `GlobalInputMonitor`,
 /// Push-to-Talk (`⌃ Control` default), Hands-Free Live VAD (`LocalEOSDetector`), and all HUD panels.
@@ -25,8 +32,13 @@ final class AppController {
     var config: CtrlConfig
     var discoveredModels: [ModelInfo] = []
     var serverStatusText: String = "Connecting…"
-    var isServerReachable: Bool = false
+    var serverConnectionState: ServerConnectionState = .connecting
+    var isServerReachable: Bool { serverConnectionState == .ready }
     var isDiscoveringModels: Bool = false
+    var hasInferenceAPIKey: Bool = false
+    var hasSTTAPIKey: Bool = false
+    var hasTTSAPIKey: Bool = false
+    var secretStoreError: String?
 
     // Live UI & voice state
     var hudState: HUDState = .idle
@@ -102,10 +114,15 @@ final class AppController {
 
     // Backing services
     let configStore = CtrlConfigStore()
+    let secretStore: SecretStore
     let skillStore = SkillStore()
     let watchManager: WatchManager
     let replyLog = ReplyLogWriter()
     let speaker = SpeechSpeaker()
+    /// Why there is no agent, so a reachable server is not reported as ready to use.
+    private var agentInitError: String?
+    /// Identifies the latest server check. An older one still waiting for its server must not report its result.
+    private var serverCheck: UInt64 = 0
     private(set) var store: CtrlStore?
     private var coordinator: TurnCoordinator?
     private let inputMonitor: GlobalInputMonitor
@@ -124,7 +141,7 @@ final class AppController {
     private let idleCompactionDelaySeconds: Double = 180
     private var voiceGeneration: UInt64 = 0
     private var hudGeneration: UInt64 = 0
-    private var sfnxPCMBuffer = Data()
+    private var remoteSTTPCMBuffer = Data()
     private var preRoll = AudioPreRollBuffer(maxChunks: 20)
     private var eosDetector: LocalEOSDetector
     private var bargeInDetector = BargeInDetector()
@@ -145,7 +162,8 @@ final class AppController {
     var onStatusGlyphAccentChanged: ((Bool) -> Void)?
     var onOpenSettings: (() -> Void)?
 
-    init() {
+    init(secretStore: SecretStore = KeychainSecretStore()) {
+        self.secretStore = CachingSecretStore(secretStore)
         let initialConfig = configStore.load()
         self.config = initialConfig
         self.inventory = SystemInventory.capture()
@@ -167,7 +185,9 @@ final class AppController {
             openedStore = db
             self.store = db
         } catch {
+            self.serverConnectionState = .error
             self.serverStatusText = "DB error: \(error)"
+            self.agentInitError = "DB error: \(error)"
             CtrlLogger.shared.error("app", "Failed to open CtrlStore: \(error)")
         }
         self.watchManager = WatchManager(store: openedStore)
@@ -203,10 +223,15 @@ final class AppController {
             reloadMemorySnapshots()
         }
 
+        refreshSavedKeys()
         refreshPermissionsAndDevices()
         rebuildCoordinator()
         reloadMemorySnapshots()
         wireInputMonitor()
+        speaker.resolveOpenAITTSAPIKey = { [weak self] cfg in
+            guard let server = cfg.ttsBaseURL else { return nil }
+            return self?.savedKey { try $0.speechKey(.ttsAPIKey, for: server) }
+        }
         speaker.onSpeakingStateChanged = { [weak self] speaking in
             guard let self else { return }
             self.onStatusGlyphAccentChanged?(self.isTurnRunning || self.isLiveListening || speaking)
@@ -327,8 +352,12 @@ final class AppController {
 
     /// Saves updated settings immediately and live-applies them without restarting `Ctrl.app`.
     func applyConfig(_ mutate: (inout CtrlConfig) -> Void) {
+        let oldProtocol = config.apiProtocol
         let oldURL = config.serverBaseURL
         let oldModel = config.modelID
+        let oldThinkingParamStyle = config.thinkingParameterStyle
+        let oldSTTURL = config.sttServerURL
+        let oldTTSURL = config.ttsServerURL
         let oldLive = config.liveVADEnabled
         let oldMicUID = config.microphoneDeviceUID
         let oldMicID = config.microphoneDeviceID
@@ -341,6 +370,10 @@ final class AppController {
             try configStore.save(config)
         } catch {
             CtrlLogger.shared.error("app", "Failed to save config: \(error)")
+        }
+
+        if oldURL != config.serverBaseURL || oldSTTURL != config.sttServerURL || oldTTSURL != config.ttsServerURL {
+            refreshSavedKeys()
         }
 
         // M12: Changing PTT trigger mid-hold cancels active PTT capture so the mic is never stranded.
@@ -391,13 +424,16 @@ final class AppController {
             }
         }
 
-        if oldURL != config.serverBaseURL {
+        if oldProtocol != config.apiProtocol || oldURL != config.serverBaseURL || oldThinkingParamStyle != config.thinkingParameterStyle {
+            if oldProtocol != config.apiProtocol || oldURL != config.serverBaseURL {
+                discoveredModels = []
+            }
             // #7: Cancel any active/queued turns on the old coordinator before swapping it out
             // so Esc Esc and Stop never lose control of an orphaned turn.
             let previousCoordinator = coordinator
             rebuildCoordinator()
             Task {
-                await previousCoordinator?.cancelAllTurns(reason: "server URL changed")
+                await previousCoordinator?.cancelAllTurns(reason: "server connection changed")
                 await discoverAndWarmUp()
             }
         } else if let coord = coordinator {
@@ -446,57 +482,254 @@ final class AppController {
         }
     }
 
-    // MARK: - Server Discovery & Real-Root Pre-Warm
+    // MARK: - API Key Management (Keychain)
 
-    func discoverAndWarmUp() async {
-        isDiscoveringModels = true
-        defer { isDiscoveringModels = false }
-        serverStatusText = "Probing \(config.serverBaseURL.host() ?? "infer")…"
-        let client = SfnxClient(baseURL: config.serverBaseURL)
-        do {
-            let models = try await client.listModels(timeoutSeconds: 6)
-            discoveredModels = models
-            isServerReachable = true
-            // M5: Never silently swap the user's configured model; report a clear status warning if missing.
-            if !models.isEmpty && !models.contains(where: { $0.id == config.modelID }) {
-                let avail = models.map(\.id).prefix(3).joined(separator: ", ")
-                serverStatusText = "Model '\(config.modelID)' not found on server (available: \(avail))"
-                CtrlLogger.shared.warn("app", serverStatusText)
-                return
-            }
-            if let coord = coordinator {
-                let warm = try await coord.warmUpThread()
-                let ttft = warm.ttftMs.map { String(format: "%.0fms", $0) } ?? "ready"
-                serverStatusText = "\(config.modelID) • Ready (warmed \(ttft))"
-                CtrlLogger.shared.info("app", "Connected to \(config.serverBaseURL.absoluteString): \(config.modelID) warmed in \(ttft)")
-            } else {
-                serverStatusText = "\(config.modelID) • Ready"
-            }
-        } catch {
-            isServerReachable = false
-            let msg = "\(error)"
-            if msg.localizedCaseInsensitiveContains("offline") || msg.localizedCaseInsensitiveContains("not permitted") {
-                serverStatusText = "Local Network blocked or offline (check System Settings > Privacy & Security > Local Network)"
-            } else {
-                serverStatusText = "Unreachable: \(msg)"
-            }
-            CtrlLogger.shared.warn("app", "Server probe failed: \(msg)")
+    private func server(for key: SecretKey) -> URL? {
+        switch key {
+        case .inferenceAPIKey: return config.serverBaseURL
+        case .sttAPIKey: return config.sttBaseURL
+        case .ttsAPIKey: return config.ttsBaseURL
         }
     }
+
+    private func hasSavedKey(_ key: SecretKey) -> Bool {
+        guard let server = server(for: key) else { return false }
+        return savedKey { try $0.read(key, for: server) } != nil
+    }
+
+    /// Reads a saved key, showing a Keychain failure in Settings.
+    private func savedKey(_ read: (SecretStore) throws -> String?) -> String? {
+        do {
+            return try read(secretStore)
+        } catch {
+            secretStoreError = error.localizedDescription
+            CtrlLogger.shared.error("auth", "Failed to read API key: \(error)")
+            return nil
+        }
+    }
+
+    /// Updates which keys Settings shows as saved for the servers now selected.
+    private func refreshSavedKeys() {
+        secretStoreError = nil
+        hasInferenceAPIKey = hasSavedKey(.inferenceAPIKey)
+        hasSTTAPIKey = hasSavedKey(.sttAPIKey)
+        hasTTSAPIKey = hasSavedKey(.ttsAPIKey)
+    }
+
+    /// Saves or clears a key for the server it is currently used with.
+    @discardableResult
+    func setAPIKey(_ value: String?, for key: SecretKey) -> Bool {
+        guard let server = server(for: key) else {
+            secretStoreError = CtrlConfig.missingSpeechServer
+            return false
+        }
+        guard writeKey(value, key, for: server) else { return false }
+        refreshSavedKeys()
+        if key == .inferenceAPIKey { reconnect(reason: "API key changed") }
+        return true
+    }
+
+    private func writeKey(_ value: String?, _ key: SecretKey, for server: URL) -> Bool {
+        do {
+            try secretStore.write(value, key, for: server)
+            return true
+        } catch {
+            secretStoreError = error.localizedDescription
+            CtrlLogger.shared.error("auth", "Failed to write \(key.rawValue) to Keychain: \(error)")
+            return false
+        }
+    }
+
+    /// Replaces the agent so its next request uses the current server, protocol and key, then checks the server.
+    private func reconnect(reason: String) {
+        let previousCoordinator = coordinator
+        rebuildCoordinator()
+        Task {
+            await previousCoordinator?.cancelAllTurns(reason: reason)
+            await discoverAndWarmUp()
+        }
+    }
+
+    private func saveConfig() {
+        do {
+            try configStore.save(config)
+        } catch {
+            CtrlLogger.shared.error("app", "Failed to save config: \(error)")
+        }
+    }
+
+    func applyProviderPreset(_ preset: APIProviderPreset) {
+        applyConfig {
+            $0.apiProtocol = preset.apiProtocol
+            $0.serverBaseURL = preset.baseURL
+            $0.thinkingParameterStyle = preset.thinkingParameterStyle
+        }
+    }
+
+    private func makeInferenceClient() -> any InferenceClient & InferenceBackend {
+        let apiKey = savedKey { try $0.read(.inferenceAPIKey, for: config.serverBaseURL) }
+        switch config.apiProtocol {
+        case .openAICompatible:
+            return OpenAIClient(
+                baseURL: config.serverBaseURL,
+                apiKey: apiKey,
+                thinkingParameterStyle: config.thinkingParameterStyle
+            )
+        case .anthropic:
+            return AnthropicClient(
+                baseURL: config.serverBaseURL,
+                apiKey: apiKey
+            )
+        }
+    }
+
+    /// Applies the Base URL, model ID and an optional new API key for that URL together, then checks the server once.
+    @discardableResult
+    func updateServerConnection(url: URL, modelID: String, newAPIKey: String?) -> Bool {
+        if let newAPIKey, !writeKey(newAPIKey, .inferenceAPIKey, for: url) { return false }
+
+        let cleanModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let urlChanged = url != config.serverBaseURL
+        let modelChanged = cleanModel != config.modelID
+        if urlChanged { config.connect(to: url) }
+        config.modelID = cleanModel
+        if urlChanged || modelChanged { saveConfig() }
+        refreshSavedKeys()
+
+        if urlChanged || newAPIKey != nil {
+            if urlChanged { discoveredModels = [] }
+            reconnect(reason: "server connection changed")
+        } else {
+            let latest = config
+            let coord = coordinator
+            Task {
+                if modelChanged, let coord {
+                    await coord.updateConfig(latest)
+                }
+                await discoverAndWarmUp()
+            }
+        }
+        return true
+    }
+
+    /// Extracts a concise, human-readable error message from HTTP JSON error payloads (Anthropic/OpenAI).
+    private static func conciseServerError(_ error: Error) -> String {
+        if case InferenceError.httpStatus(let code, let body) = error {
+            if let data = body.data(using: .utf8),
+               let json = try? JSONDecoder().decode(JSONValue.self, from: data),
+               let root = json.objectValue {
+                if let msg = root["error"]?.objectValue?["message"]?.stringValue, !msg.isEmpty {
+                    return "HTTP \(code): \(msg)"
+                }
+                if let msg = root["message"]?.stringValue, !msg.isEmpty {
+                    return "HTTP \(code): \(msg)"
+                }
+            }
+            return "HTTP \(code): \(body.trimmingCharacters(in: .whitespacesAndNewlines))"
+        }
+        return "\(error)"
+    }
+
+    // MARK: - Server Discovery & Real-Root Pre-Warm
+
+    private func beginServerCheck(_ status: String) -> UInt64 {
+        serverCheck &+= 1
+        isDiscoveringModels = false
+        serverConnectionState = .connecting
+        serverStatusText = status
+        return serverCheck
+    }
+
+    private func report(_ state: ServerConnectionState, _ text: String) {
+        serverConnectionState = state
+        serverStatusText = text
+    }
+
+    func discoverAndWarmUp() async {
+        let server = config.serverBaseURL
+        let check = beginServerCheck("Probing \(server.host() ?? "server")…")
+        isDiscoveringModels = true
+        defer { if check == serverCheck { isDiscoveringModels = false } }
+        let client = makeInferenceClient()
+        do {
+            let models: [ModelInfo]
+            do {
+                models = try await client.listModels(timeoutSeconds: 6)
+            } catch InferenceError.httpStatus(let code, _) where (code == 404 || code == 405) && !trimmedModelID.isEmpty {
+                // Some OpenAI-compatible gateways omit `/models`, so let the warm-up below test the configured model.
+                models = []
+            }
+            if server == config.serverBaseURL { discoveredModels = models }
+            guard check == serverCheck else { return }
+
+            if trimmedModelID.isEmpty {
+                guard let only = models.first(where: { $0.status == "loaded" }) ?? (models.count == 1 ? models[0] : nil) else {
+                    report(.warning, models.isEmpty ? "Connected — enter a model ID" : "Connected — choose from Models (\(models.count))")
+                    return
+                }
+                config.modelID = only.id
+                saveConfig()
+                await coordinator?.updateConfig(config)
+                guard check == serverCheck else { return }
+            } else if !models.isEmpty, !models.contains(where: { $0.id == trimmedModelID }) {
+                // M5: Never silently swap the user's configured model; report a clear status warning if missing.
+                let avail = models.map(\.id).prefix(3).joined(separator: ", ")
+                CtrlLogger.shared.warn("app", "Model '\(trimmedModelID)' is not in the server's list (which starts: \(avail))")
+                // Cloud providers accept names they do not list, such as aliases, so there the warm-up decides.
+                guard !APIEndpointAuth.isLocalOrLANHost(server) else {
+                    report(.warning, "Model '\(trimmedModelID)' not found — select from Models (\(models.count))")
+                    return
+                }
+            }
+
+            guard let coord = coordinator else {
+                report(.error, agentInitError ?? "Agent not initialized")
+                return
+            }
+            let model = config.modelID
+            let warm = try await coord.warmUpThread()
+            guard check == serverCheck else { return }
+            let ttft = warm.ttftMs.map { String(format: "%.0fms", $0) } ?? "ready"
+            report(.ready, "\(model) • Ready (warmed \(ttft))")
+            CtrlLogger.shared.info("app", "Connected to \(server.absoluteString): \(model) warmed in \(ttft)")
+        } catch {
+            guard check == serverCheck else { return }
+            CtrlLogger.shared.warn("app", "Server check failed at \(server.absoluteString): \(error)")
+            let msg = Self.conciseServerError(error)
+            if case InferenceError.httpStatus(let code, _) = error, code == 401 || code == 403 {
+                report(.error, hasInferenceAPIKey
+                    ? "Authentication failed (HTTP \(code)) — check API key"
+                    : "No API key saved for \(server.host() ?? "this server") (HTTP \(code))")
+            } else if APIEndpointAuth.isLocalOrLANHost(server),
+                msg.localizedCaseInsensitiveContains("offline") || msg.localizedCaseInsensitiveContains("not permitted") {
+                report(.error, "Local Network blocked or offline (check System Settings > Privacy & Security > Local Network)")
+            } else {
+                report(.error, msg)
+            }
+        }
+    }
+
+    private var trimmedModelID: String { config.modelID.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     func resetThreadAndWarmUp() async {
         cancelIdleCompaction()
         utteranceQueue.clear()
         guard let coord = coordinator else { return }
+        let check = beginServerCheck("Warming up \(config.modelID)…")
         do {
             try await coord.resetThread()
             reloadMemorySnapshots()
             let warm = try await coord.warmUpThread()
+            guard check == serverCheck else { return }
             let ttft = warm.ttftMs.map { String(format: "%.0fms", $0) } ?? "ok"
+            serverConnectionState = .ready
             serverStatusText = "\(config.modelID) • New thread (\(ttft))"
             setHUD(.idle)
         } catch {
-            serverStatusText = "Reset failed: \(error.localizedDescription.prefix(48))"
+            guard check == serverCheck else { return }
+            serverConnectionState = .error
+            serverStatusText = "Reset failed: \(Self.conciseServerError(error))"
+            CtrlLogger.shared.warn("app", "Thread reset/warmup failed: \(error)")
         }
     }
 
@@ -1173,8 +1406,8 @@ final class AppController {
         case .keep:
             break
         }
-        if config.sttBackend == .sfnx {
-            sfnxPCMBuffer.append(pcm)
+        if config.sttBackend == .openAICompatible {
+            remoteSTTPCMBuffer.append(pcm)
         } else {
             streamingSTT?.appendPCM24kMono(pcm)
         }
@@ -1331,8 +1564,8 @@ final class AppController {
 
             // If an existing live dictation session is somehow already open, keep feeding it!
             if liveSessionStarted {
-                if config.sttBackend == .sfnx {
-                    sfnxPCMBuffer.append(pcm)
+                if config.sttBackend == .openAICompatible {
+                    remoteSTTPCMBuffer.append(pcm)
                 } else {
                     streamingSTT?.appendPCM24kMono(pcm)
                 }
@@ -1365,10 +1598,10 @@ final class AppController {
                     eosDetector.forceStartSpeaking(at: now)
                     liveSessionStarted = true
                     liveHasTranscript = false
-                    sfnxPCMBuffer.removeAll(keepingCapacity: true)
+                    remoteSTTPCMBuffer.removeAll(keepingCapacity: true)
                     var preRollBytes = Data()
                     for chunk in preRoll.drain() {
-                        sfnxPCMBuffer.append(chunk)
+                        remoteSTTPCMBuffer.append(chunk)
                         preRollBytes.append(chunk)
                     }
                     preRoll = AudioPreRollBuffer(maxChunks: 20)
@@ -1404,8 +1637,8 @@ final class AppController {
         if !liveSessionStarted {
             preRoll.append(pcm)
         } else {
-            if config.sttBackend == .sfnx {
-                sfnxPCMBuffer.append(pcm)
+            if config.sttBackend == .openAICompatible {
+                remoteSTTPCMBuffer.append(pcm)
             } else {
                 streamingSTT?.appendPCM24kMono(pcm)
             }
@@ -1418,10 +1651,10 @@ final class AppController {
             cancelIdleCompaction()
             liveSessionStarted = true
             liveHasTranscript = false
-            sfnxPCMBuffer.removeAll(keepingCapacity: true)
+            remoteSTTPCMBuffer.removeAll(keepingCapacity: true)
             var preRollBytes = Data()
             for chunk in preRoll.drain() {
-                sfnxPCMBuffer.append(chunk)
+                remoteSTTPCMBuffer.append(chunk)
                 preRollBytes.append(chunk)
             }
             // While paused, never show a listening pill or react visually — only listen locally for "resume control".
@@ -1443,7 +1676,7 @@ final class AppController {
             streamingSTT = nil
             streamingStartTask?.cancel()
             streamingStartTask = nil
-            sfnxPCMBuffer.removeAll(keepingCapacity: true)
+            remoteSTTPCMBuffer.removeAll(keepingCapacity: true)
             if !paused {
                 setHUD(.idle)
             }
@@ -1510,7 +1743,7 @@ final class AppController {
         pttActive = true
         onStatusGlyphAccentChanged?(true)
         pillDismissTask?.cancel()
-        sfnxPCMBuffer.removeAll(keepingCapacity: true)
+        remoteSTTPCMBuffer.removeAll(keepingCapacity: true)
         pttPress = listeningGate.arm()
         setHUD(.acting(status: "Get ready…"))
 
@@ -1581,7 +1814,7 @@ final class AppController {
         } else {
             eosDetector.reset()
         }
-        sfnxPCMBuffer.removeAll(keepingCapacity: true)
+        remoteSTTPCMBuffer.removeAll(keepingCapacity: true)
     }
 
     private func startStreamingDictation(liveMode: Bool, preRollPCM: Data = Data(), silentWhilePaused: Bool = false) {
@@ -1682,8 +1915,8 @@ final class AppController {
         let startTask = streamingStartTask
         streamingSTT = nil
         streamingStartTask = nil
-        let capturedPCM = sfnxPCMBuffer
-        sfnxPCMBuffer.removeAll(keepingCapacity: true)
+        let capturedPCM = remoteSTTPCMBuffer
+        remoteSTTPCMBuffer.removeAll(keepingCapacity: true)
         let gen = voiceGeneration
         // Chain behind any earlier in-flight finalization so rapid back-to-back utterances
         // finish and submit in strict FIFO order without cancelling each other.
@@ -1705,7 +1938,7 @@ final class AppController {
                     } else {
                         sttResult = STTResult(transcript: "", elapsedMs: 0, provider: "apple-dictation-ane")
                     }
-                case .sfnx:
+                case .openAICompatible:
                     guard !capturedPCM.isEmpty else {
                         await previousFinalization?.value
                         guard !Task.isCancelled && self.voiceGeneration == gen else { return }
@@ -1718,7 +1951,16 @@ final class AppController {
                     try wav.write(to: tmp)
                     defer { try? FileManager.default.removeItem(at: tmp) }
                     let hotwordsList = HotwordBuilder.build(store: self.store, inventory: self.inventory, profileText: self.profileText)
-                    let client = SfnxSTTClient(baseURL: self.config.serverBaseURL, model: self.config.sttModelID, timeoutSeconds: self.config.sttTimeoutSeconds)
+                    guard let sttBaseURL = self.config.sttBaseURL else {
+                        throw STTError.transcriptionFailed(CtrlConfig.missingSpeechServer)
+                    }
+                    let sttKey = self.savedKey { try $0.speechKey(.sttAPIKey, for: sttBaseURL) }
+                    let client = OpenAISTTClient(
+                        baseURL: sttBaseURL,
+                        apiKey: sttKey,
+                        model: self.config.sttModelID,
+                        timeoutSeconds: self.config.sttTimeoutSeconds
+                    )
                     sttResult = try await client.transcribe(audioFileURL: tmp, hotwords: hotwordsList)
                 }
 
@@ -1988,7 +2230,7 @@ final class AppController {
         guard let store else { return }
         do {
             let systemPrompt = try PromptLoader.load("system.md")
-            let client = SfnxClient(baseURL: config.serverBaseURL)
+            let client = makeInferenceClient()
             let env = LiveDesktopEnvironment(dryRun: false) { [weak self] action, reason in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -2021,7 +2263,9 @@ final class AppController {
                 inventory: inventory
             )
         } catch {
+            serverConnectionState = .error
             serverStatusText = "Prompt/Init error: \(error)"
+            agentInitError = serverStatusText
             CtrlLogger.shared.error("app", "Failed to build TurnCoordinator: \(error)")
         }
     }
