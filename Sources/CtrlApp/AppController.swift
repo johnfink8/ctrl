@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CtrlAgent
+import CtrlAudio
 import CtrlCore
 import CtrlInference
 import CtrlSystem

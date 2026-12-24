@@ -196,25 +196,6 @@ struct CtrlInferenceTests {
         #expect(resp.toolCalls[0].parseError != nil)
     }
 
-    @Test("AppleDictationSTT deduplicates and caps contextualStrings at 95 terms")
-    func hotwordBudgetCap() {
-        let input = (1...120).map { "Term\($0)" } + ["term1", "  ", "Term2"]
-        let ctx = AppleDictationSTT.makeAnalysisContext(hotwords: input)
-        let list = ctx.contextualStrings[.general] ?? []
-        #expect(list.count == AppleDictationSTT.maxContextualTerms)
-        #expect(list.first == "Term1")
-    }
-
-    @Test("WAVEncoder emits valid 44-byte RIFF WAVE header around PCM16 data")
-    func wavHeaderValidity() {
-        let pcm = Data(repeating: 0x11, count: 960)
-        let wav = WAVEncoder.encodePCM16Mono(pcm, sampleRate: 24_000)
-        #expect(wav.count == 44 + 960)
-        #expect(String(decoding: wav.prefix(4), as: UTF8.self) == "RIFF")
-        #expect(String(decoding: wav[8..<12], as: UTF8.self) == "WAVE")
-        #expect(String(decoding: wav[36..<40], as: UTF8.self) == "data")
-    }
-
     @Test("OpenAIClient sends Bearer Authorization header on /models and /chat/completions when apiKey is set")
     func openAIClientBearerAuth() async throws {
         var seenHeaders: [String?] = []
@@ -323,32 +304,6 @@ struct CtrlInferenceTests {
 
         let cloudCfg = OpenAIClient.makeSessionConfiguration(for: URL(string: "https://api.openai.com/v1")!)
         #expect(cloudCfg.connectionProxyDictionary == nil)
-    }
-
-    @Test("OpenAISTTClient attaches Bearer Authorization header when configured")
-    func openAISTTClientBearerAuth() async throws {
-        var capturedAuth: String?
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [MockURLProtocol.self]
-        MockURLProtocol.handler = { req in
-            capturedAuth = req.value(forHTTPHeaderField: "Authorization")
-            let http = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
-            return (http, Data("{\"text\":\"hello world\"}".utf8))
-        }
-
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-stt-test-\(UUID().uuidString).wav")
-        try WAVEncoder.encodePCM16Mono(Data(repeating: 0, count: 320), sampleRate: 24_000).write(to: tmp)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-
-        let client = OpenAISTTClient(
-            baseURL: URL(string: "https://api.openai.com/v1")!,
-            apiKey: "sk-stt-key",
-            model: "whisper-1",
-            sessionConfiguration: cfg
-        )
-        let res = try await client.transcribe(audioFileURL: tmp, hotwords: ["ctrl"])
-        #expect(res.transcript == "hello world")
-        #expect(capturedAuth == "Bearer sk-stt-key")
     }
 
     @Test("AnthropicClient encodes system, sorted tools, coalesced user/tool/image turns, cache_control, and signed thinking blocks")

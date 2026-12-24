@@ -38,6 +38,7 @@ let package = Package(
         .library(name: "CtrlCore", targets: ["CtrlCore"]),
         .library(name: "CtrlSystem", targets: ["CtrlSystem"]),
         .library(name: "CtrlInference", targets: ["CtrlInference"]),
+        .library(name: "CtrlAudio", targets: ["CtrlAudio"]),
         .library(name: "CtrlAgent", targets: ["CtrlAgent"]),
         .library(name: "CtrlTTS", targets: ["CtrlTTS"]),
         .executable(name: "ctrl", targets: ["ctrl"]),
@@ -65,23 +66,25 @@ let package = Package(
             dependencies: ["CtrlCore"],
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),
-                .linkedFramework("AVFoundation"),
-                .linkedFramework("Speech"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("Carbon"),
-                .linkedFramework("CoreAudio"),
-                .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreImage"),
                 .linkedFramework("ImageIO"),
             ]
         ),
         .target(
             name: "CtrlInference",
-            dependencies: ["CtrlCore"],
+            dependencies: ["CtrlCore"]
+        ),
+        .target(
+            name: "CtrlAudio",
+            dependencies: ["CtrlCore", "CtrlInference"],
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("Speech"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("AudioToolbox"),
             ]
         ),
         .target(
@@ -99,11 +102,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "ctrl",
-            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent"]
+            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAudio", "CtrlAgent"]
         ),
         .executableTarget(
             name: "CtrlApp",
-            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent", "CtrlTTS"],
+            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAudio", "CtrlAgent", "CtrlTTS"],
             linkerSettings: [.linkedFramework("AppKit")]
         ),
         .executableTarget(
@@ -125,6 +128,12 @@ let package = Package(
         .testTarget(
             name: "CtrlSystemTests",
             dependencies: ["CtrlCore", "CtrlSystem"],
+            swiftSettings: testSwiftSettings,
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
+            name: "CtrlAudioTests",
+            dependencies: ["CtrlCore", "CtrlAudio"],
             swiftSettings: testSwiftSettings,
             linkerSettings: testLinkerSettings
         ),

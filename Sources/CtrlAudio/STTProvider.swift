@@ -1,5 +1,6 @@
 import AVFoundation
 import CtrlCore
+import CtrlInference
 import Foundation
 import Speech
 
