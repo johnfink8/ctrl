@@ -44,7 +44,7 @@ private final class Client {
     let link: LinkClient
     var received: [HostMessage] = []
     var states: [LinkClient.State] = []
-    var unconfirmed: [String] = []
+    var unconfirmed: [ClientMessage] = []
 
     init(_ core: PairedCore, timing: LinkTiming = .test) {
         link = LinkClient(core: core, timing: timing)
@@ -351,10 +351,12 @@ struct ConnectionTests {
         core.send(lost)
         core.send(.flash(StatusFlash("not worth keeping", seconds: 1)))
         #expect(client.link.send(.submit(text: "lost", source: .commandBar)))
+        #expect(client.link.send(.capturingVoice(true)))
+        #expect(client.link.send(.stopTask))
         await eventually("the core to notice") { !core.undelivered.isEmpty }
         await eventually("the client to notice") { client.link.state != .connected }
         #expect(core.undelivered == [[lost]])
-        #expect(client.unconfirmed == ["lost"])
+        #expect(client.unconfirmed == [.submit(text: "lost", source: .commandBar), .stopTask])
 
         relay.quiet = false
         await client.connected()

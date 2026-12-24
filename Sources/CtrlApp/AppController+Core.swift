@@ -55,12 +55,19 @@ extension AppController {
         connect(HostConnection { [weak link] in link?.send($0) ?? false })
         link.onMessage = { [connection] in connection.receive($0) }
         link.onState = { [weak self] in self?.linkChanged(to: $0) }
-        link.onUnconfirmed = { [weak self] requests in
-            guard let self else { return }
-            self.showInPanel(
-                prompt: "The connection dropped, so this may not have arrived", requests.joined(separator: "\n\n")
-            )
+        link.onUnconfirmed = { [weak self] in self?.recover($0) }
+    }
+
+    /// The connection dropped before the core confirmed these. Stopping twice does no harm, but asking twice might.
+    private func recover(_ messages: [ClientMessage]) {
+        var requests: [String] = []
+        for message in messages {
+            if case .submit(let text, _) = message { requests.append(text) } else { oweStop(message) }
         }
+        if !requests.isEmpty {
+            showInPanel(prompt: "The connection dropped, so this may not have arrived", requests.joined(separator: "\n\n"))
+        }
+        if stopOwed != nil { sayStopIsOwed() }
     }
 
     private func connect(_ next: HostConnection) {
@@ -219,8 +226,14 @@ extension AppController {
     @discardableResult
     func tellCoreToStop(_ message: ClientMessage) -> Bool {
         let reached = connection.send(message)
-        if !reached { stopOwed = message }
+        if !reached { oweStop(message) }
         return reached
+    }
+
+    /// Keeps an Esc Esc that is already owed, since it stops more than anything else does.
+    func oweStop(_ message: ClientMessage) {
+        if case .request(_, .killSwitch) = stopOwed { return }
+        stopOwed = message
     }
 
     func sayStopIsOwed() {

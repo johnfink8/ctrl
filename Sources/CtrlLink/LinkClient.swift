@@ -20,15 +20,15 @@ public final class LinkClient {
 
     @ObservationIgnored public var onState: (State) -> Void = { _ in }
     @ObservationIgnored public var onMessage: (HostMessage) -> Void = { _ in }
-    /// The connection dropped before the core confirmed these requests, so it may not have them.
-    @ObservationIgnored public var onUnconfirmed: ([String]) -> Void = { _ in }
+    /// The connection dropped before the core confirmed these, so it may not have them.
+    @ObservationIgnored public var onUnconfirmed: ([ClientMessage]) -> Void = { _ in }
 
     @ObservationIgnored private let timing: LinkTiming
     @ObservationIgnored private var socket: LinkSocket?
     @ObservationIgnored private var deadline: Task<Void, Never>?
     @ObservationIgnored private var retry: Task<Void, Never>?
     @ObservationIgnored private var failures = 0
-    @ObservationIgnored private var unconfirmed: [String] = []
+    @ObservationIgnored private var unconfirmed: [ClientMessage] = []
 
     public convenience init(core: PairedCore) {
         self.init(core: core, timing: LinkTiming())
@@ -155,9 +155,9 @@ public final class LinkClient {
 
     private func reportUnconfirmed() {
         guard !unconfirmed.isEmpty else { return }
-        let requests = unconfirmed
+        let messages = unconfirmed
         unconfirmed.removeAll()
-        onUnconfirmed(requests)
+        onUnconfirmed(messages)
     }
 
     private func tryAgain(_ reason: String) {
@@ -186,8 +186,8 @@ public final class LinkClient {
             CtrlLogger.shared.error("link", "Could not send a message to the core: \(error)")
             return false
         }
-        if case .submit(let text, _) = message {
-            unconfirmed.append(text)
+        if message.mustArrive {
+            unconfirmed.append(message)
             socket.ping { [weak self] in
                 guard let self, !self.unconfirmed.isEmpty else { return }
                 self.unconfirmed.removeFirst()

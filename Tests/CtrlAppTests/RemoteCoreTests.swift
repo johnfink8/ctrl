@@ -263,6 +263,35 @@ struct RemoteCoreTests {
         #expect(other.received == [.stopTask, .submit(text: "next", source: .commandBar)])
     }
 
+    @Test("What was lost along with the connection is recovered: requests are shown, stopping is repeated")
+    func recovery() async throws {
+        let other = await OtherMachine()
+        let app = try MacApp()
+        await app.pair(with: other)
+        let link = try #require(app.controller.remoteCore)
+        other.turnOff()
+        await app.disconnected()
+        link.onUnconfirmed([.submit(text: "water the plants", source: .commandBar), .stopTask])
+        #expect(app.panel.contains("may not have arrived: water the plants"))
+        #expect(app.error.contains("told to stop"))
+        await other.turnOn()
+        await eventually("the stop to arrive") { other.received == [.stopTask] }
+    }
+
+    @Test("Pressing stop after Esc Esc does not weaken it")
+    func strongestStopWins() async throws {
+        let other = await OtherMachine()
+        let app = try MacApp()
+        await app.pair(with: other)
+        other.turnOff()
+        await app.disconnected()
+        await app.controller.stopEverything()
+        app.controller.stopCurrentTask()
+        await other.turnOn()
+        await eventually("the kill switch to arrive") { other.killSwitches == 1 }
+        #expect(!other.received.contains(.stopTask))
+    }
+
     @Test("Speech cut short by the connection is shown, and a restarted core is heard even though it counts from 1 again")
     func speech() async throws {
         let other = await OtherMachine()

@@ -27,6 +27,16 @@ public enum ClientMessage: Codable, Equatable, Sendable {
     case request(id: UUID, HostRequest)
 }
 
+extension ClientMessage {
+    /// The user counts on these, so losing one with the connection has to be noticed. A `request` notices by itself.
+    var mustArrive: Bool {
+        switch self {
+        case .submit, .stopTask, .haltTask: true
+        default: false
+        }
+    }
+}
+
 /// Requests whose outcome the client waits for.
 public enum HostRequest: Codable, Equatable, Sendable {
     /// Saves a key for the server it is used with, or clears it when `value` is nil. Replies `done`.

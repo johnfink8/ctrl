@@ -70,7 +70,14 @@ final class ConnectCommand {
         connection.onMessage = { [weak self] in self?.show($0) }
         link.onMessage = { [connection] in connection.receive($0) }
         link.onState = { [weak self] in self?.changed(to: $0) }
-        link.onUnconfirmed = { note("The connection dropped. This may not have arrived: \($0.joined(separator: "; "))") }
+        link.onUnconfirmed = { messages in
+            for message in messages {
+                switch message {
+                case .submit(let text, _): note("The connection dropped, so this may not have arrived: \(text)")
+                default: note("The connection dropped, so the core may not have stopped.")
+                }
+            }
+        }
     }
 
     private func connect() async throws {

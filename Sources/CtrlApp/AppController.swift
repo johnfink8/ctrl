@@ -1558,7 +1558,7 @@ final class AppController {
         if usesRemoteCore { setHUD(.acting(status: "Stopping…")) }
         let answer = await stopped.value
         guard let answer else {
-            stopOwed = .request(id: UUID(), .killSwitch)
+            oweStop(.request(id: UUID(), .killSwitch))
             return sayStopIsOwed()
         }
         var watchSuffix = ""
