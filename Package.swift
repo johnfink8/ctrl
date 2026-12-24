@@ -40,6 +40,8 @@ let package = Package(
         .library(name: "CtrlInference", targets: ["CtrlInference"]),
         .library(name: "CtrlAudio", targets: ["CtrlAudio"]),
         .library(name: "CtrlAgent", targets: ["CtrlAgent"]),
+        .library(name: "CtrlLink", targets: ["CtrlLink"]),
+        .library(name: "CtrlHost", targets: ["CtrlHost"]),
         .library(name: "CtrlTTS", targets: ["CtrlTTS"]),
         .executable(name: "ctrl", targets: ["ctrl"]),
         .executable(name: "CtrlApp", targets: ["CtrlApp"]),
@@ -92,6 +94,14 @@ let package = Package(
             dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference"]
         ),
         .target(
+            name: "CtrlLink",
+            dependencies: ["CtrlCore"]
+        ),
+        .target(
+            name: "CtrlHost",
+            dependencies: ["CtrlCore", "CtrlLink", "CtrlSystem", "CtrlInference", "CtrlAgent"]
+        ),
+        .target(
             name: "MisakiG2P",
             exclude: ["LICENSE", "README.md"],
             swiftSettings: [.swiftLanguageMode(.v5)]
@@ -106,7 +116,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "CtrlApp",
-            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAudio", "CtrlAgent", "CtrlTTS"],
+            dependencies: ["CtrlCore", "CtrlLink", "CtrlHost", "CtrlSystem", "CtrlInference", "CtrlAudio", "CtrlAgent", "CtrlTTS"],
             linkerSettings: [.linkedFramework("AppKit")]
         ),
         .executableTarget(
@@ -146,6 +156,12 @@ let package = Package(
         .testTarget(
             name: "CtrlAgentTests",
             dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent"],
+            swiftSettings: testSwiftSettings,
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
+            name: "CtrlHostTests",
+            dependencies: ["CtrlCore", "CtrlLink", "CtrlSystem", "CtrlInference", "CtrlAgent", "CtrlHost"],
             swiftSettings: testSwiftSettings,
             linkerSettings: testLinkerSettings
         ),

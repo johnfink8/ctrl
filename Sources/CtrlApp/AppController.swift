@@ -4,6 +4,7 @@ import CtrlAgent
 import CtrlAudio
 import CtrlCore
 import CtrlInference
+import CtrlLink
 import CtrlSystem
 import CtrlTTS
 import Foundation
@@ -15,13 +16,6 @@ public enum HUDState: Equatable {
     case thinking(status: String)
     case acting(status: String)
     case error(String)
-}
-
-public enum ServerConnectionState: Equatable {
-    case connecting
-    case ready
-    case warning
-    case error
 }
 
 /// Central `@MainActor` controller for `Ctrl.app`.
