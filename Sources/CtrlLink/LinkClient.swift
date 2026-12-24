@@ -49,15 +49,21 @@ public final class LinkClient {
         attempt()
     }
 
-    public func stop() {
-        hangUp()
+    /// Disconnects for good, then calls `done`. A program that is about to exit has to wait for that, or the core takes
+    /// it for a lost connection.
+    public func stop(done: @escaping @MainActor () -> Void = {}) {
+        hangUp(done: done)
         state = .retrying("Disconnected.")
     }
 
-    private func hangUp() {
+    private func hangUp(done: @escaping @MainActor () -> Void = {}) {
         retry?.cancel()
         deadline?.cancel()
-        socket?.close(.goodbye)
+        if let socket {
+            socket.close(.goodbye, done: done)
+        } else {
+            done()
+        }
         socket = nil
         unconfirmed.removeAll()
     }

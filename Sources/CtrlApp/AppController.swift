@@ -22,14 +22,22 @@ extension GlobalInputMonitor: UserPresence {}
 
 /// The client half of ctrl: microphone, dictation, playback, hotkeys, and what the panels and setup screens show.
 ///
-/// The agent and everything it touches live in `AgentHost`. This class starts one and shuts it down, and otherwise only
-/// exchanges messages with it over `connection`.
+/// The agent and everything it touches live in a core: an `AgentHost` in this app, or one on another machine. This class
+/// opens it and closes it (AppController+Core.swift), and otherwise only exchanges messages with it over `connection`.
 @MainActor
 @Observable
 final class AppController {
     /// The client's own settings, plus a copy of the core's.
     var config: CtrlConfig
-    private(set) var core = HostState()
+    var core = HostState()
+
+    // Which core
+    /// The core on another machine ctrl is paired with, whether or not it is in use.
+    var pairedCore: PairedCore?
+    /// Nil while the core runs in this app.
+    var linkState: LinkClient.State?
+    var isPairing = false
+    var pairingError: String?
 
     // What the core remembers
     private(set) var profileText: String = ""
@@ -54,9 +62,9 @@ final class AppController {
     var hotkeysError: String?
 
     // Permissions & hardware state
-    private var accessibilityGranted: Bool = false
-    /// Both halves need Accessibility: hotkeys here, controlling apps in the core.
-    var hasAccessibility: Bool { accessibilityGranted && core.hasAccessibility }
+    /// Hotkeys need it on this Mac. The core needs it where it runs, to control apps.
+    private(set) var accessibilityGranted = false
+    var coreLacksAccessibility: Bool { isCoreConnected && !core.hasAccessibility }
     var micPermission: AVAuthorizationStatus = .notDetermined
     var availableMicrophones: [AudioInputDevice] = []
     var availableSTTLocaleOptions: [STTLocaleOption] = []
@@ -68,23 +76,30 @@ final class AppController {
 
     /// True when core permissions needed for `⌃ Control` Push-to-Talk are still missing.
     var needsRequiredPermissions: Bool {
-        !hasAccessibility || micPermission != .authorized
+        !accessibilityGranted || coreLacksAccessibility || micPermission != .authorized
     }
 
     /// Human-readable summary of missing required permissions for the `⌃` menu.
     var missingRequiredPermissionsSummary: String? {
         var missing: [String] = []
-        if !hasAccessibility { missing.append("Accessibility") }
+        if !accessibilityGranted || (coreLacksAccessibility && !usesRemoteCore) { missing.append("Accessibility") }
+        if coreLacksAccessibility && usesRemoteCore { missing.append("Accessibility on \(coreName)") }
         if micPermission != .authorized { missing.append("Microphone") }
         return missing.isEmpty ? nil : missing.joined(separator: " & ")
     }
 
-    private let agentHost: AgentHost
-    private let connection: HostConnection
-    private let configStore: CtrlConfigStore
+    /// Reaches whichever core is in use. Replaced along with it.
+    var connection = HostConnection { _ in false }
+    var localCore: AgentHost?
+    var remoteCore: LinkClient?
+    /// A request to stop that the core did not get, for when it is back.
+    var stopOwed: ClientMessage?
+    let makeLocalCore: @MainActor (HostSettings, any UserPresence) -> AgentHost
+    let vault: any LinkVault
+    let configStore: CtrlConfigStore
     private let secretStore: any SecretStore
-    private let speaker = SpeechPlayer()
-    private let inputMonitor: GlobalInputMonitor
+    let speaker = SpeechPlayer()
+    let inputMonitor: GlobalInputMonitor
     private let mic = MicStreamer()
     private var streamingSTT: StreamingDictationSession?
     private var streamingStartTask: Task<Void, Never>?
@@ -124,8 +139,13 @@ final class AppController {
     var onStatusGlyphAccentChanged: ((Bool) -> Void)?
     var onOpenSettings: (() -> Void)?
 
-    init(secretStore keychain: any SecretStore = KeychainSecretStore()) {
-        let configStore = CtrlConfigStore()
+    /// - Parameter makeLocalCore: Makes the core for this Mac. By default a real one, kept in the user's home folder.
+    init(
+        configStore: CtrlConfigStore = CtrlConfigStore(),
+        secretStore keychain: any SecretStore = KeychainSecretStore(),
+        vault: any LinkVault = KeychainLinkVault(),
+        makeLocalCore: (@MainActor (HostSettings, any UserPresence) -> AgentHost)? = nil
+    ) {
         let secretStore = CachingSecretStore(keychain)
         let initialConfig = configStore.load()
         let inputMonitor = GlobalInputMonitor(
@@ -134,28 +154,25 @@ final class AppController {
             holdThresholdMs: initialConfig.modifierHoldThresholdMs,
             commandBarShortcut: initialConfig.commandBarShortcut
         )
-        let agentHost = AgentHost(settings: initialConfig.host, services: .live(
-            presence: inputMonitor,
-            secretStore: secretStore,
-            engines: [.paradee: ParadeeEngine()],
-            saveSettings: { settings in try configStore.update { $0.host = settings } }
-        ))
         self.configStore = configStore
         self.secretStore = secretStore
         self.config = initialConfig
         self.inputMonitor = inputMonitor
-        self.agentHost = agentHost
-        self.connection = HostConnection {
-            agentHost.receive($0)
-            return true
+        self.vault = vault
+        self.makeLocalCore = makeLocalCore ?? { settings, presence in
+            AgentHost(settings: settings, services: .live(
+                presence: presence,
+                secretStore: secretStore,
+                engines: [.paradee: ParadeeEngine()],
+                saveSettings: { settings in try configStore.update { $0.host = settings } }
+            ))
         }
         self.eosDetector = LocalEOSDetector(
             sensitivity: initialConfig.vadSensitivity,
             silenceTimeoutMs: initialConfig.vadSilenceMs
         )
 
-        connection.onMessage = { [weak self] in self?.handle($0) }
-        agentHost.attach { [connection] in connection.receive($0) }
+        openCore()
         refreshSTTKey()
         refreshPermissionsAndDevices()
         wireInputMonitor()
@@ -214,7 +231,7 @@ final class AppController {
         hotkeysActive = inputMonitor.start()
         hotkeysError = inputMonitor.error
         Task {
-            async let coreStarted: Void = agentHost.start()
+            async let coreStarted: Void = startCore()
             availableSTTLocaleOptions = await AppleDictationSTT.supportedLocales()
             // M10: Ensure macOS 26 Apple Dictation ANE assets are installed proactively.
             if config.sttBackend == .appleDictation {
@@ -229,7 +246,7 @@ final class AppController {
 
     func shutdown() {
         // Goes first: a core that still had requests waiting would start one as soon as the speaker falls silent.
-        agentHost.shutdown()
+        closeCore()
         stopAnswerExpiryTimer()
         stopMicWatchdog()
         speaker.stop()
@@ -247,7 +264,10 @@ final class AppController {
         let old = config
         mutate(&config)
         saveConfig()
-        if old.host != config.host { connection.send(.changeSettings(config.host)) }
+        if old.host != config.host, !connection.send(.changeSettings(config.host)) {
+            config.host = old.host
+            sayUnreachable("Not changed")
+        }
         if old.sttBaseURL != config.sttBaseURL { refreshSTTKey() }
 
         // M12: Changing PTT trigger mid-hold cancels active PTT capture so the mic is never stranded.
@@ -293,7 +313,7 @@ final class AppController {
     }
 
     /// Saves the client's own settings. The core saves the rest.
-    private func saveConfig() {
+    func saveConfig() {
         do {
             try configStore.update { stored in
                 let host = stored.host
@@ -397,33 +417,39 @@ final class AppController {
                 break
             }
         }
-        connection.send(.submit(text: text, source: source))
+        if !connection.send(.submit(text: text, source: source)) {
+            showInPanel(prompt: "Not sent", "\(text)\n\n\(core.connectionText)")
+            sayUnreachable("Not sent")
+        }
     }
 
     /// Cancels the active task and clears queued follow-ups without turning off Live Listening.
     func stopCurrentTask() {
-        connection.send(.stopTask)
+        let reached = tellCoreToStop(.stopTask)
         speaker.stop()
+        guard reached else { return sayStopIsOwed() }
         setHUD(.acting(status: "Stopped"))
         scheduleAutoDismiss(after: 1.0)
     }
 
     private func haltInFlightWork(reason: String) {
         // In this order, or the core would start the next request when the speaker falls silent.
-        connection.send(.haltTask(reason: reason))
+        tellCoreToStop(.haltTask(reason: reason))
         speaker.stop()
     }
 
     func cancelAllWatches() {
         Task {
-            guard case .count(let count) = await connection.request(.cancelAllWatches) else { return }
+            guard case .count(let count) = await connection.request(.cancelAllWatches) else {
+                return sayUnreachable("Watches not cancelled")
+            }
             setHUD(.acting(status: count == 1 ? "Cancelled 1 watch" : "Cancelled \(count) watches"))
             scheduleAutoDismiss(after: 1.5)
         }
     }
 
     func startNewThread() async {
-        _ = await connection.request(.newThread)
+        if await connection.request(.newThread) == nil { sayUnreachable("No new thread") }
     }
 
     /// Saves or clears a key the core uses, for the server it is currently used with.
@@ -447,7 +473,11 @@ final class AppController {
     }
 
     func open(_ file: HostFile) {
-        connection.send(.open(file))
+        guard connection.send(.open(file)) else { return sayUnreachable("Not opened") }
+        if usesRemoteCore {
+            setHUD(.acting(status: "Opened on \(coreName)"))
+            scheduleAutoDismiss(after: 2.0)
+        }
     }
 
     func askForScreenRecording() {
@@ -468,7 +498,7 @@ final class AppController {
 
     // MARK: - Hearing from the Core
 
-    private func handle(_ message: HostMessage) {
+    func handle(_ message: HostMessage) {
         switch message {
         case .state(let state):
             let previous = core
@@ -496,7 +526,7 @@ final class AppController {
         case .notice(let notice):
             let spoken = expectSpeech(notice.speech)
             if !spoken || notice.alwaysShow || config.showAnswerPanelWithTTS {
-                showInPanel(prompt: notice.title, notice.text)
+                showInPanel(id: notice.id, prompt: notice.title, notice.text)
             }
         case .flash(let flash):
             setHUD(flash.isError ? .error(flash.text) : .acting(status: flash.text))
@@ -515,6 +545,18 @@ final class AppController {
             // `HostConnection` hands these to whoever asked.
             break
         }
+    }
+
+    /// Another core remembers other things.
+    func forgetWhatTheCoreRemembers() {
+        profileText = ""
+        skills = SkillsReport()
+        hotwords = []
+        legacyAppRules = []
+        traces = []
+        historyResults = []
+        inventoryText = ""
+        vocabulary = []
     }
 
     private func remember(_ update: MemoryUpdate) {
@@ -595,8 +637,9 @@ final class AppController {
         }
     }
 
-    private func showInPanel(prompt: String, _ text: String) {
-        answerDeck.finishTurn(turnID: UUID(), prompt: prompt, finalText: text)
+    /// Showing the same `id` again replaces what is there.
+    func showInPanel(id: UUID = UUID(), prompt: String, _ text: String) {
+        answerDeck.finishTurn(turnID: id, prompt: prompt, finalText: text)
         ensureAnswerExpiryTimer()
         notifyHUDUpdated()
     }
@@ -1500,9 +1543,10 @@ final class AppController {
     }
 
     /// Esc Esc: stops the task, everything waiting, watches that would act by themselves, and Live Listening.
-    private func stopEverything() async {
+    func stopEverything() async {
         let wasLive = isLiveListening
         // Reaches the core before the speaker falls silent, which would otherwise start the next waiting request.
+        let connection = connection
         let stopped = Task.immediate { await connection.request(.killSwitch) }
         speaker.stop()
         // B3: Drop speech that is still being transcribed.
@@ -1511,15 +1555,21 @@ final class AppController {
         stopLiveListening(disablePersisted: true)
         cancelVoiceCapture()
 
+        if usesRemoteCore { setHUD(.acting(status: "Stopping…")) }
+        let answer = await stopped.value
+        guard let answer else {
+            stopOwed = .request(id: UUID(), .killSwitch)
+            return sayStopIsOwed()
+        }
         var watchSuffix = ""
-        if case .count(let count) = await stopped.value, count > 0 {
+        if case .count(let count) = answer, count > 0 {
             watchSuffix = " & cancelled \(count) agent watch\(count == 1 ? "" : "es")"
         }
         setHUD(.acting(status: wasLive ? "Live listening off\(watchSuffix) (Esc Esc)" : "Stopped\(watchSuffix) (Esc Esc)"))
         scheduleAutoDismiss(after: 1.2)
     }
 
-    private func refreshStatusGlyph() {
+    func refreshStatusGlyph() {
         onStatusGlyphAccentChanged?(core.isTurnRunning || isLiveListening || speaker.isSpeaking)
     }
 
@@ -1527,13 +1577,13 @@ final class AppController {
         onHUDStateChanged?(hudState)
     }
 
-    private func setHUD(_ next: HUDState) {
+    func setHUD(_ next: HUDState) {
         hudGeneration &+= 1
         hudState = next
         onHUDStateChanged?(next)
     }
 
-    private func scheduleAutoDismiss(after seconds: Double) {
+    func scheduleAutoDismiss(after seconds: Double) {
         pillDismissTask?.cancel()
         let expectedGen = hudGeneration
         pillDismissTask = Task { [weak self] in

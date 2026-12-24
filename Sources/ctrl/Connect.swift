@@ -51,7 +51,7 @@ final class ConnectCommand {
             await command.converse()
         } else {
             let succeeded = await command.ask(request)
-            command.link.stop()
+            await command.disconnect()
             if !succeeded { exit(1) }
         }
     }
@@ -120,8 +120,7 @@ final class ConnectCommand {
                 switch text {
                 case "": continue
                 case "/quit":
-                    link.stop()
-                    return
+                    return await disconnect()
                 case "/stop": connection.send(.stopTask)
                 case "/status": describeState()
                 default: if !connection.send(.submit(text: text, source: .commandBar)) { note("Not sent: there is no connection.") }
@@ -130,7 +129,11 @@ final class ConnectCommand {
         } catch {
             note("Could not read from the terminal: \(error.localizedDescription)")
         }
-        link.stop()
+        await disconnect()
+    }
+
+    private func disconnect() async {
+        await withCheckedContinuation { continuation in link.stop { continuation.resume() } }
     }
 
     private func describeState() {

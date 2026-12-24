@@ -196,6 +196,18 @@ public final class SpeechPlayer: NSObject {
         }
     }
 
+    /// The core that announced these sentences is gone. Plays what has arrived and returns the text of the rest.
+    ///
+    /// The next core numbers its sentences from wherever it likes, so the old numbers no longer count.
+    public func coreLeft() -> String {
+        let unheard = awaited.map(\.text).joined(separator: " ")
+        awaited.removeAll()
+        lastID = 0
+        endedThrough = 0
+        markSpeakingFinishedIfIdle()
+        return unheard
+    }
+
     /// Continues with the next sentence when an audio device change cut off the one playing through the mic engine.
     public func integratedPlaybackInterrupted() {
         guard playingIntegrated else { return }

@@ -133,6 +133,8 @@ private struct ServerSettingsPane: View {
 
     var body: some View {
         Form {
+            CoreSettingsSection(controller: controller)
+
             Section("Inference API") {
                 Picker("Protocol", selection: Binding(
                     get: { controller.config.apiProtocol },
@@ -290,6 +292,7 @@ private struct ServerSettingsPane: View {
                     Text("Raw Pixels").tag(CoordinateSpace.pixels)
                 }
             }
+            .disabled(!controller.isCoreConnected)
 
             Section("Speech-to-Text Backend") {
                 Picker("STT Provider", selection: Binding(
@@ -399,6 +402,7 @@ private struct ServerSettingsPane: View {
                     step: 15
                 )
             }
+            .disabled(!controller.isCoreConnected)
         }
         .formStyle(.grouped)
         .onAppear {
@@ -764,6 +768,7 @@ private struct InteractionSettingsPane: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .disabled(!controller.isCoreConnected)
         }
         .formStyle(.grouped)
         .onAppear {
@@ -812,8 +817,10 @@ private struct SafetySettingsPane: View {
             Section("macOS Permissions") {
                 permissionRow(
                     title: "Accessibility",
-                    subtitle: "Required for ⌃ Control Push-to-Talk, hotkeys, and reading/clicking UI controls.",
-                    granted: controller.hasAccessibility,
+                    subtitle: controller.usesRemoteCore
+                        ? "Required for ⌃ Control Push-to-Talk and hotkeys."
+                        : "Required for ⌃ Control Push-to-Talk, hotkeys, and reading/clicking UI controls.",
+                    granted: controller.accessibilityGranted && (controller.usesRemoteCore || controller.core.hasAccessibility),
                     requestTitle: "Prompt",
                     onRequest: {
                         // Registers ctrl in the Accessibility list and pops macOS's native prompt.
@@ -839,18 +846,20 @@ private struct SafetySettingsPane: View {
                     }
                 )
 
-                permissionRow(
-                    title: "Screen Recording",
-                    subtitle: "Used on demand for visual queries, canvas/image apps, and screenshots.",
-                    granted: controller.core.hasScreenRecording,
-                    requestTitle: "Register & Prompt",
-                    onRequest: {
-                        controller.askForScreenRecording()
-                    },
-                    onOpenSettings: {
-                        openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-                    }
-                )
+                if !controller.usesRemoteCore {
+                    permissionRow(
+                        title: "Screen Recording",
+                        subtitle: "Used on demand for visual queries, canvas/image apps, and screenshots.",
+                        granted: controller.core.hasScreenRecording,
+                        requestTitle: "Register & Prompt",
+                        onRequest: {
+                            controller.askForScreenRecording()
+                        },
+                        onOpenSettings: {
+                            openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                        }
+                    )
+                }
 
                 LabeledContent("Global Hotkey Tap (⌃ Control)") {
                     Text(controller.hotkeysActive ? "Active" : (controller.hotkeysError ?? "Waiting for Accessibility…"))
@@ -862,8 +871,24 @@ private struct SafetySettingsPane: View {
                     .foregroundStyle(.secondary)
             }
 
+            if controller.usesRemoteCore {
+                Section("Permissions on \(controller.coreName)") {
+                    if controller.isCoreConnected {
+                        remotePermission("Accessibility", granted: controller.core.hasAccessibility)
+                        remotePermission("Screen Recording", granted: controller.core.hasScreenRecording)
+                        if !controller.core.hasAccessibility || !controller.core.hasScreenRecording {
+                            Text("Grant these on \(controller.coreName) itself: open Clients & Permissions from ctrl core's menu there.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(controller.core.connectionText).foregroundStyle(.secondary)
+                    }
+                }
+            }
+
             Section("Takeover & Safety Policy") {
-                Text("Excluded Apps, password fields, system lock/logout chords, and URL secret leaks are blocked silently. Clicking, scrolling, typing, or pressing Esc twice interrupts ctrl immediately. Moving the mouse does not.")
+                Text("Excluded Apps, password fields, system lock/logout chords, and URL secret leaks are blocked silently. " + takeover)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -894,6 +919,7 @@ private struct SafetySettingsPane: View {
                     }
                 }
             }
+            .disabled(!controller.isCoreConnected)
         }
         .formStyle(.grouped)
         .onAppear {
@@ -910,6 +936,25 @@ private struct SafetySettingsPane: View {
         .onDisappear {
             pollTask?.cancel()
             pollTask = nil
+        }
+    }
+
+    private var takeover: String {
+        controller.usesRemoteCore
+            ? "Clicking, scrolling or typing on \(controller.coreName) interrupts ctrl immediately. What you do on this Mac does not, except pressing Esc twice."
+            : "Clicking, scrolling, typing, or pressing Esc twice interrupts ctrl immediately. Moving the mouse does not."
+    }
+
+    private func remotePermission(_ title: String, granted: Bool) -> some View {
+        LabeledContent {
+            Text(granted ? "Granted" : "Missing").foregroundStyle(granted ? Color.secondary : .orange)
+        } label: {
+            Label {
+                Text(title)
+            } icon: {
+                Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .foregroundStyle(granted ? .green : .orange)
+            }
         }
     }
 
@@ -959,6 +1004,7 @@ private struct SafetySettingsPane: View {
 private struct MemorySettingsPane: View {
     let controller: AppController
     @State private var profileDraft = ""
+    @FocusState private var editingProfile: Bool
     @State private var newHotword = ""
     @State private var historyQuery = ""
 
@@ -968,8 +1014,12 @@ private struct MemorySettingsPane: View {
                 TextEditor(text: $profileDraft)
                     .font(.system(.body, design: .monospaced))
                     .frame(minHeight: 80)
+                    .focused($editingProfile)
                     .onChange(of: profileDraft) { _, next in
-                        controller.saveProfile(next)
+                        if next != controller.profileText { controller.saveProfile(next) }
+                    }
+                    .onChange(of: controller.profileText) { _, next in
+                        if !editingProfile { profileDraft = next }
                     }
                 HStack {
                     Text("Live-saved to SQLite. Start a New Thread to refresh cached Zone 1.")
@@ -1200,6 +1250,7 @@ private struct MemorySettingsPane: View {
             }
         }
         .formStyle(.grouped)
+        .disabled(!controller.isCoreConnected)
         .onAppear {
             profileDraft = controller.profileText
             controller.edit(.reload)

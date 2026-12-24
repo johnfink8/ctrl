@@ -265,6 +265,8 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     /// Hold duration (ms) before bare modifier PTT engages, preventing misfires on `Ctrl+C` etc.
     public var modifierHoldThresholdMs: Int
     public var commandBarShortcut: String
+    /// Use the paired core on another machine instead of running one in the app.
+    public var usesRemoteCore: Bool
     /// Legacy volatile CoreAudio input device ID (kept for migration); prefer `microphoneDeviceUID`.
     public var microphoneDeviceID: UInt32?
     /// Persistent CoreAudio microphone device UID (`nil` means system default microphone).
@@ -324,6 +326,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         pushToTalkTrigger: PushToTalkTrigger = .controlKey,
         modifierHoldThresholdMs: Int = 180,
         commandBarShortcut: String = "option+space",
+        usesRemoteCore: Bool = false,
         microphoneDeviceID: UInt32? = nil,
         microphoneDeviceUID: String? = nil,
         liveVADEnabled: Bool = false,
@@ -359,6 +362,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.pushToTalkTrigger = pushToTalkTrigger
         self.modifierHoldThresholdMs = modifierHoldThresholdMs
         self.commandBarShortcut = commandBarShortcut
+        self.usesRemoteCore = usesRemoteCore
         self.microphoneDeviceID = microphoneDeviceID
         self.microphoneDeviceUID = microphoneDeviceUID
         self.liveVADEnabled = liveVADEnabled
@@ -385,6 +389,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         case schemaVersion, apiProtocol, serverBaseURL, modelID, thinkingMode, thinkingParameterStyle, coordinateSpace
         case sttBackend, sttServerURL, sttModelID, sttLocaleIdentifier
         case pushToTalkTrigger, modifierHoldThresholdMs, commandBarShortcut, microphoneDeviceID, microphoneDeviceUID
+        case usesRemoteCore
         case liveVADEnabled, vadSensitivity, vadSilenceMs
         case excludedBundleIDs
         case actionTimeoutSeconds, visionTimeoutSeconds, sttTimeoutSeconds
@@ -411,6 +416,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.pushToTalkTrigger = try c.decodeIfPresent(PushToTalkTrigger.self, forKey: .pushToTalkTrigger) ?? d.pushToTalkTrigger
         self.modifierHoldThresholdMs = try c.decodeIfPresent(Int.self, forKey: .modifierHoldThresholdMs) ?? d.modifierHoldThresholdMs
         self.commandBarShortcut = try c.decodeIfPresent(String.self, forKey: .commandBarShortcut) ?? d.commandBarShortcut
+        self.usesRemoteCore = try c.decodeIfPresent(Bool.self, forKey: .usesRemoteCore) ?? d.usesRemoteCore
         self.microphoneDeviceID = try c.decodeIfPresent(UInt32.self, forKey: .microphoneDeviceID)
         self.microphoneDeviceUID = try c.decodeIfPresent(String.self, forKey: .microphoneDeviceUID)
         self.liveVADEnabled = try c.decodeIfPresent(Bool.self, forKey: .liveVADEnabled) ?? d.liveVADEnabled

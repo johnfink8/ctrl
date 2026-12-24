@@ -257,7 +257,7 @@ struct SettingsOwnershipTests {
         let client: Set<String> = [
             "schemaVersion", "sttBackend", "sttServerURL", "sttModelID", "sttLocaleIdentifier", "sttTimeoutSeconds",
             "pushToTalkTrigger", "modifierHoldThresholdMs", "commandBarShortcut", "microphoneDeviceID", "microphoneDeviceUID",
-            "liveVADEnabled", "vadSensitivity", "vadSilenceMs", "ttsVoiceIdentifier", "showAnswerPanelWithTTS",
+            "liveVADEnabled", "vadSensitivity", "vadSilenceMs", "ttsVoiceIdentifier", "showAnswerPanelWithTTS", "usesRemoteCore",
         ]
         let host = try names(config.host)
         #expect(host.isDisjoint(with: client))

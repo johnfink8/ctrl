@@ -186,15 +186,18 @@ final class LinkSocket {
 
     // MARK: - Ending
 
-    /// Says why and hangs up. `onEnd` is not called.
-    func close(_ code: LinkCloseCode) {
-        guard !ended else { return }
+    /// Says why and hangs up, then calls `done`. `onEnd` is not called.
+    func close(_ code: LinkCloseCode, done: @escaping @MainActor () -> Void = {}) {
+        guard !ended else { return done() }
         finish()
         let metadata = NWProtocolWebSocket.Metadata(opcode: .close)
         metadata.closeCode = .privateCode(code.rawValue)
         let context = NWConnection.ContentContext(identifier: "close", metadata: [metadata])
         let connection = connection
-        connection.send(content: nil, contentContext: context, completion: .contentProcessed { _ in connection.cancel() })
+        connection.send(content: nil, contentContext: context, completion: .contentProcessed { _ in
+            connection.cancel()
+            MainActor.assumeIsolated { done() }
+        })
     }
 
     private func end(_ reason: LinkEnd) {

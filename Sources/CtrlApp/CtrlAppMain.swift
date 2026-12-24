@@ -174,7 +174,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         if refreshSystemDevices {
             controller.refreshPermissionsAndDevices()
         }
-        statusLineItem?.title = controller.core.connectionText
+        statusLineItem?.title = controller.statusText
         stopTaskItem?.isHidden = !controller.core.isTurnRunning
         if controller.core.watchLabels.isEmpty {
             cancelWatchesItem?.isHidden = true

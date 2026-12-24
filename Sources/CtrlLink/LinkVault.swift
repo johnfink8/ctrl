@@ -7,7 +7,7 @@ public protocol LinkVault: Sendable {
     func write(_ data: Data?, _ name: String) throws
 }
 
-extension LinkVault {
+public extension LinkVault {
     func load<Value: Decodable>(_ type: Value.Type, _ name: String) throws -> Value? {
         try read(name).map { try JSONDecoder().decode(type, from: $0) }
     }
