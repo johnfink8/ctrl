@@ -1,20 +1,43 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Usage: build-app.sh [debug|release] [app|core]
+#   app   ctrl for the machine you talk to
+#   core  the agent alone, for the machine it controls: no microphone, speaker or hotkeys
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_CONFIG="${1:-debug}"
-APP_DIR="$ROOT_DIR/.build/Ctrl.app"
+case "${2:-app}" in
+  app)
+    PRODUCT="CtrlApp"
+    APP_NAME="Ctrl"
+    LOCAL_NETWORK_USE="ctrl connects to your local or LAN inference server, and to a ctrl core on another machine."
+    MICROPHONE_ENTRY="<key>NSMicrophoneUsageDescription</key>
+    <string>ctrl uses your microphone for local on-device voice commands.</string>"
+    ;;
+  core)
+    PRODUCT="CtrlCoreApp"
+    APP_NAME="Ctrl Core"
+    LOCAL_NETWORK_USE="ctrl connects to your local or LAN inference server, and accepts connections from the devices you talk to."
+    MICROPHONE_ENTRY=""
+    ;;
+  *)
+    echo "ERROR: unknown build '$2', expected app or core" >&2
+    exit 2
+    ;;
+esac
+APP_DIR="$ROOT_DIR/.build/$APP_NAME.app"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RESOURCES_DIR="$CONTENTS/Resources"
+# Both share one ID, so macOS permissions and saved API keys carry over when a machine changes from one to the other.
 BUNDLE_ID="com.ctrl.app"
 
-echo "==> Building CtrlApp ($BUILD_CONFIG)..."
+echo "==> Building $PRODUCT ($BUILD_CONFIG)..."
 CLANG_MODULE_CACHE_PATH=/tmp/ctrl-clang-cache \
 SWIFT_MODULECACHE_PATH=/tmp/ctrl-swift-cache \
-swift build --disable-sandbox --package-path "$ROOT_DIR" -c "$BUILD_CONFIG" --product CtrlApp
+swift build --disable-sandbox --package-path "$ROOT_DIR" -c "$BUILD_CONFIG" --product "$PRODUCT"
 
-BIN_PATH="$ROOT_DIR/.build/arm64-apple-macosx/$BUILD_CONFIG/CtrlApp"
+BIN_PATH="$ROOT_DIR/.build/arm64-apple-macosx/$BUILD_CONFIG/$PRODUCT"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "ERROR: Built binary not found at $BIN_PATH" >&2
   exit 1
@@ -22,7 +45,7 @@ fi
 
 echo "==> Updating $APP_DIR in place (preserving bundle inode for macOS TCC / Local Network)..."
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/prompts" "$RESOURCES_DIR/skills"
-cp "$BIN_PATH" "$MACOS_DIR/CtrlApp"
+cp "$BIN_PATH" "$MACOS_DIR/$PRODUCT"
 rm -f "$RESOURCES_DIR/prompts/"*.md
 cp "$ROOT_DIR/prompts/"*.md "$RESOURCES_DIR/prompts/"
 rm -f "$RESOURCES_DIR/skills/"*.md
@@ -32,7 +55,7 @@ fi
 rm -rf "$RESOURCES_DIR/speech"
 cp -R "$ROOT_DIR/speech" "$RESOURCES_DIR/speech"
 
-cat > "$CONTENTS/Info.plist" <<'PLIST'
+cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -40,9 +63,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>CtrlApp</string>
+    <string>$PRODUCT</string>
     <key>CFBundleIdentifier</key>
-    <string>com.ctrl.app</string>
+    <string>$BUNDLE_ID</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -65,9 +88,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
         <true/>
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>ctrl connects to your local or LAN inference server over HTTP.</string>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>ctrl uses your microphone for local on-device voice commands.</string>
+    <string>$LOCAL_NETWORK_USE</string>
+    $MICROPHONE_ENTRY
     <key>NSAppleEventsUsageDescription</key>
     <string>ctrl reads browser tabs and Finder selection on request via read-only Apple Events.</string>
 </dict>
@@ -83,10 +105,10 @@ elif security find-identity -v -p codesigning 2>/dev/null | grep -q "Apple Devel
 fi
 
 if [[ -n "$SIGN_ID" ]]; then
-  echo "==> Signing Ctrl.app with stable identity: $SIGN_ID"
+  echo "==> Signing $APP_NAME.app with stable identity: $SIGN_ID"
   codesign --force --deep --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP_DIR"
 else
-  echo "==> Signing Ctrl.app ad-hoc (NOTE: create a 'Ctrl Dev Signing' self-signed Code Signing cert in Keychain Access so Accessibility/Screen Recording grants persist across rebuilds)"
+  echo "==> Signing $APP_NAME.app ad-hoc (NOTE: create a 'Ctrl Dev Signing' self-signed Code Signing cert in Keychain Access so Accessibility/Screen Recording grants persist across rebuilds)"
   codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_DIR"
 fi
 

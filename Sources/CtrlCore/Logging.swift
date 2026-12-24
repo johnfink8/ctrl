@@ -32,7 +32,8 @@ public final class CtrlLogger: @unchecked Sendable {
     }
 
     public static var isRunningUnderXCTest: Bool {
-        NSClassFromString("XCTestCase") != nil || ProcessInfo.processInfo.processName.contains("PackageTests")
+        let process = ProcessInfo.processInfo.processName
+        return NSClassFromString("XCTestCase") != nil || process.contains("PackageTests") || process == "swiftpm-testing-helper"
     }
 
     public func log(_ level: LogLevel, _ component: String, _ message: String) {

@@ -12,8 +12,14 @@ import Foundation
 @MainActor
 public final class AgentHost {
     public internal(set) var state = HostState() {
-        didSet { if state != oldValue { send(.state(state)) } }
+        didSet {
+            guard state != oldValue else { return }
+            send(.state(state))
+            onStateChange(state)
+        }
     }
+    /// For the machine the core runs on to show how it is doing.
+    public var onStateChange: (HostState) -> Void = { _ in }
 
     let services: HostServices
     /// Only the core's own settings in here are meaningful. The client's keep their defaults.

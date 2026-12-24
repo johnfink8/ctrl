@@ -34,6 +34,8 @@ struct CtrlCLI {
                 try runSkills(rest)
             case "eval":
                 try await runEval(rest)
+            case "connect":
+                try await ConnectCommand.run(rest)
             case "-h", "--help", "help":
                 printUsage()
             default:
@@ -58,6 +60,7 @@ struct CtrlCLI {
           ctrl ask   [--dry-run | --live] [--persist] [--live-mic] [--url <base>] [--protocol openai|anthropic] [--model <id>] [--api-key <key>] [--no-ax] [--] "<prompt>"
           ctrl trace list [--limit <n>] | show <trace_id> | replay <trace_id> [--url <base>] [--protocol openai|anthropic] [--model <id>] [--api-key <key>]
           ctrl skills [list | show <name> | pending | approve <name> | reject <name>]
+          \(ConnectCommand.usage)
           ctrl eval  [--url <base>] [--protocol openai|anthropic] [--model <id>] [--api-key <key>] [<suite.json>]
 
         AUTH:

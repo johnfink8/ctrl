@@ -46,6 +46,7 @@ let package = Package(
         .library(name: "CtrlTTS", targets: ["CtrlTTS"]),
         .executable(name: "ctrl", targets: ["ctrl"]),
         .executable(name: "CtrlApp", targets: ["CtrlApp"]),
+        .executable(name: "CtrlCoreApp", targets: ["CtrlCoreApp"]),
         .executable(name: "CtrlFixtureApp", targets: ["CtrlFixtureApp"]),
     ],
     dependencies: [
@@ -117,12 +118,17 @@ let package = Package(
         ),
         .executableTarget(
             name: "ctrl",
-            dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAudio", "CtrlAgent"]
+            dependencies: ["CtrlCore", "CtrlLink", "CtrlSystem", "CtrlInference", "CtrlAudio", "CtrlAgent"]
         ),
         .executableTarget(
             name: "CtrlApp",
             dependencies: ["CtrlCore", "CtrlLink", "CtrlHost", "CtrlSystem", "CtrlHotkeys", "CtrlAudio", "CtrlTTS"],
             linkerSettings: [.linkedFramework("AppKit")]
+        ),
+        .executableTarget(
+            name: "CtrlCoreApp",
+            dependencies: ["CtrlCore", "CtrlLink", "CtrlHost", "CtrlSystem", "CtrlAgent", "CtrlTTS"],
+            linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("SystemConfiguration")]
         ),
         .executableTarget(
             name: "CtrlFixtureApp",
