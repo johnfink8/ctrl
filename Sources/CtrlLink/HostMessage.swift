@@ -23,7 +23,7 @@ public enum HostMessage: Codable, Equatable, Sendable {
     /// Sentences to expect audio for, outside an answer or notice.
     case speak([SpokenLine])
     case speechAudio(id: Int, SpeechAudio)
-    /// Go silent and ignore audio for sentences up to `through`. Always answered by `ClientMessage.speechEnded`.
+    /// Go silent and ignore audio for sentences up to `through`. Answered by `speechEnded`, unless that was already sent.
     case stopSpeaking(through: Int)
     /// The agent used its `pause` tool.
     case sessionControl(SessionControlAction)

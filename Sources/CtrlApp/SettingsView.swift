@@ -2,7 +2,7 @@ import AppKit
 import AVFoundation
 import CtrlAudio
 import CtrlCore
-import CtrlInference
+import CtrlLink
 import CtrlSystem
 import CtrlTTS
 import SwiftUI
@@ -60,7 +60,7 @@ struct SettingsRootView: View {
         .frame(minWidth: 720, minHeight: 520)
         .onAppear {
             controller.refreshPermissionsAndDevices()
-            controller.reloadMemorySnapshots()
+            controller.edit(.reload)
         }
     }
 }
@@ -87,13 +87,10 @@ private struct ServerSettingsPane: View {
         urlValidationError = nil
 
         let trimmedKey = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ok = controller.updateServerConnection(
-            url: u,
-            modelID: modelDraft,
-            newAPIKey: trimmedKey.isEmpty ? nil : trimmedKey
-        )
-        if ok && !trimmedKey.isEmpty {
-            apiKeyDraft = ""
+        let model = modelDraft
+        Task {
+            let saved = await controller.connect(to: u, modelID: model, newKey: trimmedKey.isEmpty ? nil : trimmedKey)
+            if saved && !trimmedKey.isEmpty { apiKeyDraft = "" }
         }
     }
 
@@ -105,7 +102,7 @@ private struct ServerSettingsPane: View {
     }
 
     private var statusDotColor: Color {
-        switch controller.serverConnectionState {
+        switch controller.core.connection {
         case .ready: return .green
         case .connecting: return .secondary
         case .warning: return .orange
@@ -129,7 +126,7 @@ private struct ServerSettingsPane: View {
     /// Applies the URL first, so the key is saved for the server on screen.
     private func saveSTTAPIKey() {
         let clean = sttAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !clean.isEmpty, commitSTTServerURL(), controller.setAPIKey(clean, for: .sttAPIKey) {
+        if !clean.isEmpty, commitSTTServerURL(), controller.setSTTKey(clean) {
             sttAPIKeyDraft = ""
         }
     }
@@ -168,14 +165,14 @@ private struct ServerSettingsPane: View {
                         } label: {
                             ZStack {
                                 Text("Connect")
-                                    .opacity(controller.isDiscoveringModels ? 0 : 1)
-                                if controller.isDiscoveringModels {
+                                    .opacity(controller.core.isCheckingServer ? 0 : 1)
+                                if controller.core.isCheckingServer {
                                     ProgressView()
                                         .controlSize(.small)
                                 }
                             }
                         }
-                        .disabled(controller.isDiscoveringModels)
+                        .disabled(controller.core.isCheckingServer)
                     }
                 }
                 if let urlValidationError {
@@ -190,7 +187,7 @@ private struct ServerSettingsPane: View {
                             "",
                             text: $apiKeyDraft,
                             prompt: Text(
-                                controller.hasInferenceAPIKey
+                                controller.core.hasInferenceKey
                                     ? "Saved for this server (type to replace)"
                                     : "Optional — saved in Keychain for this server"
                             )
@@ -202,12 +199,12 @@ private struct ServerSettingsPane: View {
                             .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         Button("Clear", role: .destructive) {
                             apiKeyDraft = ""
-                            _ = controller.setAPIKey(nil, for: .inferenceAPIKey)
+                            Task { await controller.setKey(.inference, nil) }
                         }
-                        .disabled(!controller.hasInferenceAPIKey)
+                        .disabled(!controller.core.hasInferenceKey)
                     }
                 }
-                if let err = controller.secretStoreError {
+                if let err = controller.core.keyError {
                     Text(err)
                         .font(.caption)
                         .foregroundStyle(.red)
@@ -218,12 +215,12 @@ private struct ServerSettingsPane: View {
                         Circle()
                             .fill(statusDotColor)
                             .frame(width: 8, height: 8)
-                        Text(controller.serverStatusText)
-                            .foregroundStyle(controller.serverConnectionState == .error ? .red : .secondary)
+                        Text(controller.core.connectionText)
+                            .foregroundStyle(controller.core.connection == .error ? .red : .secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .help(controller.serverStatusText)
+                    .help(controller.core.connectionText)
                 }
 
                 LabeledContent("Model") {
@@ -241,7 +238,7 @@ private struct ServerSettingsPane: View {
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { commitModelDraft() }
                         Menu("Models") {
-                            ForEach(controller.discoveredModels.map(\.id).sorted(), id: \.self) { id in
+                            ForEach(controller.core.modelIDs.sorted(), id: \.self) { id in
                                 Button(id) {
                                     modelDraft = id
                                     controller.applyConfig { $0.modelID = id }
@@ -250,7 +247,7 @@ private struct ServerSettingsPane: View {
                         }
                         .menuStyle(.borderlessButton)
                         .fixedSize()
-                        .disabled(controller.discoveredModels.isEmpty)
+                        .disabled(controller.core.modelIDs.isEmpty)
                         Button("Apply") { commitModelDraft() }
                             .disabled(modelDraft.trimmingCharacters(in: .whitespacesAndNewlines) == controller.config.modelID)
                     }
@@ -360,10 +357,15 @@ private struct ServerSettingsPane: View {
                             .disabled(sttAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             Button("Clear", role: .destructive) {
                                 sttAPIKeyDraft = ""
-                                _ = controller.setAPIKey(nil, for: .sttAPIKey)
+                                controller.setSTTKey(nil)
                             }
                             .disabled(!controller.hasSTTAPIKey)
                         }
+                    }
+                    if let err = controller.sttKeyError {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
                     }
                     LabeledContent("STT Model") {
                         TextField("", text: $sttModelDraft, prompt: Text("whisper-1"))
@@ -646,7 +648,7 @@ private struct InteractionSettingsPane: View {
                                 controller.testTTSVoice()
                             }
                         }
-                        if let status = controller.ttsStatus {
+                        if let status = controller.core.voiceStatus {
                             Text(status)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -693,7 +695,7 @@ private struct InteractionSettingsPane: View {
                                     "",
                                     text: $ttsAPIKeyDraft,
                                     prompt: Text(
-                                        controller.hasTTSAPIKey
+                                        controller.core.hasSpeechKey
                                             ? "Saved for this server (type to replace)"
                                             : "Blank = reuse inference key on same server"
                                     )
@@ -705,12 +707,12 @@ private struct InteractionSettingsPane: View {
                                 .disabled(ttsAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                 Button("Clear", role: .destructive) {
                                     ttsAPIKeyDraft = ""
-                                    _ = controller.setAPIKey(nil, for: .ttsAPIKey)
+                                    Task { await controller.setKey(.speech, nil) }
                                 }
-                                .disabled(!controller.hasTTSAPIKey)
+                                .disabled(!controller.core.hasSpeechKey)
                             }
                         }
-                        if let err = controller.secretStoreError {
+                        if let err = controller.core.keyError {
                             Text(err)
                                 .font(.caption)
                                 .foregroundStyle(.red)
@@ -791,8 +793,9 @@ private struct InteractionSettingsPane: View {
     /// Applies the URL first, so the key is saved for the server on screen.
     private func saveTTSAPIKey() {
         let clean = ttsAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !clean.isEmpty, commitTTSServerURL(), controller.setAPIKey(clean, for: .ttsAPIKey) {
-            ttsAPIKeyDraft = ""
+        guard !clean.isEmpty, commitTTSServerURL() else { return }
+        Task {
+            if await controller.setKey(.speech, clean) { ttsAPIKeyDraft = "" }
         }
     }
 }
@@ -839,12 +842,10 @@ private struct SafetySettingsPane: View {
                 permissionRow(
                     title: "Screen Recording",
                     subtitle: "Used on demand for visual queries, canvas/image apps, and screenshots.",
-                    granted: controller.hasScreenRecording,
+                    granted: controller.core.hasScreenRecording,
                     requestTitle: "Register & Prompt",
                     onRequest: {
-                        // Must call CGRequestScreenCaptureAccess() so macOS adds ctrl to the Screen Recording list!
-                        _ = ScreenCapturer.requestPermission()
-                        controller.refreshPermissionsAndDevices()
+                        controller.askForScreenRecording()
                     },
                     onOpenSettings: {
                         openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
@@ -985,18 +986,18 @@ private struct MemorySettingsPane: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Apply to New Thread") {
-                        Task { await controller.resetThreadAndWarmUp() }
+                        Task { await controller.startNewThread() }
                     }
                     .controlSize(.small)
                 }
             }
 
-            if !controller.pendingSkills.isEmpty {
-                Section("Pending Skill Approvals (\(controller.pendingSkills.count))") {
+            if !controller.skills.pending.isEmpty {
+                Section("Pending Skill Approvals (\(controller.skills.pending.count))") {
                     Text("Drafted after reading screen/app content — review before activating (or say \"save it\" / \"discard\" hands-free).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    ForEach(controller.pendingSkills, id: \.document.metadata.name) { pending in
+                    ForEach(controller.skills.pending, id: \.document.metadata.name) { pending in
                         let meta = pending.document.metadata
                         HStack(alignment: .top, spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -1020,18 +1021,18 @@ private struct MemorySettingsPane: View {
                             }
                             Spacer()
                             Button {
-                                controller.openSkillFile(meta)
+                                controller.open(.skill(name: meta.name, pending: true))
                             } label: {
                                 Image(systemName: "doc.text")
                             }
                             .buttonStyle(.plain)
                             .help("Inspect pending markdown draft")
                             Button("Approve") {
-                                controller.approvePendingSkill(name: meta.name)
+                                controller.edit(.approveSkill(meta.name))
                             }
                             .controlSize(.small)
                             Button("Discard", role: .destructive) {
-                                controller.rejectPendingSkill(name: meta.name)
+                                controller.edit(.rejectSkill(meta.name))
                             }
                             .controlSize(.small)
                         }
@@ -1039,25 +1040,25 @@ private struct MemorySettingsPane: View {
                 }
             }
 
-            Section("Skills (~/.ctrl/skills/ — \(controller.skills.count) indexed)") {
+            Section("Skills (~/.ctrl/skills/ — \(controller.skills.active.count) indexed)") {
                 HStack {
                     Text("Preference skills load directly into Zone 1; app & workflow skills load on demand. Start a New Thread to refresh cached Zone 1 after editing.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Reload") { controller.reloadSkills() }
+                    Button("Reload") { controller.edit(.reloadSkills) }
                         .controlSize(.small)
-                    Button("Open Folder") { controller.openSkillsFolder() }
+                    Button("Open Folder") { controller.open(.skillsFolder) }
                         .controlSize(.small)
                     Button("Apply to New Thread") {
-                        Task { await controller.resetThreadAndWarmUp() }
+                        Task { await controller.startNewThread() }
                     }
                     .controlSize(.small)
                 }
 
-                if !controller.skillDiagnostics.isEmpty {
+                if !controller.skills.diagnostics.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(controller.skillDiagnostics, id: \.self) { diag in
+                        ForEach(controller.skills.diagnostics, id: \.self) { diag in
                             Label(diag, systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
@@ -1065,13 +1066,13 @@ private struct MemorySettingsPane: View {
                     }
                 }
 
-                if controller.skills.isEmpty {
+                if controller.skills.active.isEmpty {
                     Text("No skills found yet.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
-                ForEach(controller.skills, id: \.name) { skill in
+                ForEach(controller.skills.active, id: \.name) { skill in
                     HStack(alignment: .top, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
@@ -1094,14 +1095,14 @@ private struct MemorySettingsPane: View {
                         }
                         Spacer()
                         Button {
-                            controller.openSkillFile(skill)
+                            controller.open(.skill(name: skill.name, pending: false))
                         } label: {
                             Image(systemName: "doc.text")
                         }
                         .buttonStyle(.plain)
                         .help("Open markdown file")
                         Button(role: .destructive) {
-                            controller.deleteSkill(name: skill.name)
+                            controller.edit(.deleteSkill(skill.name))
                         } label: {
                             Image(systemName: "trash")
                         }
@@ -1118,7 +1119,7 @@ private struct MemorySettingsPane: View {
                             .font(.caption)
                             .foregroundStyle(.orange)
                         Spacer()
-                        Button("Retry Migration") { controller.retryLegacyMigration() }
+                        Button("Retry Migration") { controller.edit(.retryRuleMigration) }
                             .controlSize(.small)
                     }
                     ForEach(controller.legacyAppRules, id: \.id) { rule in
@@ -1131,7 +1132,7 @@ private struct MemorySettingsPane: View {
                             }
                             Spacer()
                             Button(role: .destructive) {
-                                controller.deleteLegacyRule(id: rule.id)
+                                controller.edit(.deleteRule(rule.id))
                             } label: {
                                 Image(systemName: "trash")
                             }
@@ -1146,7 +1147,7 @@ private struct MemorySettingsPane: View {
                     TextField("Add custom term (e.g. app names, acronyms)", text: $newHotword)
                         .textFieldStyle(.roundedBorder)
                     Button("Pin Term") {
-                        controller.addHotword(term: newHotword, pinned: true)
+                        controller.edit(.addHotword(newHotword, pinned: true))
                         newHotword = ""
                     }
                 }
@@ -1158,13 +1159,13 @@ private struct MemorySettingsPane: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button {
-                            controller.togglePinHotword(hw)
+                            controller.edit(.pinHotword(hw.term, pinned: !hw.pinned))
                         } label: {
                             Image(systemName: hw.pinned ? "pin.fill" : "pin")
                         }
                         .buttonStyle(.plain)
                         Button(role: .destructive) {
-                            controller.deleteHotword(term: hw.term)
+                            controller.edit(.deleteHotword(hw.term))
                         } label: {
                             Image(systemName: "trash")
                         }
@@ -1177,7 +1178,7 @@ private struct MemorySettingsPane: View {
                 HStack {
                     TextField("Filter past sessions (leave blank for most recent)…", text: $historyQuery)
                         .textFieldStyle(.roundedBorder)
-                        .onChange(of: historyQuery) { _, q in controller.searchHistory(q) }
+                        .onChange(of: historyQuery) { _, q in controller.edit(.searchHistory(q)) }
                 }
                 if controller.historyResults.isEmpty {
                     Text(historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1202,7 +1203,7 @@ private struct MemorySettingsPane: View {
             }
 
             Section("System Inventory Snapshot") {
-                Text(controller.inventory.formattedPromptBlock())
+                Text(controller.inventoryText)
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
             }
@@ -1210,7 +1211,7 @@ private struct MemorySettingsPane: View {
         .formStyle(.grouped)
         .onAppear {
             profileDraft = controller.profileText
-            controller.reloadMemorySnapshots()
+            controller.edit(.reload)
         }
     }
 }

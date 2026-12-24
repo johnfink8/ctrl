@@ -174,15 +174,15 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         if refreshSystemDevices {
             controller.refreshPermissionsAndDevices()
         }
-        statusLineItem?.title = controller.serverStatusText
-        stopTaskItem?.isHidden = !controller.isTurnRunning
-        if controller.activeWatches.isEmpty {
+        statusLineItem?.title = controller.core.connectionText
+        stopTaskItem?.isHidden = !controller.core.isTurnRunning
+        if controller.core.watchLabels.isEmpty {
             cancelWatchesItem?.isHidden = true
-        } else if controller.activeWatches.count == 1 {
-            cancelWatchesItem?.title = "Cancel Watch: \(controller.activeWatches[0].label)"
+        } else if controller.core.watchLabels.count == 1 {
+            cancelWatchesItem?.title = "Cancel Watch: \(controller.core.watchLabels[0])"
             cancelWatchesItem?.isHidden = false
         } else {
-            cancelWatchesItem?.title = "Cancel All Watches (\(controller.activeWatches.count))"
+            cancelWatchesItem?.title = "Cancel All Watches (\(controller.core.watchLabels.count))"
             cancelWatchesItem?.isHidden = false
         }
         commandBarMenuItem?.title = "Command Bar… (\(controller.config.commandBarShortcut))"
@@ -232,7 +232,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleNewThread() {
         Task {
-            await controller.resetThreadAndWarmUp()
+            await controller.startNewThread()
             refreshMenuState()
         }
     }
@@ -251,7 +251,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
             win.contentView = NSHostingView(rootView: TracesInspectorView(controller: controller))
             tracesWindow = win
         }
-        controller.reloadTraces()
+        controller.edit(.reloadTraces)
         NSApp.activate(ignoringOtherApps: true)
         tracesWindow?.makeKeyAndOrderFront(nil)
     }
@@ -261,7 +261,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleOpenRepliesLog() {
-        controller.openRepliesLog()
+        controller.open(.repliesLog)
     }
 
     @objc private func handleSettings() {
@@ -285,7 +285,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
             settingsWindow = win
         }
         controller.refreshPermissionsAndDevices()
-        controller.reloadMemorySnapshots()
+        controller.edit(.reload)
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
     }

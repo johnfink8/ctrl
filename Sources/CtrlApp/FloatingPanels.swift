@@ -100,10 +100,10 @@ final class AmbientHUDManager {
         let feedEntries = controller.answerDeck.visibleEntries
         if !feedEntries.isEmpty {
             nextLayout = .answer
-            let hasStatusBanner = (state != .idle) || !controller.utteranceQueue.isEmpty
+            let hasStatusBanner = (state != .idle) || !controller.core.queuedPreview.isEmpty
             let screenHeight = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 900
             size = Self.measureFeedSize(for: feedEntries, hasStatusBanner: hasStatusBanner, screenHeight: screenHeight)
-            dismissOnClickAway = !controller.isTurnRunning && !controller.isCapturingVoice
+            dismissOnClickAway = !controller.core.isTurnRunning && !controller.isCapturingVoice
         } else {
             switch state {
             case .idle:
@@ -446,7 +446,7 @@ struct AnswerCardView: View {
     }
 
     private var hasInlineStatus: Bool {
-        controller.hudState != .idle || !controller.utteranceQueue.isEmpty
+        controller.hudState != .idle || !controller.core.queuedPreview.isEmpty
     }
 
     private var isAnyStreaming: Bool {
@@ -586,9 +586,9 @@ struct AnswerCardView: View {
             case .idle:
                 EmptyView()
             }
-            if !controller.utteranceQueue.isEmpty {
+            if !controller.core.queuedPreview.isEmpty {
                 Spacer(minLength: 4)
-                Text("Queued: \(controller.utteranceQueue.previewText)")
+                Text("Queued: \(controller.core.queuedPreview)")
                     .font(.system(size: 11))
                     .lineLimit(1)
                     .truncationMode(.tail)

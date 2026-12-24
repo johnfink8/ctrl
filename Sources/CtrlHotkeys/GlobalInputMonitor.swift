@@ -1,5 +1,6 @@
 import CoreGraphics
 import CtrlCore
+import CtrlSystem
 import Foundation
 
 /// Reads the current keyboard state directly, independent of the keyboard hook.

@@ -3,7 +3,7 @@ import CtrlCore
 import Foundation
 import Testing
 
-@testable import CtrlSystem
+@testable import CtrlHotkeys
 
 private final class Recorder<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()

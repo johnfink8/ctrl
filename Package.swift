@@ -42,6 +42,7 @@ let package = Package(
         .library(name: "CtrlAgent", targets: ["CtrlAgent"]),
         .library(name: "CtrlLink", targets: ["CtrlLink"]),
         .library(name: "CtrlHost", targets: ["CtrlHost"]),
+        .library(name: "CtrlHotkeys", targets: ["CtrlHotkeys"]),
         .library(name: "CtrlTTS", targets: ["CtrlTTS"]),
         .executable(name: "ctrl", targets: ["ctrl"]),
         .executable(name: "CtrlApp", targets: ["CtrlApp"]),
@@ -81,7 +82,7 @@ let package = Package(
         ),
         .target(
             name: "CtrlAudio",
-            dependencies: ["CtrlCore", "CtrlInference"],
+            dependencies: ["CtrlCore", "CtrlLink", "CtrlInference"],
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("Speech"),
@@ -102,6 +103,10 @@ let package = Package(
             dependencies: ["CtrlCore", "CtrlLink", "CtrlSystem", "CtrlInference", "CtrlAgent"]
         ),
         .target(
+            name: "CtrlHotkeys",
+            dependencies: ["CtrlCore", "CtrlSystem"]
+        ),
+        .target(
             name: "MisakiG2P",
             exclude: ["LICENSE", "README.md"],
             swiftSettings: [.swiftLanguageMode(.v5)]
@@ -116,7 +121,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "CtrlApp",
-            dependencies: ["CtrlCore", "CtrlLink", "CtrlHost", "CtrlSystem", "CtrlInference", "CtrlAudio", "CtrlAgent", "CtrlTTS"],
+            dependencies: ["CtrlCore", "CtrlLink", "CtrlHost", "CtrlSystem", "CtrlHotkeys", "CtrlAudio", "CtrlTTS"],
             linkerSettings: [.linkedFramework("AppKit")]
         ),
         .executableTarget(
@@ -143,7 +148,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CtrlAudioTests",
-            dependencies: ["CtrlCore", "CtrlAudio"],
+            dependencies: ["CtrlCore", "CtrlLink", "CtrlAudio"],
             swiftSettings: testSwiftSettings,
             linkerSettings: testLinkerSettings
         ),
@@ -156,6 +161,12 @@ let package = Package(
         .testTarget(
             name: "CtrlAgentTests",
             dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent"],
+            swiftSettings: testSwiftSettings,
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
+            name: "CtrlHotkeysTests",
+            dependencies: ["CtrlCore", "CtrlHotkeys"],
             swiftSettings: testSwiftSettings,
             linkerSettings: testLinkerSettings
         ),

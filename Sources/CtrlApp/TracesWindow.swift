@@ -40,7 +40,7 @@ struct TracesInspectorView: View {
             .navigationTitle("Traces")
             .toolbar {
                 Button {
-                    controller.reloadTraces()
+                    controller.edit(.reloadTraces)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -80,7 +80,7 @@ struct TracesInspectorView: View {
         }
         .frame(minWidth: 680, minHeight: 420)
         .onAppear {
-            controller.reloadTraces()
+            controller.edit(.reloadTraces)
             if selectedTraceID == nil { selectedTraceID = controller.traces.first?.id }
         }
     }
