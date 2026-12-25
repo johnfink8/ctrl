@@ -246,6 +246,7 @@ struct CtrlCoreTests {
         host.apiProtocol = .anthropic
         host.serverBaseURL = URL(string: "http://elsewhere/v1")!
         host.modelID = "m"
+        host.contextLimit = 50_000
         host.thinkingMode = .off
         host.thinkingParameterStyle = .standard
         host.coordinateSpace = .pixels

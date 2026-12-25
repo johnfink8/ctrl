@@ -179,6 +179,7 @@ extension AgentHost {
                 }
             }
             await updateWatches()
+            await noteConversationSize()
             let running = work.filter { !$0.isFinished }
             lastTurnStartedWork = running.contains { !earlierWork.contains($0.id) }
             workBeforeTurn = Set(running.map(\.id))
@@ -305,6 +306,7 @@ extension AgentHost {
             guard !Task.isCancelled, let self, !self.state.isTurnRunning, !self.userIsTalking else { return }
             do {
                 guard let tidied = try await coordinator.tidyUp() else { return }
+                await self.noteConversationSize()
                 CtrlLogger.shared.info(
                     "journal",
                     "Wrote \(tidied.entry?.text.count ?? 0) characters: hotwords=\(tidied.hotwords) skills=\(tidied.skills) trimmed=\(tidied.trimmed)"

@@ -24,15 +24,16 @@ struct ConversationTests {
         func start(
             _ model: InferenceBackend, background: BackgroundWork? = nil, prompt: String = "System.",
             tools: [ToolDefinition] = ToolRegistry.tier1Tools, build: String = "one", speaks: Bool = false,
-            desktop: FixtureDesktopEnvironment? = nil, limits: AgentLimits = AgentLimits(toolWaitSeconds: 0.05)
+            desktop: FixtureDesktopEnvironment? = nil, contextLimit: Int? = nil
         ) throws -> TurnCoordinator {
             var config = HostSettings()
+            config.contextLimit = contextLimit
             config.modelID = "model"
             config.ttsEnabled = speaks
             return try TurnCoordinator(
                 inference: model, environment: desktop ?? FixtureDesktopEnvironment(initial: .init(appName: "Notes", bundleID: "com.apple.Notes", elements: [])),
                 store: store, skillStore: skills, background: background, config: config, systemPrompt: prompt,
-                journalPrompt: "Write your journal since {since}.", tools: tools, limits: limits, build: build,
+                journalPrompt: "Write your journal since {since}.", tools: tools, limits: AgentLimits(toolWaitSeconds: 0.05), build: build,
                 clock: { [clock] in clock.date }
             )
         }
@@ -416,7 +417,7 @@ struct ConversationTests {
             [Self.answer("One. \(long)", tokens: 700), Self.answer("Two. \(long)", tokens: 1_400), Self.journal("Did one and two."), Self.answer("Three. \(long)", tokens: 2_100),
              Self.answer("Four.", tokens: 1_100), Self.answer("Five.")]
         )
-        let agent = try lab.start(model, prompt: "S.", tools: [], limits: AgentLimits(assumedContextWindow: 2_500))
+        let agent = try lab.start(model, prompt: "S.", tools: [], contextLimit: 2_500)
         _ = await agent.runTurn(userText: "First")
         _ = await agent.runTurn(userText: "Second")
         #expect(try await agent.tidyUp()?.entry != nil)
@@ -445,13 +446,44 @@ struct ConversationTests {
         let lab = try Lab()
         let long = String(repeating: "word ", count: 400)
         let model = ScriptedInferenceBackend([Self.answer("One. \(long)", tokens: 900), Self.answer("Two. \(long)", tokens: 1_800), Self.journal("Did both."), Self.answer(tokens: 900)])
-        let agent = try lab.start(model, prompt: "S.", tools: [], limits: AgentLimits(assumedContextWindow: 2_500))
+        let agent = try lab.start(model, prompt: "S.", tools: [], contextLimit: 2_500)
         _ = await agent.runTurn(userText: "First")
         _ = await agent.runTurn(userText: "Second")
         let tidied = try #require(try await agent.tidyUp())
         #expect(tidied.trimmed)
         #expect(model.recordedRequests.count == 4, "the model reads it again right away")
         #expect(!(await agent.thread.messages).contains { Self.text($0).contains("One. ") })
+    }
+
+    @Test("The limit is what the settings say, up to what the model can read; without either, only the server says when it is too long",
+          arguments: [(8_000, nil, 8_000), (nil, 10_000, 10_000), (8_000, 10_000, 8_000), (20_000, 10_000, 10_000), (nil, nil, nil)] as [(Int?, Int?, Int?)])
+    func limit(setting: Int?, window: Int?, limit: Int?) async throws {
+        let agent = try Lab().start(ScriptedInferenceBackend([]), prompt: "S.", tools: [], contextLimit: setting)
+        await agent.setContextWindow(window)
+        #expect(await agent.roomForConversation == limit.map { $0 / 5 * 4 })
+    }
+
+    @Test("A new limit counts from the next request on")
+    func newLimit() async throws {
+        let lab = try Lab()
+        let long = String(repeating: "word ", count: 400)
+        let model = ScriptedInferenceBackend([
+            Self.answer("One. \(long)", tokens: 900), Self.answer("Two. \(long)", tokens: 1_800), Self.journal("Did both."), Self.answer("Three.", tokens: 1_900), Self.answer("Four.", tokens: 1_000),
+        ])
+        let agent = try lab.start(model, prompt: "S.", tools: [])
+        _ = await agent.runTurn(userText: "First")
+        _ = await agent.runTurn(userText: "Second")
+        #expect(try await agent.tidyUp()?.trimmed == false)
+        _ = await agent.runTurn(userText: "Third")
+        #expect(await agent.conversationTokens >= 1_900)
+        #expect(await agent.thread.messages.contains { Self.text($0).contains("One. ") })
+
+        var config = await agent.config
+        config.contextLimit = 2_000
+        await agent.updateConfig(config)
+        _ = await agent.runTurn(userText: "Fourth")
+        #expect(!(await agent.thread.messages).contains { Self.text($0).contains("One. ") })
+        #expect(Self.text(await agent.thread.messages.first).contains("Did both."))
     }
 
     @Test("Only the newest journal entries stand at the start, and it says where the older ones are")
@@ -464,6 +496,26 @@ struct ConversationTests {
         #expect(text.contains("`search_history` finds it"))
         #expect(text.components(separatedBy: "</journal>").count == 2)
         #expect(thread.messages.count == 2 && thread.header.front == 2 && thread.header.journaled == 2)
+    }
+
+    @Test("A journal in front that a lowered limit has no room for gets shorter, and trimming ends when there is nothing left to gain")
+    func shorterFront() throws {
+        var thread = ThreadSession(systemPrompt: "S.")
+        let entries = (1...5).map { JournalEntry(id: Int64($0), startedAt: Double($0) * 86_400, endedAt: Double($0) * 86_400 + 60, text: "Day \($0). \(String(repeating: "x", count: 1_000))") }
+        thread.putInFront(entries, room: 10_000, at: 0)
+        thread.appendUserTurn([UserWords("Latest request", source: .commandBar)], observation: nil)
+        #expect(Self.text(thread.messages.first).contains("Day 1."))
+
+        #expect(thread.trim(to: 0, journalRoom: 2_500) { _ in entries })
+        let front = Self.text(thread.messages.first)
+        #expect(!front.contains("Day 3.") && front.contains("Day 4.") && front.contains("Day 5."))
+        #expect(thread.messages.count == 3 && Self.text(thread.messages.last).contains("Latest request"))
+
+        #expect(thread.trim(to: 0, journalRoom: 100) { _ in entries })
+        #expect(Self.text(thread.messages.first).contains("Day 5."))
+        let least = thread.messages
+        #expect(!thread.trim(to: 0, journalRoom: 100) { _ in entries })
+        #expect(thread.messages == least)
     }
 
     // MARK: - Looking Back

@@ -17,7 +17,7 @@ extension AgentHost {
         if addressChanged || old.ttsServerURL != config.ttsServerURL { refreshSavedKeys() }
 
         if addressChanged || old.thinkingParameterStyle != config.thinkingParameterStyle {
-            if addressChanged { state.modelIDs = [] }
+            if addressChanged { forgetModels() }
             reconnect()
         } else if let coordinator {
             let latest = config
@@ -30,6 +30,11 @@ extension AgentHost {
 
         if !config.ttsEnabled || old.ttsBackend != config.ttsBackend { speech.stop() }
         speech.prepare(for: config)
+    }
+
+    private func forgetModels() {
+        state.modelIDs = []
+        state.contextWindow = nil
     }
 
     private func saveSettings() {
@@ -141,7 +146,7 @@ extension AgentHost {
         refreshSavedKeys()
 
         if urlChanged || newKey != nil {
-            if urlChanged { state.modelIDs = [] }
+            if urlChanged { forgetModels() }
             reconnect()
         } else {
             let latest = config
@@ -165,6 +170,11 @@ extension AgentHost {
     private func report(_ connection: ServerConnectionState, _ text: String) {
         state.connection = connection
         state.connectionText = text
+    }
+
+    func noteConversationSize() async {
+        guard let tokens = await coordinator?.conversationTokens else { return }
+        state.conversationTokens = tokens
     }
 
     /// Lists the server's models, picks one if none is chosen, and has it read the conversation.
@@ -211,8 +221,10 @@ extension AgentHost {
                 return
             }
             let model = config.modelID
-            await coordinator.setContextWindow(models.first { $0.id == model }?.nCtx)
+            state.contextWindow = models.first { $0.id == model }?.nCtx
+            await coordinator.setContextWindow(state.contextWindow)
             let warm = try await coordinator.warmUpThread()
+            await noteConversationSize()
             guard check == serverCheck else { return }
             let ttft = warm.ttftMs.map { String(format: "%.0fms", $0) } ?? "ready"
             report(.ready, "\(model) • Ready (warmed \(ttft))")

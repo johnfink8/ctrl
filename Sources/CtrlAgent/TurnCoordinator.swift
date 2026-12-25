@@ -1577,17 +1577,13 @@ public struct AgentLimits: Sendable {
     public var toolWaitSeconds: TimeInterval
     /// How long a turn keeps asking a model server that fails. One that restarts needs a minute or two.
     public var serverPatienceSeconds: TimeInterval
-    /// How much conversation, in tokens, to allow a model whose server doesn't say how much it can read.
-    public var assumedContextWindow: Int
 
     public init(
         toolWaitSeconds: TimeInterval = 1,
-        serverPatienceSeconds: TimeInterval = 300,
-        assumedContextWindow: Int = 128_000
+        serverPatienceSeconds: TimeInterval = 300
     ) {
         self.toolWaitSeconds = toolWaitSeconds
         self.serverPatienceSeconds = serverPatienceSeconds
-        self.assumedContextWindow = assumedContextWindow
     }
 }
 
@@ -1705,7 +1701,7 @@ public actor TurnCoordinator {
         let standing = try Self.currentStanding(store: store, skills: skillStore, inventory: inventory, speaks: config.ttsEnabled)
         guard let saved = try store.loadConversation() else {
             thread = ThreadSession(prompt: systemPrompt, standing: standing)
-            thread.putInFront(try store.journal(), room: limits.assumedContextWindow / 10 * 4, at: clock().timeIntervalSince1970)
+            thread.putInFront(try store.journal(), room: config.contextLimit.map { $0 / 10 * 4 } ?? .max, at: clock().timeIntervalSince1970)
             try store.ensureThread(id: thread.id)
             return
         }
@@ -2257,7 +2253,7 @@ public actor TurnCoordinator {
                 )
                 // It ran out of room for the conversation and the reply together.
                 let used = response.usage.promptTokens + response.usage.completionTokens
-                if used >= roomForConversation, makeRoom() {
+                if let room = roomForConversation, used >= room, makeRoom() {
                     await save()
                     continue
                 }
@@ -3890,7 +3886,7 @@ public actor TurnCoordinator {
 
     /// Asks the model for its next step, making room first if the conversation has filled up what it can read.
     private func askModel(options: ChatRequestOptions, onEvent: (@Sendable (TurnEvent) -> Void)?) async throws -> ChatResponse {
-        if lastPromptTokens >= roomForConversation, makeRoom() { await save() }
+        if let room = roomForConversation, lastPromptTokens >= room, makeRoom() { await save() }
         while true {
             thread.prepare(for: modelIdentity)
             if takesLongToRead { onEvent?(.status(Self.readingBack)) }

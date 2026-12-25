@@ -163,6 +163,9 @@ extension TurnCoordinator {
 
     private var toolBytes: Int { tools.reduce(0) { $0 + $1.description.utf8.count } }
 
+    /// About how long the conversation is. Zero until the model has read it.
+    public var conversationTokens: Int { lastPromptTokens == 0 ? 0 : estimatedTokens }
+
     var estimatedTokens: Int { max(lastPromptTokens, Int(Double(thread.size + toolBytes) / bytesPerToken)) }
 
     /// How long the server may stay silent. It says nothing while it reads, and it may have to read everything again.
@@ -173,22 +176,25 @@ extension TurnCoordinator {
 
     // MARK: - Making Room
 
-    /// How long the conversation may get. The last fifth of what the model can read is for what it writes.
-    var roomForConversation: Int { readableTokens / 5 * 4 }
+    /// How long the conversation may get. The last fifth of the limit is for what the model writes.
+    /// Nil if there is no limit that ctrl knows of. Then the server says when it is too long.
+    var roomForConversation: Int? { contextLimit.map { $0 / 5 * 4 } }
 
-    private var readableTokens: Int { contextWindow ?? limits.assumedContextWindow }
+    /// What the settings say, but never more than the model can read.
+    private var contextLimit: Int? { [config.contextLimit, contextWindow].compactMap { $0 }.min() }
 
-    /// Cuts the conversation to about half of what the model can read. What the journal covers goes first; if that is not
+    /// Cuts the conversation to about half of the limit. What the journal covers goes first; if that is not
     /// enough, old results are emptied. Returns whether anything went.
     func makeRoom() -> Bool {
         let before = estimatedTokens
-        let target = min(readableTokens, before) / 2
+        let limit = min(contextLimit ?? before, before)
+        let target = limit / 2
         func bytes(_ tokens: Int) -> Int { Int(Double(tokens) * bytesPerToken) }
         var changed = false
         do {
             let standing = try currentStanding()
             let fixed = systemPrompt.utf8.count + toolBytes
-            if try thread.trim(to: max(0, bytes(target) - fixed), journalRoom: bytes(readableTokens / 10), journal: store.journal(before:)) {
+            if try thread.trim(to: max(0, bytes(target) - fixed), journalRoom: bytes((contextLimit ?? before) / 10), journal: store.journal(before:)) {
                 thread.rewriteFirstPart(prompt: systemPrompt, standing: standing)
                 loadedSkillFingerprints = loadedSkillFingerprints.filter { thread.holds(skill: $0.key) }
                 changed = true
@@ -226,7 +232,7 @@ extension TurnCoordinator {
         await wakeUp()
         var tidied = try await writeJournal()
 
-        if lastPromptTokens >= readableTokens / 10 * 7 {
+        if let contextLimit, lastPromptTokens >= contextLimit / 10 * 7 {
             if makeRoom() {
                 tidied = tidied ?? Tidied()
                 tidied?.trimmed = true

@@ -5,6 +5,7 @@ import CtrlSystem
 import Foundation
 import Testing
 
+@testable import CtrlAgent
 @testable import CtrlHost
 
 @Suite("Watches")
@@ -119,6 +120,29 @@ struct SetupTests {
         #expect(lab.saved.last?.modelID == "qwen")
         let told = lab.received.compactMap { if case .settings(let settings) = $0 { settings.modelID } else { nil } }
         #expect(told == ["qwen"])
+    }
+
+    @Test("The client learns how much the model can read, and nothing old after a change of server")
+    func contextWindow() async throws {
+        let lab = try HostLab { $0.modelID = "qwen" }
+        lab.model.models = .success([ModelInfo(id: "other", nCtx: 1_000), ModelInfo(id: "qwen", nCtx: 262_144)])
+        await lab.host.start()
+        #expect(lab.state.contextWindow == 262_144)
+        #expect(await lab.host.coordinator?.contextWindow == 262_144)
+        let length = lab.state.conversationTokens
+        #expect(length > 0)
+        lab.host.receive(.submit(text: String(repeating: "Tell me more. ", count: 500), source: .commandBar))
+        await eventually("the longer conversation") { !lab.state.isTurnRunning && lab.state.conversationTokens > length + 1_000 }
+
+        lab.model.models = .failure(.httpStatus(401, "{}"))
+        var settings = lab.host.config
+        settings.serverBaseURL = URL(string: "http://localhost:9/v1")!
+        settings.contextLimit = 50_000
+        lab.host.receive(.changeSettings(settings))
+        await eventually("the new server") { lab.state.connection == .error }
+        #expect(lab.state.contextWindow == nil)
+        #expect(await lab.host.coordinator?.roomForConversation == 40_000)
+        #expect(lab.saved.last?.contextLimit == 50_000)
     }
 
     @Test("A server that refuses the key says so")

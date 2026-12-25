@@ -243,16 +243,17 @@ public struct ThreadSession: Sendable {
     mutating func trim(to target: Int, journalRoom: Int, journal: (_ before: Double) throws -> [JournalEntry]) rethrows -> Bool {
         let sizes = messages.map(Self.size)
         let last = min(header.journaled, messages.count - 1)
-        guard header.front < last else { return false }
         var left = sizes.dropFirst(header.front).reduce(0, +)
-        var cut: Int?
-        for index in header.front + 1...last {
+        // The journal in front may be longer than there is room for now, if the limit was lowered.
+        var cut = header.front < messages.count && sizes.prefix(header.front).reduce(0, +) > journalRoom ? header.front : nil
+        for index in sizes.indices where index > header.front && index <= last {
             left -= sizes[index - 1]
             guard startsRequest(index) else { continue }
             cut = index
             if left <= target { break }
         }
         guard let cut else { return false }
+        let before = self
 
         let entries = try journal(times[cut])
         let at = times[cut]
@@ -263,6 +264,10 @@ public struct ThreadSession: Sendable {
         header.journaled = max(0, header.journaled - cut)
         header.front = 0
         putInFront(entries, room: journalRoom, at: at)
+        guard size < before.size else {
+            self = before
+            return false
+        }
         dropSignedThinking(after: -1)
         forgetScreen()
         unsaved = 0

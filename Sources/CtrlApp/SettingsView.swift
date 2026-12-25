@@ -71,6 +71,7 @@ private struct ServerSettingsPane: View {
     @State private var urlValidationError: String?
     @State private var apiKeyDraft: String = ""
     @State private var modelDraft: String = ""
+    @State private var limitDraft: String = ""
     @State private var sttURLDraft: String = ""
     @State private var sttURLValidationError: String?
     @State private var sttAPIKeyDraft: String = ""
@@ -97,6 +98,30 @@ private struct ServerSettingsPane: View {
         if clean != controller.coreSettings?.modelID {
             controller.changeCoreSettings { $0.modelID = clean }
         }
+    }
+
+    /// The limit as typed, with or without separators. Nil if it is not a number of tokens, `.some(nil)` if there is none.
+    private var typedLimit: Int?? {
+        let digits = limitDraft.filter { !$0.isWhitespace && !",.'".contains($0) }
+        if digits.isEmpty { return .some(nil) }
+        guard let limit = Int(digits), limit > 0 else { return nil }
+        return .some(limit)
+    }
+
+    private func commitLimitDraft() {
+        guard let limit = typedLimit else { return }
+        if limit != controller.coreSettings?.contextLimit { controller.changeCoreSettings { $0.contextLimit = limit } }
+        limitDraft = limit?.formatted() ?? ""
+    }
+
+    private func limitNote(_ core: HostSettings) -> String {
+        guard typedLimit != nil else { return "Enter a number of tokens, or leave it empty to use all the model can read." }
+        var note = "ctrl shortens the oldest part of its conversation before it gets this long."
+        if let window = controller.core.contextWindow, let limit = core.contextLimit, limit > window {
+            note += " This model can only read \(window.formatted()), so that is the limit."
+        }
+        if controller.core.conversationTokens > 0 { note += " It is about \(controller.core.conversationTokens.formatted()) tokens long now." }
+        return note
     }
 
     private var statusDotColor: Color {
@@ -254,6 +279,24 @@ private struct ServerSettingsPane: View {
                         }
                     }
 
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("Context Limit") {
+                            HStack(spacing: 8) {
+                                TextField("", text: $limitDraft, prompt: Text(controller.core.contextWindow?.formatted() ?? "All the model can read"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .onSubmit { commitLimitDraft() }
+                                Text("tokens")
+                                    .foregroundStyle(.secondary)
+                                Button("Apply") { commitLimitDraft() }
+                                    .disabled(typedLimit == nil || typedLimit == .some(core.contextLimit))
+                            }
+                        }
+                        Text(limitNote(core))
+                            .font(.caption)
+                            .foregroundStyle(typedLimit == nil ? .red : .secondary)
+                    }
+
                     Picker("Thinking Mode", selection: Binding(
                         get: { core.thinkingMode },
                         set: { m in controller.changeCoreSettings { $0.thinkingMode = m } }
@@ -388,6 +431,7 @@ private struct ServerSettingsPane: View {
             sttModelDraft = controller.config.sttModelID
         }
         .onChange(of: controller.coreSettings?.modelID, initial: true) { _, next in modelDraft = next ?? "" }
+        .onChange(of: controller.coreSettings?.contextLimit, initial: true) { _, next in limitDraft = next?.formatted() ?? "" }
         .onChange(of: controller.coreSettings?.serverBaseURL, initial: true) { _, next in urlDraft = next?.absoluteString ?? "" }
     }
 }

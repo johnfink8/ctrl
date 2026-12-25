@@ -14,6 +14,8 @@ public struct HostSettings: StoredSettings {
     public var apiProtocol = APIProtocol.openAICompatible
     public var serverBaseURL = Ctrl.defaultServerURL
     public var modelID = Ctrl.defaultModelID
+    /// How long the conversation may get, in tokens. Nil: as long as the server says the model can read.
+    public var contextLimit: Int?
     public var thinkingMode = ThinkingMode.on
     public var thinkingParameterStyle = ThinkingParameterStyle.auto
     public var coordinateSpace = CoordinateSpace.norm1000
@@ -40,6 +42,7 @@ public struct HostSettings: StoredSettings {
         try saved.read(.apiProtocol, into: &apiProtocol)
         try saved.read(.serverBaseURL, into: &serverBaseURL)
         try saved.read(.modelID, into: &modelID)
+        try saved.read(.contextLimit, into: &contextLimit)
         try saved.read(.thinkingMode, into: &thinkingMode)
         try saved.read(.thinkingParameterStyle, into: &thinkingParameterStyle)
         try saved.read(.coordinateSpace, into: &coordinateSpace)

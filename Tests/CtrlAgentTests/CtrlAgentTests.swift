@@ -892,9 +892,10 @@ struct CtrlAgentTests {
             refusesOver: serverSaysSo ? 40_000 : .max
         )
         let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Finder", bundleID: "com.apple.finder", elements: []))
+        var config = HostSettings()
+        config.contextLimit = serverSaysSo ? nil : 1_000
         let coord = try TurnCoordinator(
-            inference: model, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.",
-            limits: AgentLimits(assumedContextWindow: 1_000)
+            inference: model, environment: env, store: try CtrlStore(path: ":memory:"), config: config, systemPrompt: "System."
         )
         let res = await coord.runTurn(userText: "Work through all of it", captureAX: false)
         #expect(res.status == .completed)

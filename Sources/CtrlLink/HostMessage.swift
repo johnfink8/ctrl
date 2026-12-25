@@ -61,6 +61,10 @@ public struct HostState: Codable, Equatable, Sendable {
     public var connectionText = "Connecting…"
     public var isCheckingServer = false
     public var modelIDs: [String] = []
+    /// How much the model can read, in tokens, if its server says so.
+    public var contextWindow: Int?
+    /// How long the conversation is now, in tokens. Zero until the model has read it.
+    public var conversationTokens = 0
     public var hasInferenceKey = false
     public var hasSpeechKey = false
     public var keyError: String?
