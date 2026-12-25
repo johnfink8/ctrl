@@ -123,7 +123,6 @@ public struct StoredWatchRecord: Codable, Equatable, Sendable {
     public var pattern: String?
     public var wakeup: String
     public var onTrigger: String?
-    public var createdInUntrustedThread: Bool
     public var createdAt: Double
     /// When a timer goes off, or when a watch gives up. A watch without one waits until it happens.
     public var expiresAt: Double?
@@ -139,7 +138,6 @@ public struct StoredWatchRecord: Codable, Equatable, Sendable {
         pattern: String? = nil,
         wakeup: String,
         onTrigger: String? = nil,
-        createdInUntrustedThread: Bool = false,
         createdAt: Double,
         expiresAt: Double?,
         baseline: String? = nil
@@ -152,7 +150,6 @@ public struct StoredWatchRecord: Codable, Equatable, Sendable {
         self.pattern = pattern
         self.wakeup = wakeup
         self.onTrigger = onTrigger
-        self.createdInUntrustedThread = createdInUntrustedThread
         self.createdAt = createdAt
         self.expiresAt = expiresAt
         self.baseline = baseline
@@ -208,7 +205,7 @@ public final class CtrlStore: @unchecked Sendable {
 
     // MARK: - Schema
 
-    public static let currentSchemaVersion: Int32 = 5
+    public static let currentSchemaVersion: Int32 = 6
 
     private func migrate() throws {
         // Set C-level busy_timeout immediately before any PRAGMA or DDL.
@@ -319,6 +316,10 @@ public final class CtrlStore: @unchecked Sendable {
                 if versionInTx < 5 {
                     try migrateV4ToV5()
                     versionInTx = 5
+                }
+                if versionInTx < 6 {
+                    try exec("ALTER TABLE watches DROP COLUMN created_in_untrusted_thread;")
+                    versionInTx = 6
                 }
                 try exec("PRAGMA user_version = \(Self.currentSchemaVersion);")
                 try exec("COMMIT;")
@@ -751,8 +752,8 @@ public final class CtrlStore: @unchecked Sendable {
         let stmt = try prepare("""
         INSERT INTO watches (
             id, kind, condition, label, target, pattern, wakeup, on_trigger,
-            created_in_untrusted_thread, created_at, expires_at, baseline
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            created_at, expires_at, baseline
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             kind = excluded.kind,
             condition = excluded.condition,
@@ -761,7 +762,6 @@ public final class CtrlStore: @unchecked Sendable {
             pattern = excluded.pattern,
             wakeup = excluded.wakeup,
             on_trigger = excluded.on_trigger,
-            created_in_untrusted_thread = excluded.created_in_untrusted_thread,
             created_at = excluded.created_at,
             expires_at = excluded.expires_at,
             baseline = excluded.baseline
@@ -775,14 +775,13 @@ public final class CtrlStore: @unchecked Sendable {
         bindOptionalText(stmt, 6, record.pattern)
         bindText(stmt, 7, record.wakeup)
         bindOptionalText(stmt, 8, record.onTrigger)
-        sqlite3_bind_int(stmt, 9, record.createdInUntrustedThread ? 1 : 0)
-        sqlite3_bind_double(stmt, 10, record.createdAt)
+        sqlite3_bind_double(stmt, 9, record.createdAt)
         if let expiresAt = record.expiresAt {
-            sqlite3_bind_double(stmt, 11, expiresAt)
+            sqlite3_bind_double(stmt, 10, expiresAt)
         } else {
-            sqlite3_bind_null(stmt, 11)
+            sqlite3_bind_null(stmt, 10)
         }
-        bindOptionalText(stmt, 12, record.baseline)
+        bindOptionalText(stmt, 11, record.baseline)
         try stepDone(stmt)
     }
 
@@ -800,7 +799,7 @@ public final class CtrlStore: @unchecked Sendable {
         defer { lock.unlock() }
         let stmt = try prepare("""
         SELECT id, kind, condition, label, target, pattern, wakeup, on_trigger,
-               created_in_untrusted_thread, created_at, expires_at, baseline
+               created_at, expires_at, baseline
         FROM watches ORDER BY created_at ASC
         """)
         defer { sqlite3_finalize(stmt) }
@@ -815,10 +814,9 @@ public final class CtrlStore: @unchecked Sendable {
                 pattern: optionalText(stmt, 5),
                 wakeup: requiredText(stmt, 6),
                 onTrigger: optionalText(stmt, 7),
-                createdInUntrustedThread: sqlite3_column_int(stmt, 8) != 0,
-                createdAt: sqlite3_column_double(stmt, 9),
-                expiresAt: sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 10),
-                baseline: optionalText(stmt, 11)
+                createdAt: sqlite3_column_double(stmt, 8),
+                expiresAt: sqlite3_column_type(stmt, 9) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 9),
+                baseline: optionalText(stmt, 10)
             ))
         }
         return out

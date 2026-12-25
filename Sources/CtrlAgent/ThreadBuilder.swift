@@ -17,8 +17,6 @@ public struct DesktopObservation: Sendable {
     public var appRules: [String]
     /// Slugs of indexed skills matching the frontmost app's bundle ID that have not yet been read (or changed on disk).
     public var matchingSkills: [String]
-    /// Slugs of pending skill drafts awaiting user approval (`~/.ctrl/skills/.pending/`).
-    public var pendingSkills: [String]
     /// What the model was told earlier and no longer holds.
     public var changes: [String]
     /// Compact summaries of currently active background watches (empty when none).
@@ -45,7 +43,6 @@ public struct DesktopObservation: Sendable {
         outOfTime: Bool = false,
         appRules: [String] = [],
         matchingSkills: [String] = [],
-        pendingSkills: [String] = [],
         changes: [String] = [],
         activeWatches: [String] = [],
         runningWork: [String] = [],
@@ -64,7 +61,6 @@ public struct DesktopObservation: Sendable {
         self.outOfTime = outOfTime
         self.appRules = appRules
         self.matchingSkills = matchingSkills
-        self.pendingSkills = pendingSkills
         self.changes = changes
         self.activeWatches = activeWatches
         self.runningWork = runningWork
@@ -536,9 +532,6 @@ public struct ThreadSession: Sendable {
             }
             if !obs.matchingSkills.isEmpty {
                 header += " | Matching skill: \(obs.matchingSkills.joined(separator: ", "))"
-            }
-            if !obs.pendingSkills.isEmpty {
-                header += " | Pending skill approval: \(obs.pendingSkills.joined(separator: ", "))"
             }
             if !obs.activeWatches.isEmpty {
                 header += " | Active watches: \(obs.activeWatches.joined(separator: "; "))"

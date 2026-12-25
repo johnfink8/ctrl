@@ -251,15 +251,14 @@ struct RequestTests {
 
 extension WatchEvent {
     static func sample(
-        _ label: String, wakeup: WatchWakeup, kind: WatchEventKind = .triggered, untrusted: Bool = false
+        _ label: String, wakeup: WatchWakeup, kind: WatchEventKind = .triggered
     ) -> WatchEvent {
         WatchEvent(
             watch: WatchSummary(
                 id: UUID().uuidString, kind: .timer, condition: .elapsed, label: label, wakeup: wakeup, onTrigger: "check the \(label)"
             ),
             kind: kind,
-            detail: "\(label) finished.",
-            carriesUntrustedContent: untrusted
+            detail: "\(label) finished."
         )
     }
 }

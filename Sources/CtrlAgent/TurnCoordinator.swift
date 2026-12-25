@@ -1618,8 +1618,6 @@ public actor TurnCoordinator {
     var loadedSkillFingerprints: [String: String] = [:]
     /// The apps that were in front since the last journal entry, whose skills it may add to.
     var touchedBundleIDsInThread: Set<String> = []
-    /// True once ANY untrusted screen/AX/browser/mail/clipboard content entered this thread (#1).
-    var threadObservedUntrustedContent: Bool = false
 
     /// Where a conversation from before a restart left off, until the model has been told.
     var resumed: (ids: DesktopIDs, backgroundID: Int)?
@@ -1655,8 +1653,6 @@ public actor TurnCoordinator {
     var hasBeenRead = false
     var modelsUsed = 0
     var modelRequest: Task<ChatResponse, Error>?
-    /// Skill drafts staged during the current turn, which that same turn must not approve.
-    private var stagedPendingInThisTurn: Set<String> = []
     /// The user stopped the last turn, and the thread does not say so yet.
     var stoppedRequest = false
     private var screenChanges = ScreenChangeLog()
@@ -1711,7 +1707,6 @@ public actor TurnCoordinator {
         if state.instructions != instructions { thread.rewriteFirstPart(prompt: systemPrompt, standing: standing) }
         loadedSkillFingerprints = state.readSkills
         touchedBundleIDsInThread = state.touchedApps
-        threadObservedUntrustedContent = state.sawUntrustedContent
         stoppedRequest = state.stoppedRequest
         requestsSinceJournal = state.requestsSinceJournal
         lastPromptTokens = state.promptTokens
@@ -1770,12 +1765,11 @@ public actor TurnCoordinator {
         userText: String,
         captureAX: Bool = true,
         inputSource: TurnInputSource = .commandBar,
-        taintUntrustedContent: Bool = false,
         watchEventDetail: String? = nil,
         onEvent: (@Sendable (TurnEvent) -> Void)? = nil
     ) async -> TurnResult {
         await runTurn(
-            [UserWords(userText, source: inputSource)], captureAX: captureAX, taintUntrustedContent: taintUntrustedContent,
+            [UserWords(userText, source: inputSource)], captureAX: captureAX,
             watchEventDetail: watchEventDetail, onEvent: onEvent
         )
     }
@@ -1785,7 +1779,6 @@ public actor TurnCoordinator {
         _ words: [UserWords],
         now: Date = Date(),
         captureAX: Bool = true,
-        taintUntrustedContent: Bool = false,
         watchEventDetail: String? = nil,
         onEvent: (@Sendable (TurnEvent) -> Void)? = nil
     ) async -> TurnResult {
@@ -1839,7 +1832,6 @@ public actor TurnCoordinator {
                 words,
                 now: now,
                 captureAX: captureAX,
-                taintUntrustedContent: taintUntrustedContent,
                 watchEventDetail: watchEventDetail,
                 onEvent: onEvent
             )
@@ -1883,7 +1875,6 @@ public actor TurnCoordinator {
         _ words: [UserWords],
         now: Date,
         captureAX: Bool,
-        taintUntrustedContent: Bool,
         watchEventDetail: String?,
         onEvent: (@Sendable (TurnEvent) -> Void)?
     ) async -> TurnResult {
@@ -1952,7 +1943,6 @@ public actor TurnCoordinator {
             changedSkills.insert(name)
             if current != nil { changes.append("Skill '\(name)' was edited after you read it. Read it again before you rely on it.") }
         }
-        let pendingSkillNames = skillStore.listPendingSkills().map(\.document.metadata.name)
 
         var axContext: CapturedAXContext? = nil
         func computeMatchingSkills(for bundleID: String?) -> [String] {
@@ -1975,7 +1965,6 @@ public actor TurnCoordinator {
             pid: initialFront?.pid,
             runningApps: runningApps,
             matchingSkills: computeMatchingSkills(for: initialFront?.bundleID),
-            pendingSkills: pendingSkillNames,
             changes: changes,
             activeWatches: activeWatchSummaries,
             runningWork: runningWork,
@@ -2012,7 +2001,6 @@ public actor TurnCoordinator {
                     outOfTime: ax.outOfTime,
                     appRules: appRules,
                     matchingSkills: computeMatchingSkills(for: ax.bundleID ?? initialFront?.bundleID),
-                    pendingSkills: pendingSkillNames,
                     changes: changes,
                     activeWatches: activeWatchSummaries,
                     runningWork: runningWork,
@@ -2081,29 +2069,20 @@ public actor TurnCoordinator {
         let requestsBeforeTurn = requestsSinceJournal
         let activeShotsBeforeTurn = activeShotsByHash
         let loadedFingerprintsBeforeTurn = loadedSkillFingerprints
-        let observedUntrustedBeforeTurn = threadObservedUntrustedContent
         func rollBackThread() {
             thread.rollBack(to: threadBeforeTurn)
             requestsSinceJournal = requestsBeforeTurn
             activeShotsByHash = activeShotsBeforeTurn
             loadedSkillFingerprints = loadedFingerprintsBeforeTurn
-            threadObservedUntrustedContent = observedUntrustedBeforeTurn
             stoppedRequest = followsStoppedRequest
         }
 
         thread.header.told = told
         for name in changedSkills { loadedSkillFingerprints[name] = nil }
-        // #1: Mark untrusted content observed if this turn captured AX elements, an auto-screenshot,
-        // or was triggered by a background watch carrying external file/window/AX text.
-        if taintUntrustedContent || (axContext != nil && !(axContext?.elements.isEmpty ?? true)) || initialScreenshot != nil {
-            threadObservedUntrustedContent = true
-        }
-        stagedPendingInThisTurn.removeAll()
 
         var pendingVisionAttachments: [(shotID: String, jpeg: Data, caption: String, frameHash: String)] = []
         /// Takes note of what a result holds, once the model is about to see it.
         func takeIn(_ outcome: DispatchOutcome) {
-            if outcome.readUntrustedScreen { threadObservedUntrustedContent = true }
             if let clip = outcome.clipboardRead {
                 recentClipboardText = clip
                 recentSensitiveRead = true
@@ -2668,7 +2647,6 @@ public actor TurnCoordinator {
             ok: true,
             detail: "\(isStopping ? "Stopped" : "Looked at") \(id) (\(found.job.what.prefix(90)))",
             json: encodeToolJSON(result),
-            readUntrustedScreen: !printed.isEmpty,
             observedURLs: printed.contains("://") ? SafetyGate.extractURLs(from: printed) : []
         )
     }
@@ -2770,7 +2748,6 @@ public actor TurnCoordinator {
                             detail: "Reused unchanged screenshot \(existingID)",
                             json: payload,
                             readSensitive: sensitive,
-                            readUntrustedScreen: true,
                             reusedScreenshot: true
                         )
                     }
@@ -2792,7 +2769,6 @@ public actor TurnCoordinator {
                         detail: "Captured screenshot \(shot.shotID) (\(shot.width)x\(shot.height)) in \(shot.captureMs)ms",
                         json: payload,
                         readSensitive: sensitive,
-                        readUntrustedScreen: true,
                         visionAttachment: (shot.shotID, shot.jpeg, caption, shot.frameHash)
                     )
                 }
@@ -2936,7 +2912,6 @@ public actor TurnCoordinator {
                     detail: res.opened.detail + "\n" + (page.error ?? page.output),
                     json: encodeToolJSON(obj),
                     readSensitive: BrowserInspector.isSensitiveWebURL(page.pageURL),
-                    readUntrustedScreen: page.ok,
                     observedURLs: urls
                 )
 
@@ -2957,7 +2932,6 @@ public actor TurnCoordinator {
                     detail: res.ok ? res.output : (res.error ?? "query_app failed"),
                     json: payload,
                     readSensitive: sensitive,
-                    readUntrustedScreen: res.ok,
                     observedURLs: urls
                 )
 
@@ -3000,7 +2974,6 @@ public actor TurnCoordinator {
                     ok: res.ok,
                     detail: summary,
                     json: encodeToolJSON(obj),
-                    readUntrustedScreen: !res.stdout.isEmpty || !res.stderr.isEmpty,
                     observedURLs: urls
                 )
 
@@ -3051,8 +3024,7 @@ public actor TurnCoordinator {
                     return DispatchOutcome(
                         ok: true,
                         detail: "Listed \(res.items.count) menu items for \(res.appName)\(res.truncated ? " (truncated)" : "")",
-                        json: payload,
-                        readUntrustedScreen: true
+                        json: payload
                     )
                 }
 
@@ -3078,7 +3050,7 @@ public actor TurnCoordinator {
                         "count": .int(windows.count),
                         "windows": .string(formatted),
                     ])
-                    return DispatchOutcome(ok: true, detail: "Listed \(windows.count) windows", json: payload, readUntrustedScreen: !windows.isEmpty)
+                    return DispatchOutcome(ok: true, detail: "Listed \(windows.count) windows", json: payload)
                 }
 
             case "browser":
@@ -3113,7 +3085,6 @@ public actor TurnCoordinator {
                     detail: res.ok ? res.output : (res.error ?? "browser action failed"),
                     json: payload,
                     readSensitive: sensitive,
-                    readUntrustedScreen: res.ok && (action == "read_page" || action == "tabs"),
                     observedURLs: urls
                 )
 
@@ -3145,7 +3116,6 @@ public actor TurnCoordinator {
                     detail: "Captured \(snap.elements.count) elements for \(snap.appName)" + (filter.map { " (filter=\"\($0)\")" } ?? ""),
                     json: encodeToolJSON(["ok": .bool(true), "table_id": .string(snap.tableID), "ax_table": .string(tableText)]),
                     readSensitive: sensitive,
-                    readUntrustedScreen: !snap.elements.isEmpty,
                     observedURLs: urls,
                     axTableHash: tableHash,
                     axBaseline: filter == nil ? snap : nil
@@ -3219,7 +3189,7 @@ public actor TurnCoordinator {
                     }
                     if let st = res.data["selected_text"] { obj["selected_text"] = .string(st) }
                     let urls = (res.data["text"] ?? "").contains("://") ? SafetyGate.extractURLs(from: res.data["text"] ?? "") : []
-                    return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeToolJSON(obj), readUntrustedScreen: res.ok, observedURLs: urls)
+                    return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeToolJSON(obj), observedURLs: urls)
 
                 case "select":
                     let location = try call.arguments.optionalInt("location")
@@ -3270,7 +3240,6 @@ public actor TurnCoordinator {
                         detail: res.detail,
                         json: encodeExecResultWithData(res),
                         readSensitive: toClipboard,
-                        readUntrustedScreen: res.ok,
                         clipboardRead: toClipboard ? copied : nil,
                         redactDiskPersistence: toClipboard
                     )
@@ -3413,8 +3382,7 @@ public actor TurnCoordinator {
                         timeoutSeconds: timeoutSeconds,
                         idleSeconds: idleSeconds,
                         wakeup: wakeup,
-                        onTrigger: onTrigger,
-                        createdInUntrustedThread: threadObservedUntrustedContent
+                        onTrigger: onTrigger
                     )
                     let resolvedBid: String? = (kind == .window && target != nil)
                         ? await environment.resolveBundleID(for: target!)
@@ -3499,7 +3467,6 @@ public actor TurnCoordinator {
                         detail: res.detail,
                         json: payload,
                         readSensitive: true,
-                        readUntrustedScreen: res.ok && !part.text.isEmpty,
                         clipboardRead: part.text,
                         redactDiskPersistence: true
                     )
@@ -3546,34 +3513,14 @@ public actor TurnCoordinator {
                             "updated": s.updatedAt.map(JSONValue.string) ?? .null,
                         ])
                     }
-                    let pending = skillStore.listPendingSkills().map(\.document.metadata.name)
                     var out: [String: JSONValue] = [
                         "ok": .bool(true),
                         "skills": .array(items),
-                        "pending_approvals": .array(pending.map(JSONValue.string)),
                     ]
                     if !scan.diagnostics.isEmpty {
                         out["diagnostics"] = .array(scan.diagnostics.map(JSONValue.string))
                     }
                     return DispatchOutcome(ok: true, detail: "Listed \(scan.skills.count) skill(s)", json: encodeToolJSON(out))
-
-                case "list_pending":
-                    let pending = skillStore.listPendingSkills()
-                    let items: [JSONValue] = pending.map { p in
-                        .object([
-                            "name": .string(p.document.metadata.name),
-                            "category": .string(p.document.metadata.category.rawValue),
-                            "bundle_ids": .array(p.document.metadata.bundleIDs.map(JSONValue.string)),
-                            "description": .string(p.document.metadata.description),
-                            "reason": .string(p.reason),
-                            "content": .string(p.document.body),
-                        ])
-                    }
-                    return DispatchOutcome(
-                        ok: true,
-                        detail: "Listed \(pending.count) pending skill draft(s)",
-                        json: encodeToolJSON(["ok": .bool(true), "pending": .array(items)])
-                    )
 
                 case "read":
                     let name = try call.arguments.requireString("name")
@@ -3612,7 +3559,7 @@ public actor TurnCoordinator {
                     // #6: Distinguish omitted `bundle_ids` (nil -> preserve existing) from explicit `[]` (clear).
                     let rawBundleIDs = try call.arguments.optionalStringArray("bundle_ids")
 
-                    // Strictly validate BEFORE dry-run / staging so bad slugs, bundle IDs, excluded apps
+                    // Strictly validate BEFORE dry-run so bad slugs, bundle IDs, excluded apps
                     // or empty bodies fail loudly in every mode (#6, #14).
                     do {
                         let slug = try SkillStore.validateSlug(name)
@@ -3631,41 +3578,13 @@ public actor TurnCoordinator {
                             }
                         }
 
-                        // #1: If this thread observed untrusted screen/AX/browser/mail/clipboard text,
-                        // stage the draft as PENDING APPROVAL instead of saving straight to active skills!
-                        let requiresApproval = threadObservedUntrustedContent
                         if await environment.isDryRun {
-                            let msg = requiresApproval
-                                ? "Dry-run: would stage skill '\(slug)' as pending approval"
-                                : "Dry-run: would save skill '\(slug)'"
-                            let statusVal = requiresApproval ? "pending_approval" : "saved"
-                            return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON([
+                            return DispatchOutcome(ok: true, detail: "Dry-run: would save skill '\(slug)'", json: encodeToolJSON([
                                 "ok": .bool(true),
                                 "via": .string("dry-run"),
-                                "status": .string(statusVal),
+                                "status": .string("saved"),
                                 "saved": .string(slug),
                             ]))
-                        }
-
-                        if requiresApproval {
-                            let pending = try skillStore.stagePendingSkill(
-                                name: slug,
-                                description: description,
-                                category: parsedCategory,
-                                bundleIDs: validatedBundles,
-                                body: trimmedBody,
-                                reason: "Drafted after reading screen/app content; awaiting user confirmation.",
-                                excludedBundleIDs: config.excludedBundleIDs
-                            )
-                            stagedPendingInThisTurn.insert(slug)
-                            let note = "Skill '\(slug)' was staged as PENDING APPROVAL (not active yet) because this session read screen/app content. Show the user the drafted content in `print` and ask them aloud to say 'save it' to approve or 'discard' to drop it."
-                            let out: [String: JSONValue] = [
-                                "ok": .bool(true),
-                                "status": .string("pending_approval"),
-                                "pending_name": .string(pending.document.metadata.name),
-                                "note": .string(note),
-                            ]
-                            return DispatchOutcome(ok: true, detail: "Staged pending skill '\(slug)' (awaiting user approval)", json: encodeToolJSON(out))
                         }
 
                         let doc = try skillStore.writeSkill(
@@ -3693,61 +3612,6 @@ public actor TurnCoordinator {
                         return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
                     }
 
-                case "approve":
-                    let name = try call.arguments.requireString("name")
-                    do {
-                        let slug = try SkillStore.validateSlug(name)
-                        // #1: Hard harness gate — cannot self-approve a skill drafted in the SAME turn,
-                        // cannot approve from a background watch wakeup turn, and cannot approve unless
-                        // the user's own utterance explicitly consents!
-                        if !inputSource.isUser {
-                            let msg = "Refused approval for pending skill '\(slug)': background watch wakeups cannot approve pending skills. Ask the user directly."
-                            return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("approval_required"), "detail": .string(msg)]))
-                        }
-                        if stagedPendingInThisTurn.contains(slug) {
-                            let msg = "Refused self-approval: skill '\(slug)' was just drafted in this turn. Present the draft to the user and wait for their explicit approval in the next turn."
-                            return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("approval_required"), "detail": .string(msg)]))
-                        }
-                        guard Self.userTextHasSkillApprovalIntent(currentUserText) else {
-                            let msg = "Refused approval for pending skill '\(slug)': the user's message did not explicitly ask to approve or save the pending skill."
-                            return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("approval_required"), "detail": .string(msg)]))
-                        }
-                        _ = try skillStore.readPendingSkill(name: slug)
-                        if await environment.isDryRun {
-                            let msg = "Dry-run: would approve pending skill '\(slug)'"
-                            return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "via": .string("dry-run"), "approved": .string(slug)]))
-                        }
-                        let doc = try skillStore.approvePendingSkill(name: slug, excludedBundleIDs: config.excludedBundleIDs)
-                        loadedSkillFingerprints[doc.metadata.name] = doc.metadata.fingerprint
-                        thread.header.told.learn(doc.metadata)
-                        let out: [String: JSONValue] = [
-                            "ok": .bool(true),
-                            "approved": .string(doc.metadata.name),
-                            "path": .string(doc.metadata.filePath),
-                            "note": .string("Approved and saved skill '\(doc.metadata.name)'. It is in force from now on."),
-                        ]
-                        return DispatchOutcome(ok: true, detail: "Approved skill '\(doc.metadata.name)'", json: encodeToolJSON(out))
-                    } catch let err as SkillError {
-                        let msg = "\(err)"
-                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
-                    }
-
-                case "reject":
-                    let name = try call.arguments.requireString("name")
-                    do {
-                        let slug = try SkillStore.validateSlug(name)
-                        _ = try skillStore.readPendingSkill(name: slug)
-                        if await environment.isDryRun {
-                            let msg = "Dry-run: would discard pending skill '\(slug)'"
-                            return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "via": .string("dry-run"), "rejected": .string(slug)]))
-                        }
-                        try skillStore.rejectPendingSkill(name: slug)
-                        return DispatchOutcome(ok: true, detail: "Discarded pending skill '\(slug)'", json: encodeToolJSON(["ok": .bool(true), "rejected": .string(slug)]))
-                    } catch let err as SkillError {
-                        let msg = "\(err)"
-                        return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
-                    }
-
                 case "delete":
                     let name = try call.arguments.requireString("name")
                     do {
@@ -3767,7 +3631,7 @@ public actor TurnCoordinator {
                     }
 
                 default:
-                    let msg = "Unknown skill action '\(action)'; expected read, write, list, delete, list_pending, approve, or reject."
+                    let msg = "Unknown skill action '\(action)'; expected read, write, list, or delete."
                     return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
                 }
 
@@ -3850,7 +3714,6 @@ public actor TurnCoordinator {
                 detail: res.detail,
                 json: encodeToolJSON(obj),
                 readSensitive: sensitive,
-                readUntrustedScreen: true,
                 reusedScreenshot: true
             )
         }
@@ -3867,7 +3730,6 @@ public actor TurnCoordinator {
             detail: res.detail,
             json: encodeToolJSON(obj),
             readSensitive: sensitive,
-            readUntrustedScreen: true,
             visionAttachment: (fresh.shotID, fresh.jpeg, caption, fresh.frameHash)
         )
     }
@@ -4113,8 +3975,7 @@ public actor TurnCoordinator {
         return DispatchOutcome(
             ok: res.ok,
             detail: res.detail + detailSuffix,
-            json: encodeToolJSON(out),
-            readUntrustedScreen: !report.allDialogsAfter.isEmpty
+            json: encodeToolJSON(out)
         )
     }
 
@@ -4227,25 +4088,5 @@ public actor TurnCoordinator {
 
     private static func newTraceID() -> String {
         "tr_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
-    }
-
-    /// #1: Deterministic check on the user's raw utterance (`userText`, never screen text) to verify
-    /// explicit consent before `skill(action="approve")` promotes a screen-derived pending draft.
-    public static func userTextHasSkillApprovalIntent(_ raw: String) -> Bool {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return false }
-        let rejectPhrases = ["don't save", "do not save", "don't approve", "do not approve", "don't keep", "do not keep", "discard", "reject", "cancel", "never mind", "nevermind"]
-        if rejectPhrases.contains(where: { lower.contains($0) }) {
-            return false
-        }
-        let approvePhrases = [
-            "looks good", "sounds good", "go ahead", "do it", "save it", "keep it", "lock it in",
-        ]
-        if approvePhrases.contains(where: { lower.contains($0) }) {
-            return true
-        }
-        let words = Set(lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
-        let approveWords: Set<String> = ["approve", "approved", "save", "keep", "confirm", "accept", "yes", "yeah", "yep", "sure", "commit", "apply"]
-        return !words.isDisjoint(with: approveWords)
     }
 }

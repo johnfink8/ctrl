@@ -59,7 +59,7 @@ struct CtrlCLI {
           ctrl snap  [--scope window|display] [--app <name>] [--max-edge <px>] [--out <file.jpg>]
           ctrl ask   [--dry-run | --live] [--persist] [--live-mic] [--url <base>] [--protocol openai|anthropic] [--model <id>] [--api-key <key>] [--no-ax] [--] "<prompt>"
           ctrl trace list [--limit <n>] | show <trace_id> | replay <trace_id> [--url <base>] [--protocol openai|anthropic] [--model <id>] [--api-key <key>]
-          ctrl skills [list | show <name> | pending | approve <name> | reject <name>]
+          ctrl skills [list | show <name>]
           \(ConnectCommand.usage)
           ctrl eval  [--url <base>] [--protocol openai|anthropic] [--model <id>] [--api-key <key>] [<suite.json>]
 
@@ -502,44 +502,9 @@ struct CtrlCLI {
                     print("\(s.name)  (\(s.category.rawValue))\(bundles)  — \(s.description)")
                 }
             }
-            let pending = skillStore.listPendingSkills()
-            if !pending.isEmpty {
-                print("\nPending approval:")
-                for p in pending {
-                    print("  \(p.document.metadata.name)  (\(p.document.metadata.category.rawValue))  — \(p.document.metadata.description)")
-                }
-            }
             for d in scan.diagnostics {
                 fputs("WARNING: \(d)\n", stderr)
             }
-
-        case "pending":
-            let pending = skillStore.listPendingSkills()
-            if pending.isEmpty {
-                print("No pending skill drafts.")
-            } else {
-                for p in pending {
-                    print("== \(p.document.metadata.name) (\(p.reason)) ==")
-                    print(SkillStore.serialize(metadata: p.document.metadata, body: p.document.body))
-                }
-            }
-
-        case "approve":
-            guard let name = subRest.first else {
-                fputs("USAGE: ctrl skills approve <name>\n", stderr)
-                exit(2)
-            }
-            let cfg = HostSettingsStore().load()
-            let saved = try skillStore.approvePendingSkill(name: name, excludedBundleIDs: cfg.excludedBundleIDs)
-            print("Approved skill '\(saved.metadata.name)' -> \(saved.metadata.filePath)")
-
-        case "reject":
-            guard let name = subRest.first else {
-                fputs("USAGE: ctrl skills reject <name>\n", stderr)
-                exit(2)
-            }
-            try skillStore.rejectPendingSkill(name: name)
-            print("Discarded pending skill '\(name)'")
 
         case "show":
             guard let name = subRest.first else {
@@ -550,7 +515,7 @@ struct CtrlCLI {
             print(SkillStore.serialize(metadata: doc.metadata, body: doc.body))
 
         default:
-            fputs("USAGE: ctrl skills [list | show <name> | pending | approve <name> | reject <name>]\n", stderr)
+            fputs("USAGE: ctrl skills [list | show <name>]\n", stderr)
             exit(2)
         }
     }

@@ -48,8 +48,6 @@ public struct WatchRequest: Codable, Equatable, Sendable {
     public var idleSeconds: Int?
     public var wakeup: WatchWakeup
     public var onTrigger: String?
-    /// Finding #2: Captures whether the thread that created this watch had already observed untrusted content.
-    public var createdInUntrustedThread: Bool
 
     public init(
         kind: WatchKind,
@@ -62,8 +60,7 @@ public struct WatchRequest: Codable, Equatable, Sendable {
         timeoutSeconds: Int? = nil,
         idleSeconds: Int? = nil,
         wakeup: WatchWakeup = .notify,
-        onTrigger: String? = nil,
-        createdInUntrustedThread: Bool = false
+        onTrigger: String? = nil
     ) {
         self.kind = kind
         self.label = label
@@ -76,7 +73,6 @@ public struct WatchRequest: Codable, Equatable, Sendable {
         self.idleSeconds = idleSeconds
         self.wakeup = wakeup
         self.onTrigger = onTrigger
-        self.createdInUntrustedThread = createdInUntrustedThread
     }
 }
 
@@ -89,7 +85,6 @@ public struct WatchSummary: Codable, Equatable, Sendable {
     public var pattern: String?
     public var wakeup: WatchWakeup
     public var onTrigger: String?
-    public var createdInUntrustedThread: Bool
     public var warning: String?
     public var createdAt: Double
     /// When a timer goes off, or when a watch gives up. A watch without one waits until it happens.
@@ -104,7 +99,6 @@ public struct WatchSummary: Codable, Equatable, Sendable {
         pattern: String? = nil,
         wakeup: WatchWakeup = .notify,
         onTrigger: String? = nil,
-        createdInUntrustedThread: Bool = false,
         warning: String? = nil,
         createdAt: Double = Date().timeIntervalSince1970,
         expiresAt: Double? = nil
@@ -117,7 +111,6 @@ public struct WatchSummary: Codable, Equatable, Sendable {
         self.pattern = pattern
         self.wakeup = wakeup
         self.onTrigger = onTrigger
-        self.createdInUntrustedThread = createdInUntrustedThread
         self.warning = warning
         self.createdAt = createdAt
         self.expiresAt = expiresAt
@@ -133,7 +126,6 @@ public struct WatchSummary: Codable, Equatable, Sendable {
             pattern: pattern,
             wakeup: wakeup.rawValue,
             onTrigger: onTrigger,
-            createdInUntrustedThread: createdInUntrustedThread,
             createdAt: createdAt,
             expiresAt: expiresAt,
             baseline: String(decoding: try JSONEncoder().encode(baseline), as: UTF8.self)
@@ -153,7 +145,6 @@ public struct WatchSummary: Codable, Equatable, Sendable {
             pattern: r.pattern,
             wakeup: wakeup,
             onTrigger: r.onTrigger,
-            createdInUntrustedThread: r.createdInUntrustedThread,
             warning: nil,
             createdAt: r.createdAt,
             expiresAt: r.expiresAt
@@ -192,22 +183,17 @@ public struct WatchEvent: Equatable, Sendable {
     public var kind: WatchEventKind
     public var detail: String
     public var matchedValue: String?
-    /// True when `detail`/`matchedValue` came from external file, window, or AX content, OR when
-    /// the watch itself was created in an already-tainted thread (Finding #2).
-    public var carriesUntrustedContent: Bool
 
     public init(
         watch: WatchSummary,
         kind: WatchEventKind,
         detail: String,
-        matchedValue: String? = nil,
-        carriesUntrustedContent: Bool = false
+        matchedValue: String? = nil
     ) {
         self.watch = watch
         self.kind = kind
         self.detail = detail
         self.matchedValue = matchedValue
-        self.carriesUntrustedContent = carriesUntrustedContent || watch.createdInUntrustedThread
     }
 }
 
@@ -420,7 +406,6 @@ public actor WatchManager {
             pattern: req.kind == .file || req.kind == .window ? trimmed(req.pattern) : nil,
             wakeup: req.wakeup,
             onTrigger: trimmed(req.onTrigger),
-            createdInUntrustedThread: req.createdInUntrustedThread,
             createdAt: now,
             expiresAt: req.timeoutSeconds.map { now + Double($0) }
         )
@@ -739,12 +724,8 @@ public actor WatchManager {
         guard let entry = active.removeValue(forKey: id) else { return }
         entry.cleanup()
         deletePersistedWatchSafe(id: id)
-        var finalEvent = event
-        if entry.summary.createdInUntrustedThread {
-            finalEvent.carriesUntrustedContent = true
-        }
-        CtrlLogger.shared.info("watch", "[\(finalEvent.kind.rawValue)] \(finalEvent.watch.id) (\(finalEvent.watch.label)): \(finalEvent.detail)")
-        eventHandler?(finalEvent)
+        CtrlLogger.shared.info("watch", "[\(event.kind.rawValue)] \(event.watch.id) (\(event.watch.label)): \(event.detail)")
+        eventHandler?(event)
     }
 
     private func saveIfActive(_ summary: WatchSummary, _ baseline: WatchBaseline) {
@@ -857,7 +838,7 @@ public actor WatchManager {
         var missingSince: Date?
 
         func triggered(_ detail: String, _ match: String) -> WatchEvent {
-            WatchEvent(watch: summary, kind: .triggered, detail: detail, matchedValue: match, carriesUntrustedContent: true)
+            WatchEvent(watch: summary, kind: .triggered, detail: detail, matchedValue: match)
         }
         /// Many programs save a file by replacing it, so one that is missing for a moment is not gone.
         func isGone() -> Bool {
@@ -1121,8 +1102,7 @@ public actor WatchManager {
                     return WatchEvent(
                         watch: summary,
                         kind: .failed,
-                        detail: "Watched app '\(app)' is no longer running.",
-                        carriesUntrustedContent: false
+                        detail: "Watched app '\(app)' is no longer running."
                     )
                 }
                 continue
@@ -1133,8 +1113,7 @@ public actor WatchManager {
                 return WatchEvent(
                     watch: summary,
                     kind: .failed,
-                    detail: "Cancelled watch: '\(snap.appName)' is in Excluded Apps.",
-                    carriesUntrustedContent: false
+                    detail: "Cancelled watch: '\(snap.appName)' is in Excluded Apps."
                 )
             }
 
@@ -1145,8 +1124,7 @@ public actor WatchManager {
                         watch: summary,
                         kind: .triggered,
                         detail: "\(snap.appName) window title matched '\(pat)': \"\(match)\".",
-                        matchedValue: match,
-                        carriesUntrustedContent: true
+                        matchedValue: match
                     )
                 }
             case .titleChanges:
@@ -1159,8 +1137,7 @@ public actor WatchManager {
                         watch: summary,
                         kind: .triggered,
                         detail: "\(snap.appName) window title changed to \"\(changedTitle)\".",
-                        matchedValue: changedTitle,
-                        carriesUntrustedContent: true
+                        matchedValue: changedTitle
                     )
                 }
             case .axContains:
@@ -1170,8 +1147,7 @@ public actor WatchManager {
                         watch: summary,
                         kind: .triggered,
                         detail: "\(snap.appName) UI matched '\(pat)'.",
-                        matchedValue: pat,
-                        carriesUntrustedContent: true
+                        matchedValue: pat
                     )
                 }
             case .axDisappears:
@@ -1189,8 +1165,7 @@ public actor WatchManager {
                             watch: summary,
                             kind: .triggered,
                             detail: "\(snap.appName): '\(pat)' is no longer shown.",
-                            matchedValue: pat,
-                            carriesUntrustedContent: true
+                            matchedValue: pat
                         )
                     }
                 }
@@ -1204,8 +1179,7 @@ public actor WatchManager {
                         watch: summary,
                         kind: .triggered,
                         detail: "\(snap.appName) UI has been idle/unchanged for \(idleSeconds)s.",
-                        matchedValue: snap.windowTitles.first,
-                        carriesUntrustedContent: true
+                        matchedValue: snap.windowTitles.first
                     )
                 }
             default:

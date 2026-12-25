@@ -3,7 +3,7 @@ import Foundation
 
 /// Raise this whenever `ClientMessage`, `HostMessage` or the greeting changes shape, so mismatched halves say so at once.
 enum LinkProtocol {
-    static let version = 6
+    static let version = 7
 }
 
 /// One WebSocket message.

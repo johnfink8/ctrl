@@ -9,7 +9,6 @@ struct DispatchOutcome: Sendable {
     var detail: String
     var json: String
     var readSensitive: Bool = false
-    var readUntrustedScreen: Bool = false
     var observedURLs: Set<String> = []
     var clipboardRead: String? = nil
     var redactDiskPersistence: Bool = false

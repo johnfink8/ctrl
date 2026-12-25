@@ -53,7 +53,6 @@ extension AgentHost {
         let context = services.skillStore.loadZone1Context()
         send(.memory(.skills(SkillsReport(
             active: context.allSkills,
-            pending: services.skillStore.listPendingSkills(),
             diagnostics: migrationDiagnostics + context.diagnostics + problems
         ))))
     }
@@ -106,12 +105,6 @@ extension AgentHost {
         case .deleteHotword(let term):
             write("hotword") { try $0.deleteHotword(term: term) }
             reloadMemory()
-        case .approveSkill(let name):
-            changeSkill("approve pending skill", name) {
-                _ = try $0.approvePendingSkill(name: name, excludedBundleIDs: config.excludedBundleIDs)
-            }
-        case .rejectSkill(let name):
-            changeSkill("discard pending skill", name) { try $0.rejectPendingSkill(name: name) }
         case .deleteSkill(let name):
             changeSkill("delete skill", name) { try $0.deleteSkill(name: name) }
         case .retryRuleMigration:
@@ -155,9 +148,8 @@ extension AgentHost {
                 CtrlLogger.shared.error("skills", "Failed to create \(folder.path): \(error)")
             }
             services.openFile(folder)
-        case .skill(let name, let pending):
-            let known = pending ? skills.listPendingSkills().map(\.document.metadata) : skills.loadZone1Context().allSkills
-            guard let path = known.first(where: { $0.name == name })?.filePath, !path.isEmpty else {
+        case .skill(let name):
+            guard let path = skills.loadZone1Context().allSkills.first(where: { $0.name == name })?.filePath, !path.isEmpty else {
                 CtrlLogger.shared.warn("skills", "No file for skill '\(name)'")
                 return
             }

@@ -190,12 +190,10 @@ public enum MemoryUpdate: Codable, Equatable, Sendable {
 
 public struct SkillsReport: Codable, Equatable, Sendable {
     public var active: [SkillMetadata]
-    public var pending: [PendingSkillDocument]
     public var diagnostics: [String]
 
-    public init(active: [SkillMetadata] = [], pending: [PendingSkillDocument] = [], diagnostics: [String] = []) {
+    public init(active: [SkillMetadata] = [], diagnostics: [String] = []) {
         self.active = active
-        self.pending = pending
         self.diagnostics = diagnostics
     }
 }

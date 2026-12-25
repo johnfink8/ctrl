@@ -4,7 +4,7 @@ public enum TurnInputSource: String, Codable, Equatable, Sendable {
     case liveVoice = "live-mic"
     case pushToTalk = "push-to-talk"
     case commandBar = "typed"
-    /// Background `watch(wakeup="agent")` wakeup turn (never eligible for pending skill approval).
+    /// Background `watch(wakeup="agent")` wakeup turn.
     case watch = "background-watch"
     /// Results of work that was still running when the turn that started it ended.
     case background = "background"

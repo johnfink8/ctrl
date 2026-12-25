@@ -70,8 +70,6 @@ public enum MemoryEdit: Codable, Equatable, Sendable {
     case addHotword(String, pinned: Bool)
     case pinHotword(String, pinned: Bool)
     case deleteHotword(String)
-    case approveSkill(String)
-    case rejectSkill(String)
     case deleteSkill(String)
     case retryRuleMigration
     case deleteRule(Int64)
@@ -80,6 +78,6 @@ public enum MemoryEdit: Codable, Equatable, Sendable {
 /// Files the core opens on its own screen.
 public enum HostFile: Codable, Equatable, Sendable {
     case skillsFolder
-    case skill(name: String, pending: Bool)
+    case skill(name: String)
     case repliesLog
 }

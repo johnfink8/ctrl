@@ -45,4 +45,4 @@ Use `skill(action="write")` with category `app` and the app's bundle ID. If ther
 
 Leave out anything personal and anything that will not hold tomorrow: what is in the user's items, who they talk to, window titles, `#N` IDs.
 
-Then tell the user in a sentence or two what you found out that they may not know, show the skill in `print`, and ask them to say "save it" if they want to keep it.
+Then tell the user in a sentence or two what you found out that they may not know.

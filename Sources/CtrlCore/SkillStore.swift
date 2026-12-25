@@ -46,16 +46,6 @@ public struct SkillDocument: Codable, Equatable, Sendable {
     }
 }
 
-public struct PendingSkillDocument: Codable, Equatable, Sendable {
-    public var document: SkillDocument
-    public var reason: String
-
-    public init(document: SkillDocument, reason: String) {
-        self.document = document
-        self.reason = reason
-    }
-}
-
 public struct SkillScanResult: Equatable, Sendable {
     public var skills: [SkillMetadata]
     public var diagnostics: [String]
@@ -105,7 +95,6 @@ public enum SkillError: Error, CustomStringConvertible, Equatable, Sendable {
     case emptyBody
     case replacedUnseen(String)
     case notFound(String)
-    case pendingNotFound(String)
     case malformedFrontmatter(path: String, reason: String)
     case unparseableExistingFile(path: String, reason: String)
     case excludedApp(String)
@@ -125,8 +114,6 @@ public enum SkillError: Error, CustomStringConvertible, Equatable, Sendable {
             return "Refused to replace skill '\(name)', whose current text was not shown."
         case .notFound(let name):
             return "Skill '\(name)' not found."
-        case .pendingNotFound(let name):
-            return "No pending skill draft named '\(name)'."
         case .malformedFrontmatter(let path, let reason):
             return "Malformed skill '\(path)': \(reason)"
         case .unparseableExistingFile(let path, let reason):
@@ -145,7 +132,6 @@ public enum SkillError: Error, CustomStringConvertible, Equatable, Sendable {
 /// - Human-editable `.md` files with simple YAML frontmatter (`name`, `description`, `category`, optional `bundle_ids`, `updated`).
 /// - `category: preference` skills inline their bodies in frozen Zone 1;
 ///   `app` and `workflow` skills stay lightweight index-only in Zone 1 and load on demand via `skill(read)`.
-/// - Skills authored after reading untrusted screen/app text stage in `.pending/<slug>.md` until the user approves them.
 /// - Every overwrite or delete snapshots the previous file into `.history/<slug>/<timestamp>.md` (keeping 10 backups per slug).
 /// - Symlinks on the root directory, category subdirectories, and individual skill files are resolved cleanly.
 /// - Malformed or unreadable files/directories are NEVER silently swallowed — `listIndex()` surfaces them in `diagnostics`.
@@ -349,7 +335,7 @@ public final class SkillStore: Sendable {
     // MARK: - Discovery & Reading
 
     /// Scans `~/.ctrl/skills/` (resolving symlinks on root and category subfolders, skipping hidden directories
-    /// like `.history/` and `.pending/`). Surfaces unreadable dirs, malformed files and
+    /// like `.history/`). Surfaces unreadable dirs, malformed files and
     /// duplicate slugs in `diagnostics`.
     public func listIndex() -> SkillScanResult {
         let fm = FileManager.default
@@ -662,128 +648,6 @@ public final class SkillStore: Sendable {
         }
     }
 
-    // MARK: - Pending Approval Staging (#1)
-
-    private var pendingDirectory: URL {
-        resolvedRootDirectory.appendingPathComponent(".pending", isDirectory: true)
-    }
-
-    /// Stages a skill drafted after reading untrusted screen/app content in `.pending/<slug>.md`.
-    /// Pending skills are NEVER included in Zone 1 or obeyed until the user explicitly approves them.
-    @discardableResult
-    public func stagePendingSkill(
-        name rawName: String,
-        description rawDescription: String,
-        category explicitCategory: SkillCategory? = nil,
-        bundleIDs rawBundleIDs: [String]? = nil,
-        body rawBody: String,
-        reason rawReason: String,
-        excludedBundleIDs: [String] = []
-    ) throws -> PendingSkillDocument {
-        let slug = try Self.validateSlug(rawName)
-        let description = try Self.validateDescription(rawDescription)
-
-        let existingMeta = listIndex().skills.first(where: { $0.name == slug })
-        let bundleIDs: [String]
-        if let rawBundleIDs {
-            bundleIDs = try Self.parseAndValidateBundleIDs(rawBundleIDs)
-        } else {
-            bundleIDs = existingMeta?.bundleIDs ?? []
-        }
-        for bid in bundleIDs {
-            if SafetyGate.isExcluded(bundleID: bid, appName: nil, excludedBundleIDs: excludedBundleIDs) {
-                throw SkillError.excludedApp(bid)
-            }
-        }
-
-        let body = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty else { throw SkillError.emptyBody }
-
-        let category: SkillCategory = explicitCategory
-            ?? existingMeta?.category
-            ?? (!bundleIDs.isEmpty ? .app : .preference)
-        let cleanReason = Self.sanitizeMetadataLine(rawReason)
-        let targetURL = pendingDirectory.appendingPathComponent("\(slug).md")
-
-        let fm = FileManager.default
-        do {
-            try fm.createDirectory(at: pendingDirectory, withIntermediateDirectories: true)
-            let updated = Self.isoDateString(Date())
-            var meta = SkillMetadata(
-                name: slug,
-                description: description,
-                category: category,
-                bundleIDs: bundleIDs,
-                updatedAt: updated,
-                filePath: targetURL.path
-            )
-            let serialized = Self.serialize(metadata: meta, body: body, pendingReason: cleanReason)
-            meta.fingerprint = Self.sha256Hex(serialized)
-            try serialized.write(to: targetURL, atomically: true, encoding: .utf8)
-            return PendingSkillDocument(document: SkillDocument(metadata: meta, body: body), reason: cleanReason)
-        } catch let err as SkillError {
-            throw err
-        } catch {
-            throw SkillError.ioFailed("staging pending skill '\(slug)': \(error)")
-        }
-    }
-
-    public func listPendingSkills() -> [PendingSkillDocument] {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: pendingDirectory.path) else { return [] }
-        guard let items = try? fm.contentsOfDirectory(
-            at: pendingDirectory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-        var out: [PendingSkillDocument] = []
-        for url in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where url.pathExtension.lowercased() == "md" {
-            if let raw = try? String(contentsOf: url, encoding: .utf8),
-               let parsed = try? Self.parsePending(markdown: raw, filePath: url.path) {
-                out.append(parsed)
-            }
-        }
-        return out.sorted { $0.document.metadata.name < $1.document.metadata.name }
-    }
-
-    public func readPendingSkill(name rawName: String) throws -> PendingSkillDocument {
-        let slug = try Self.validateSlug(rawName)
-        let url = pendingDirectory.appendingPathComponent("\(slug).md")
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw SkillError.pendingNotFound(slug)
-        }
-        let raw = try String(contentsOf: url, encoding: .utf8)
-        return try Self.parsePending(markdown: raw, filePath: url.path)
-    }
-
-    @discardableResult
-    public func approvePendingSkill(name rawName: String, excludedBundleIDs: [String] = []) throws -> SkillDocument {
-        let pending = try readPendingSkill(name: rawName)
-        let saved = try writeSkill(
-            name: pending.document.metadata.name,
-            description: pending.document.metadata.description,
-            category: pending.document.metadata.category,
-            bundleIDs: pending.document.metadata.bundleIDs,
-            body: pending.document.body,
-            excludedBundleIDs: excludedBundleIDs
-        )
-        try? FileManager.default.removeItem(at: URL(fileURLWithPath: pending.document.metadata.filePath))
-        return saved
-    }
-
-    public func rejectPendingSkill(name rawName: String) throws {
-        let slug = try Self.validateSlug(rawName)
-        let url = pendingDirectory.appendingPathComponent("\(slug).md")
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw SkillError.pendingNotFound(slug)
-        }
-        do {
-            try FileManager.default.removeItem(at: url)
-        } catch {
-            throw SkillError.ioFailed("removing pending skill '\(slug)': \(error)")
-        }
-    }
-
     // MARK: - Seeding & Resilient Legacy SQLite Migration (#3, #16)
 
     /// `learn-app` as it was put into skill folders before ctrl kept a copy of what it put there.
@@ -940,15 +804,6 @@ public final class SkillStore: Sendable {
     }
 
     public static func parse(markdown raw: String, filePath: String = "") throws -> SkillDocument {
-        try parseInternal(markdown: raw, filePath: filePath).document
-    }
-
-    private static func parsePending(markdown raw: String, filePath: String = "") throws -> PendingSkillDocument {
-        let parsed = try parseInternal(markdown: raw, filePath: filePath)
-        return PendingSkillDocument(document: parsed.document, reason: parsed.pendingReason ?? "Drafted after reading screen/app content.")
-    }
-
-    private static func parseInternal(markdown raw: String, filePath: String = "") throws -> (document: SkillDocument, pendingReason: String?) {
         let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
         guard lines.first?.trimmingCharacters(in: .whitespaces) == "---" else {
@@ -965,7 +820,6 @@ public final class SkillStore: Sendable {
         var rawDescription: String?
         var rawCategory: String?
         var rawUpdated: String?
-        var rawPendingReason: String?
         var bundleIDs: [String] = []
         var collectingBundleList = false
 
@@ -998,8 +852,6 @@ public final class SkillStore: Sendable {
                 rawCategory = unquoteYAML(val).lowercased()
             case "updated":
                 rawUpdated = unquoteYAML(val)
-            case "pending_reason":
-                rawPendingReason = unquoteYAML(val)
             case "bundle_ids":
                 if val.isEmpty {
                     collectingBundleList = true
@@ -1066,10 +918,10 @@ public final class SkillStore: Sendable {
             filePath: filePath,
             fingerprint: sha256Hex(raw)
         )
-        return (SkillDocument(metadata: meta, body: body), rawPendingReason)
+        return SkillDocument(metadata: meta, body: body)
     }
 
-    public static func serialize(metadata: SkillMetadata, body: String, pendingReason: String? = nil) -> String {
+    public static func serialize(metadata: SkillMetadata, body: String) -> String {
         var lines: [String] = [
             "---",
             "name: \(metadata.name)",
@@ -1084,9 +936,6 @@ public final class SkillStore: Sendable {
         }
         if let updated = metadata.updatedAt, !updated.isEmpty {
             lines.append("updated: \(updated)")
-        }
-        if let reason = pendingReason, !reason.isEmpty {
-            lines.append("pending_reason: \(quoteYAML(reason))")
         }
         lines.append("---")
         lines.append("")

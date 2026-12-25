@@ -1011,54 +1011,6 @@ private struct MemorySettingsPane: View {
                     .foregroundStyle(.secondary)
             }
 
-            if !controller.skills.pending.isEmpty {
-                Section("Pending Skill Approvals (\(controller.skills.pending.count))") {
-                    Text("Drafted after reading screen/app content — review before activating (or say \"save it\" / \"discard\" hands-free).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    ForEach(controller.skills.pending, id: \.document.metadata.name) { pending in
-                        let meta = pending.document.metadata
-                        HStack(alignment: .top, spacing: 8) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(meta.name)
-                                        .font(.system(.body, design: .monospaced).weight(.medium))
-                                    Text("pending")
-                                        .font(.caption2)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Color.orange.opacity(0.2), in: Capsule())
-                                    if !meta.bundleIDs.isEmpty {
-                                        Text(meta.bundleIDs.joined(separator: ", "))
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Text(meta.description)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button {
-                                controller.open(.skill(name: meta.name, pending: true))
-                            } label: {
-                                Image(systemName: "doc.text")
-                            }
-                            .buttonStyle(.plain)
-                            .help("Inspect pending markdown draft")
-                            Button("Approve") {
-                                controller.edit(.approveSkill(meta.name))
-                            }
-                            .controlSize(.small)
-                            Button("Discard", role: .destructive) {
-                                controller.edit(.rejectSkill(meta.name))
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                }
-            }
-
             Section("Skills (~/.ctrl/skills/ — \(controller.skills.active.count) indexed)") {
                 HStack {
                     Text("ctrl always knows your preferences, and reads app and workflow skills when it needs them. It notices edits with your next request.")
@@ -1110,7 +1062,7 @@ private struct MemorySettingsPane: View {
                         }
                         Spacer()
                         Button {
-                            controller.open(.skill(name: skill.name, pending: false))
+                            controller.open(.skill(name: skill.name))
                         } label: {
                             Image(systemName: "doc.text")
                         }

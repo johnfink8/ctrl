@@ -9,7 +9,6 @@ struct WatchFollowUp {
     let label: String
     let detail: String
     let instruction: String
-    let taint: Bool
 }
 
 extension AgentHost {
@@ -23,8 +22,7 @@ extension AgentHost {
             id: event.watch.id,
             label: event.watch.label,
             detail: event.detail,
-            instruction: event.watch.onTrigger?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-            taint: event.carriesUntrustedContent
+            instruction: event.watch.onTrigger?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         ))
         waitToFollowUp()
     }

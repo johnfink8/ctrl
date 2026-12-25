@@ -159,7 +159,6 @@ extension AgentHost {
             let result = await coordinator.runTurn(
                 words,
                 now: services.now(),
-                taintUntrustedContent: followUp?.taint ?? false,
                 watchEventDetail: followUp.map { "[Background Watch Triggered: \($0.label)] \($0.detail)" },
                 onEvent: { [weak self] event in
                     Task { @MainActor [weak self] in self?.report(event) }

@@ -32,7 +32,6 @@ struct ConversationState: Codable, Sendable {
     var stoppedRequest: Bool
     var readSkills: [String: String]
     var touchedApps: Set<String>
-    var sawUntrustedContent: Bool
     var requestsSinceJournal: Int
     var promptTokens: Int
     var bytesPerToken: Double
@@ -92,7 +91,7 @@ extension TurnCoordinator {
             thread: thread.header, instructions: instructions, tools: tools.map(\.name), build: build,
             absence: thread.endsWithNote ? absence : nil, ids: ids, backgroundID: await background?.lastID ?? 0, backgroundWork: work,
             request: requestUnderWay, stoppedRequest: stoppedRequest, readSkills: loadedSkillFingerprints,
-            touchedApps: touchedBundleIDsInThread, sawUntrustedContent: threadObservedUntrustedContent,
+            touchedApps: touchedBundleIDsInThread,
             requestsSinceJournal: requestsSinceJournal, promptTokens: lastPromptTokens, bytesPerToken: bytesPerToken
         )
         do {
