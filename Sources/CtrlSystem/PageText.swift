@@ -74,13 +74,15 @@ struct PageText: Equatable, Sendable {
     }
 
     /// The page from `offset` on, or what a search of the whole page finds, with a note if there is more to it.
-    func part(filter: String?, offset: Int) -> (text: String, next: Int?) {
+    func part(
+        filter: String?, offset: Int, size: Int = TextPart.size, nextCall: String = "make the same call"
+    ) -> (text: String, next: Int?) {
         if let filter = filter.map(Self.tidy), !filter.isEmpty { return (found(filter), nil) }
         let whole = text()
         if whole.isEmpty { return ("(the page has no readable text)", nil) }
-        let part = TextPart(of: whole, from: offset)
+        let part = TextPart(of: whole, from: offset, size: size)
         if part.text.isEmpty { return ("(the page ends before offset \(offset); it has \(whole.count) characters)", nil) }
-        return ([part.text, part.note.map { "[\($0)]" }].compactMap { $0 }.joined(separator: "\n"), part.next)
+        return ([part.text, part.note(call: nextCall).map { "[\($0)]" }].compactMap { $0 }.joined(separator: "\n"), part.next)
     }
 
     /// The lines with all of the words, or else those with the most of them, each with its neighbours. Looks at buttons,

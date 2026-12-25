@@ -169,7 +169,7 @@ public protocol DesktopEnvironment: Sendable {
     func openApp(_ name: String) async -> ToolExecutionResult
     func openFile(_ path: String, app: String?, excludedBundleIDs: [String]) async -> ToolExecutionResult
     func appName(ofTable tableID: String, elementID: Int) async -> String?
-    func openURL(_ url: String) async -> ToolExecutionResult
+    func openURL(_ url: String, excludedBundleIDs: [String]) async -> OpenedLink
     func queryApp(_ app: String) async -> AppQueryResult
     func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int?, output: CommandOutput?) async -> CommandRunResult
     func readClipboard() async -> ToolExecutionResult
@@ -190,6 +190,17 @@ public protocol DesktopEnvironment: Sendable {
     func releaseHeldInput() async
     func resolveBundleID(for appName: String) async -> String?
     func resolveAppNames(forBundleIDs bundleIDs: [String]) async -> [String]
+}
+
+public struct OpenedLink: Sendable {
+    public var opened: ToolExecutionResult
+    /// What the browser then showed. Nil if the link opens no page, as an email address does.
+    public var page: BrowserActionResult?
+
+    public init(opened: ToolExecutionResult, page: BrowserActionResult? = nil) {
+        self.opened = opened
+        self.page = page
+    }
 }
 
 public extension DesktopEnvironment {
@@ -1207,10 +1218,26 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         tables.lookup(table: tableID, n: elementID)
             .flatMap { NSRunningApplication(processIdentifier: $0.snapshot.pid)?.localizedName }
     }
-    public func openURL(_ url: String) -> ToolExecutionResult {
-        let res = executor.openURL(url)
-        if res.ok { bumpNavEpoch("opened URL") }
-        return res
+    public func openURL(_ url: String, excludedBundleIDs: [String]) async -> OpenedLink {
+        let link = try? OpenTarget.linkURL(url)
+        let isPage = link?.scheme?.lowercased().hasPrefix("http") == true && !executor.dryRun
+        let browser = isPage ? link.flatMap { BrowserInspector.defaultBrowser(for: $0) } : nil
+        let readable = browser.flatMap {
+            SafetyGate.isExcluded(bundleID: $0.bundleID, appName: $0.name, excludedBundleIDs: excludedBundleIDs) ? nil : $0
+        }
+        guard let readable else {
+            let opened = executor.openURL(url)
+            if opened.ok { bumpNavEpoch("opened URL") }
+            return OpenedLink(opened: opened)
+        }
+        let before = await apart { BrowserInspector.shownPages(bundleID: readable.bundleID) }
+        let opened = executor.openURL(url)
+        guard opened.ok else { return OpenedLink(opened: opened) }
+        let page = await apart { isCancelled in
+            BrowserInspector.openedPage(bundleID: readable.bundleID, name: readable.name, besides: before, isCancelled: isCancelled)
+        }
+        bumpNavEpoch("opened URL")
+        return OpenedLink(opened: opened, page: page)
     }
     /// Runs something that waits on another app without holding up every other call to this actor.
     private nonisolated func apart<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
@@ -3416,8 +3443,28 @@ public actor TurnCoordinator {
 
             case "open_url":
                 let url = try call.arguments.requireString("url")
-                let res = await environment.openURL(url)
-                return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
+                let res = await environment.openURL(url, excludedBundleIDs: config.excludedBundleIDs)
+                guard let page = res.page else {
+                    return DispatchOutcome(ok: res.opened.ok, detail: res.opened.detail, json: encodeExecResult(res.opened))
+                }
+                var obj: [String: JSONValue] = [
+                    "ok": .bool(res.opened.ok),
+                    "detail": .string(res.opened.detail),
+                    "app": .string(page.app),
+                ]
+                if page.ok { obj["page"] = .string(page.output) }
+                if let error = page.error { obj["page_error"] = .string(error) }
+                if let next = page.nextOffset { obj["next_offset"] = .int(next) }
+                var urls = page.output.contains("://") ? SafetyGate.extractURLs(from: page.output) : []
+                if let shown = page.pageURL { urls.insert(SafetyGate.normalizeURLForComparison(shown)) }
+                return DispatchOutcome(
+                    ok: res.opened.ok,
+                    detail: res.opened.detail + "\n" + (page.error ?? page.output),
+                    json: encodeToolJSON(obj),
+                    readSensitive: BrowserInspector.isSensitiveWebURL(page.pageURL),
+                    readUntrustedScreen: page.ok,
+                    observedURLs: urls
+                )
 
             case "query_app":
                 let app = (try? call.arguments.optionalString("app")) ?? "frontmost"

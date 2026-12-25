@@ -29,7 +29,10 @@ public struct TextPart: Equatable, Sendable {
     }
 
     /// How the model gets the rest.
-    public var note: String? {
-        next.map { "Characters \(offset) to \($0) of \(total). For the next part, make the same call with offset=\($0)." }
+    public var note: String? { note(call: "make the same call") }
+
+    /// - Parameter call: What to do for the next piece, if that is another call than the one that gave this one.
+    public func note(call: String) -> String? {
+        next.map { "Characters \(offset) to \($0) of \(total). For the next part, \(call) with offset=\($0)." }
     }
 }

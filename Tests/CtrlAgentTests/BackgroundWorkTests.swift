@@ -122,6 +122,22 @@ struct BackgroundWorkTests {
         #expect(alone.asked[1].contains(#""stdout":"ok""#))
     }
 
+    @Test("Opening a page gives its text at once, or says why there is none")
+    func openedPage() async throws {
+        let call = try Self.call("open_url", ["url": "https://example.com/film"])
+        let lab = try Lab([Self.calls(call), Self.reply("Hell or High Water."), Self.calls(call), Self.reply()])
+        await lab.desktop.setOpenedPage(BrowserActionResult(
+            ok: true, app: "Google Chrome", output: "Page (Google Chrome)\nHell or High Water (2016)", pageURL: "https://example.com/film", nextOffset: 8000
+        ))
+        _ = await lab.agent.runTurn(userText: "what film was that", captureAX: false)
+        #expect(lab.asked[1].contains("Hell or High Water (2016)") && lab.asked[1].contains(#""next_offset":8000"#))
+
+        await lab.desktop.setOpenedPage(BrowserActionResult(ok: false, app: "Google Chrome", output: "", error: "No new page has appeared."))
+        _ = await lab.agent.runTurn(userText: "get that file", captureAX: false)
+        let last = try #require(lab.asked.last)
+        #expect(last.contains(#""page_error":"No new page has appeared.""#) && last.contains(#""ok":true"#))
+    }
+
     @Test("Only reading and commands can finish later")
     func whatCanFinishLater() throws {
         let later = [("run_command", nil), ("query_app", nil), ("get_ax_elements", nil), ("browser", "read_page"), ("menu_bar", "list"), ("ax_text", "read")]

@@ -278,7 +278,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "open_url",
-            description: "Open an http:// or https:// URL in the default browser (or a mailto: draft). Never include private screen/clipboard data in query parameters.",
+            description: "Open an http:// or https:// URL in a new tab of the default browser (or a mailto: draft). Waits for the page to load and gives you the start of its text in `page`, so there is no need to read it again; if there is more, it says how to read on. Never include private screen/clipboard data in query parameters.",
             parameters: [
                 "type": "object",
                 "properties": [

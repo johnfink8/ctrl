@@ -40,9 +40,12 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
     private var holdsCommands = false
     /// How long opening an app takes.
     private var actionSeconds = 0.0
+    private var openedPage: BrowserActionResult?
 
     public func holdCommands(_ hold: Bool) { holdsCommands = hold }
     public func setActionSeconds(_ seconds: Double) { actionSeconds = seconds }
+    /// What `open_url` finds in the browser.
+    public func setOpenedPage(_ page: BrowserActionResult?) { openedPage = page }
 
     public init(initial: ScreenState, dryRun: Bool = false) {
         self.currentScreen = initial
@@ -159,9 +162,9 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
         return ToolExecutionResult(ok: true, detail: "Opened \(name)", via: "fixture")
     }
 
-    public func openURL(_ url: String) -> ToolExecutionResult {
+    public func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink {
         executedActions.append("open_url:\(url)")
-        return ToolExecutionResult(ok: true, detail: "Opened \(url)", via: "fixture")
+        return OpenedLink(opened: ToolExecutionResult(ok: true, detail: "Opened \(url)", via: "fixture"), page: openedPage)
     }
 
     public func queryApp(_ app: String) -> AppQueryResult {

@@ -512,27 +512,152 @@ public enum BrowserInspector {
             )
         }
 
-        let pageTitle = area.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pageURL = (area.string("AXURL") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
         let known = lastPage.withLock { $0 }
-        let page: PageText
-        if offset > 0, let known, known.pid == target.processIdentifier, known.url == pageURL {
-            page = known.text
-        } else {
-            let deadline = ProcessInfo.processInfo.systemUptime + deadlineSeconds
-            page = PageText(of: area.children.map(AXPageElement.init)) {
-                if isCancelled() { return "stopped" }
-                return ProcessInfo.processInfo.systemUptime < deadline ? nil : "it took longer than \(Int(deadlineSeconds)) seconds to read"
-            }
-            lastPage.withLock { $0 = (target.processIdentifier, pageURL, page) }
+        if offset > 0, let known, known.pid == target.processIdentifier, known.url == url(of: area) {
+            return shown(known.text, in: area, appName: appName, filter: filter, offset: offset)
         }
 
-        let part = page.part(filter: filter, offset: offset)
+        let start = ProcessInfo.processInfo.systemUptime
+        var arrival = PageArrival()
+        var current = area
+        while true {
+            let page = read(current, until: start + deadlineSeconds, isCancelled: isCancelled)
+            let now = ProcessInfo.processInfo.systemUptime
+            let progress = current.progress
+            let isThere = (progress ?? 1) >= 1 && !page.blocks.isEmpty
+            let isLate = now - start >= loadingSeconds
+            if isThere || arrival.isReady(progress: progress, text: page, at: now) || isLate || isCancelled() {
+                let address = url(of: current)
+                lastPage.withLock { $0 = (target.processIdentifier, address, page) }
+                return shown(
+                    page, in: current, appName: appName, filter: filter, offset: offset, isStillLoading: isLate && (progress ?? 1) < 1
+                )
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+            current = findPrimaryWebArea(in: appRoot, deadline: now + 0.5) ?? current
+        }
+    }
+
+    // MARK: - Opening a Page
+
+    /// How long a page gets to load before what it shows by then is all there is.
+    private static let loadingSeconds = 10.0
+    /// How long a browser gets to show a page at all. Downloads never do.
+    private static let appearingSeconds = 5.0
+    /// About 2,000 tokens: enough for the results of a search or the start of an article.
+    private static let openedPartSize = 8_000
+
+    /// The pages a browser shows, one for each window.
+    public struct ShownPages: Sendable {
+        fileprivate var pages: [(area: AXNode, url: String)] = []
+
+        fileprivate func has(_ area: AXNode, url: String) -> Bool {
+            pages.contains { CFEqual($0.area.element, area.element) && $0.url == url }
+        }
+    }
+
+    /// The app that opens web addresses.
+    public static func defaultBrowser(for url: URL) -> (bundleID: String, name: String)? {
+        guard let path = NSWorkspace.shared.urlForApplication(toOpen: url), let id = Bundle(url: path)?.bundleIdentifier else { return nil }
+        return (id, FileManager.default.displayName(atPath: path.path).replacingOccurrences(of: ".app", with: ""))
+    }
+
+    /// What a browser shows before a link opens in it, to tell the page that comes from the ones already there.
+    public static func shownPages(bundleID: String) -> ShownPages {
+        guard AXPermission.trusted, let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else {
+            return ShownPages()
+        }
+        let root = AXNode.application(pid: app.processIdentifier, timeout: 0.25)
+        root.enableElectronAccessibility()
+        var pages = pagesByWindow(of: root)
+        if pages.isEmpty, !root.allWindows.isEmpty {
+            Thread.sleep(forTimeInterval: 0.2)
+            pages = pagesByWindow(of: root)
+        }
+        return ShownPages(pages: pages)
+    }
+
+    /// Waits for the page a link has opened, and gives its start.
+    public static func openedPage(
+        bundleID: String,
+        name: String,
+        besides before: ShownPages,
+        isCancelled: @escaping () -> Bool = { false }
+    ) -> BrowserActionResult {
+        guard AXPermission.trusted else {
+            return BrowserActionResult(ok: false, app: name, output: "", error: "Accessibility permission not granted.")
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        var arrival = PageArrival()
+        while !isCancelled() {
+            let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+            let root = app.map { AXNode.application(pid: $0.processIdentifier, timeout: 0.25) }
+            let new = root.flatMap { root in
+                pagesByWindow(of: root).first { !$0.url.isEmpty && $0.url != "about:blank" && !before.has($0.area, url: $0.url) }
+            }
+            if let app, let new {
+                let page = read(new.area, until: start + loadingSeconds, isCancelled: isCancelled)
+                let now = ProcessInfo.processInfo.systemUptime
+                let isReady = arrival.isReady(progress: new.area.progress, text: page, at: now)
+                if isReady || now - start >= loadingSeconds {
+                    lastPage.withLock { $0 = (app.processIdentifier, new.url, page) }
+                    return shown(
+                        page, in: new.area, appName: name, size: openedPartSize,
+                        nextCall: "call `browser` with action=\"read_page\"", isStillLoading: !isReady
+                    )
+                }
+            } else {
+                root?.enableElectronAccessibility()
+                if ProcessInfo.processInfo.systemUptime - start >= appearingSeconds {
+                    return BrowserActionResult(
+                        ok: false, app: name, output: "",
+                        error: "No new page has appeared in \(name) after \(Int(appearingSeconds)) seconds. The link may have started a download or opened in another app."
+                    )
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return BrowserActionResult(ok: false, app: name, output: "", error: "Stopped while the page was loading.")
+    }
+
+    private static func pagesByWindow(of root: AXNode) -> [(area: AXNode, url: String)] {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.5
+        return root.allWindows.compactMap { window in
+            largestWebArea(in: [window], deadline: deadline).map { ($0, url(of: $0)) }
+        }
+    }
+
+    private static func url(of area: AXNode) -> String {
+        (area.string("AXURL") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func read(_ area: AXNode, until deadline: TimeInterval, isCancelled: @escaping () -> Bool) -> PageText {
+        PageText(of: area.children.map(AXPageElement.init)) {
+            if isCancelled() { return "stopped" }
+            return ProcessInfo.processInfo.systemUptime < deadline ? nil : "it took too long to read"
+        }
+    }
+
+    private static func shown(
+        _ page: PageText,
+        in area: AXNode,
+        appName: String,
+        filter: String? = nil,
+        offset: Int = 0,
+        size: Int = TextPart.size,
+        nextCall: String = "make the same call",
+        isStillLoading: Bool = false
+    ) -> BrowserActionResult {
+        let pageTitle = area.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pageURL = url(of: area)
+        let part = page.part(filter: filter, offset: offset, size: size, nextCall: nextCall)
         let heading = ["Page (\(appName))", pageTitle.isEmpty ? "" : "\"\(pageTitle)\"", pageURL.isEmpty ? "" : "— \(pageURL)"]
         var output = heading.filter { !$0.isEmpty }.joined(separator: " ") + "\n" + part.text
         if let reason = page.cutShort {
             output += "\n[The end of the page is missing: \(reason).]"
+        }
+        if isStillLoading {
+            output += "\n[The page was still loading after \(Int(loadingSeconds)) seconds, so there may be more to it by now. `browser` with action=\"read_page\" reads it again.]"
         }
         return BrowserActionResult(
             ok: true,
@@ -546,7 +671,10 @@ public enum BrowserInspector {
     }
 
     private static func findPrimaryWebArea(in appRoot: AXNode, deadline: TimeInterval) -> AXNode? {
-        let windows = appRoot.allWindows
+        largestWebArea(in: appRoot.allWindows, deadline: deadline)
+    }
+
+    private static func largestWebArea(in windows: [AXNode], deadline: TimeInterval) -> AXNode? {
         guard !windows.isEmpty else { return nil }
         var best: (node: AXNode, area: CGFloat)?
         var stack: [AXNode] = windows.reversed()
@@ -597,6 +725,11 @@ public enum BrowserInspector {
         ]
         return sensitiveHosts.contains { raw.contains($0) }
     }
+}
+
+private extension AXNode {
+    /// How far a page has loaded, from 0 to 1.
+    var progress: Double? { (attr("AXLoadingProgress") as? NSNumber)?.doubleValue }
 }
 
 /// Asks for everything about an element at once, because each question goes to the browser and back.

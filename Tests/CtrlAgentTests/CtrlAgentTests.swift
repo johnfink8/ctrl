@@ -2709,10 +2709,12 @@ struct CtrlAgentTests {
         let doomed = Process()
         doomed.executableURL = URL(fileURLWithPath: "/bin/sleep")
         doomed.arguments = ["300"]
+        doomed.currentDirectoryURL = folder
         try doomed.run()
         let surviving = Process()
         surviving.executableURL = URL(fileURLWithPath: "/bin/sleep")
         surviving.arguments = ["301"]
+        surviving.currentDirectoryURL = folder
         try surviving.run()
         defer { for process in [doomed, surviving] where process.isRunning { process.terminate() } }
 
@@ -2936,7 +2938,7 @@ struct CtrlAgentTests {
             func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "key", via: "mock") }
             func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "type", via: "mock") }
             func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "open", via: "mock") }
-            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "url", via: "mock") }
+            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "url", via: "mock")) }
             func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
             func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
@@ -3081,7 +3083,7 @@ struct CtrlAgentTests {
             func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
             func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
             func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
@@ -3206,7 +3208,7 @@ struct CtrlAgentTests {
             func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
             func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
             func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
@@ -3457,7 +3459,7 @@ struct CtrlAgentTests {
             func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
             func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
             func readClipboard() -> ToolExecutionResult {
                 ToolExecutionResult(ok: true, detail: "Clipboard contains an image", via: "mock", data: ["text": "", "has_image": "true"])
@@ -3703,7 +3705,7 @@ struct CtrlAgentTests {
                 }
                 return ToolExecutionResult(ok: true, detail: "Opened \(name)", via: "mock")
             }
-            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
             func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
             func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
@@ -3868,7 +3870,7 @@ struct CtrlAgentTests {
                 openedApps.append(name)
                 return ToolExecutionResult(ok: true, detail: "Opened \(name)", via: "mock")
             }
-            func openURL(_ url: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
+            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
             func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
             func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
