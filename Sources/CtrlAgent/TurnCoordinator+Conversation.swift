@@ -265,18 +265,18 @@ extension TurnCoordinator {
         var response = try await collectStream(messages: messages, options: options, onEvent: nil)
         try Task.checkCancellation()
         hasBeenRead = true
-        if !response.toolCalls.isEmpty {
+        let reply: JournalReply
+        do {
+            reply = try JournalReply(response)
+        } catch let error as JournalError {
+            CtrlLogger.shared.warn("journal", "Asking for a correction. \(error)")
             messages.append(.assistant(content: response.content, toolCalls: response.toolCalls, thinkingBlocks: response.thinkingBlocks))
             messages += response.toolCalls.map { .tool(callID: $0.id, name: $0.name, content: #"{"ok":false,"error":"no_tools_now"}"#) }
-            messages.append(.userText("Do not call any tools now. Return only the JSON object."))
+            messages.append(.userText("\(error)\n\nDo not call any tools now. Return only the corrected JSON object."))
             response = try await collectStream(messages: messages, options: options, onEvent: nil)
             try Task.checkCancellation()
-            guard response.toolCalls.isEmpty else { throw JournalError.invalidReply("tool calls instead of JSON") }
+            reply = try JournalReply(response)
         }
-        guard response.finishReason != "length" else {
-            throw JournalError.invalidReply("cut off by the model server after \(response.usage.completionTokens) tokens")
-        }
-        let reply = try JournalReply(response.content)
 
         var tidied = Tidied(problems: reply.problems)
         var text = reply.journal
@@ -368,7 +368,7 @@ public enum JournalError: Error, CustomStringConvertible, Sendable {
 
     public var description: String {
         switch self {
-        case .invalidReply(let detail): return "The model's journal reply can't be used: \(detail)"
+        case .invalidReply(let detail): return "This journal reply can't be used: \(detail)"
         }
     }
 }
@@ -389,6 +389,14 @@ struct JournalReply {
     var skills: [Skill] = []
     /// Parts that had to be left out.
     var problems: [String] = []
+
+    init(_ response: ChatResponse) throws {
+        guard response.toolCalls.isEmpty else { throw JournalError.invalidReply("tool calls instead of JSON") }
+        guard response.finishReason != "length" else {
+            throw JournalError.invalidReply("cut off by the model server after \(response.usage.completionTokens) tokens")
+        }
+        try self.init(response.content)
+    }
 
     init(_ reply: String) throws {
         var text = reply.trimmingCharacters(in: .whitespacesAndNewlines)

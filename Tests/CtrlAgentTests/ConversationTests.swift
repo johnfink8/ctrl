@@ -353,14 +353,24 @@ struct ConversationTests {
         #expect(Self.text(model.recordedRequests[2].last).contains("`ghostty`"))
     }
 
-    @Test("A journal that can't be used is reported and written again next time")
+    @Test("The model corrects a journal that can't be used, and one that still can't be is reported and written again next time")
     func badJournal() async throws {
         let lab = try Lab()
-        let agent = try lab.start(ScriptedInferenceBackend([Self.answer(), ChatResponse(content: "not json", finishReason: "stop"), Self.journal("Said hi.")]))
+        let broken = #"{"journal": "Said hi." "learned_hotwords": []}"#
+        let bad = ChatResponse(content: broken, finishReason: "stop")
+        let call = try Self.calling("windows", #"{"action":"list"}"#)
+        let model = ScriptedInferenceBackend([Self.answer(), bad, Self.journal("Said hi."), Self.answer(), bad, call, Self.journal("Said hi again.")])
+        let agent = try lab.start(model)
         _ = await agent.runTurn(userText: "Hi")
-        await #expect(throws: JournalError.self) { try await agent.tidyUp() }
-        #expect(try lab.store.journal().isEmpty)
         #expect(try await agent.tidyUp()?.entry?.text == "Said hi.")
+        let sent = model.recordedRequests[2]
+        #expect(Self.text(sent[sent.count - 2]).contains(broken) && Self.text(sent.last).contains("valid JSON"))
+        #expect(await !agent.thread.messages.contains { Self.text($0).contains(broken) })
+
+        _ = await agent.runTurn(userText: "Hi again")
+        await #expect(throws: JournalError.self) { try await agent.tidyUp() }
+        #expect(try lab.store.journal().count == 1)
+        #expect(try await agent.tidyUp()?.entry?.text == "Said hi again.")
     }
 
     @Test("The journal corrects only skills it was shown whole, and keeps notes that could not be saved")
