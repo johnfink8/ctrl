@@ -237,7 +237,7 @@ public enum ToolRegistry {
             [
                 "action": choice(["read", "write", "list", "delete", "list_pending", "approve", "reject"], "`list` shows the skills in use, `list_pending` the drafts that wait for approval."),
                 "name": string("Its name in lowercase letters, digits and `-`, e.g. `antigravity`. Needed for all but the lists."),
-                "description": string("For write: one line for the index, at most 160 characters."),
+                "description": string("For write: one line for the index."),
                 "category": choice(["app", "preference", "workflow"], "For write. Default: as it was, else `app` with `bundle_ids` and `preference` without."),
                 "bundle_ids": [
                     "type": "array",

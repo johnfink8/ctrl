@@ -337,7 +337,7 @@ extension TurnCoordinator {
                 failed.append(FailedSkill(name: skill.name, notes: notes, problem: "Skipped skill '\(skill.name)', which is about the excluded app \(app)."))
                 continue
             }
-            let description = SkillStore.clampDescription(existing?.description ?? skill.description, fallback: "Learned notes for \(skill.name).")
+            let description = SkillStore.description(existing?.description ?? skill.description, fallback: "Learned notes for \(skill.name).")
             do {
                 let mayReplace = existing == nil || shown.contains(skill.name)
                 if skill.content != nil, !mayReplace, skill.notes.isEmpty { throw SkillError.replacedUnseen(skill.name) }

@@ -151,7 +151,6 @@ public enum SkillError: Error, CustomStringConvertible, Equatable, Sendable {
 /// - Malformed or unreadable files/directories are NEVER silently swallowed — `listIndex()` surfaces them in `diagnostics`.
 public final class SkillStore: Sendable {
     public static let maxNameLength = 64
-    public static let maxDescriptionLength = 160
     public static let maxBackupsPerSkill = 10
 
     public static var defaultRootDirectory: URL {
@@ -220,22 +219,14 @@ public final class SkillStore: Sendable {
         guard !cleaned.isEmpty else {
             throw SkillError.invalidDescription("description cannot be empty.")
         }
-        guard cleaned.count <= maxDescriptionLength else {
-            throw SkillError.invalidDescription("description is \(cleaned.count) chars (max \(maxDescriptionLength)). Keep it to one concise line.")
-        }
         return cleaned
     }
 
-    /// Clamps or defaults a description safely (so that a slightly long description never drops a note).
-    public static func clampDescription(_ raw: String?, fallback: String) -> String {
+    /// The description on one line, or the fallback if there is none, so that a missing one never drops a note.
+    public static func description(_ raw: String?, fallback: String) -> String {
         let candidate = sanitizeMetadataLine(raw ?? "")
         let chosen = candidate.isEmpty ? sanitizeMetadataLine(fallback) : candidate
-        let nonEmpty = chosen.isEmpty ? "Learned notes." : chosen
-        if nonEmpty.count <= maxDescriptionLength {
-            return nonEmpty
-        }
-        let clipped = String(nonEmpty.prefix(maxDescriptionLength - 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-        return clipped + "…"
+        return chosen.isEmpty ? "Learned notes." : chosen
     }
 
     /// Strips newlines, control chars, leading heading/list syntax, and XML/HTML-style tag brackets (`<tag>` / `</tag>`)

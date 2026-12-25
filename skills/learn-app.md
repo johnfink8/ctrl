@@ -23,7 +23,7 @@ Run this workflow when the user asks you to learn, explore, or figure out how a 
    - `name`: clean lowercase slug (e.g. `slack`, `linear`, `antigravity`).
    - `category`: `"app"`.
    - `bundle_ids`: exact reverse-DNS bundle ID(s) observed in the AX/header output (e.g. `["com.tinyspeck.slackmacgap"]`).
-   - `description`: crisp 1-line summary (under 140 chars) of what the playbook covers.
+   - `description`: crisp 1-line summary of what the playbook covers.
    - `content`: tight, durable markdown covering:
      - **Navigation & Layout:** primary surfaces (sidebar, composer, tabs, search) and which tool works best (`ax_press`, `menu_bar`, `browser`, or `look_at_screen`).
      - **Verified Shortcuts & Menu Paths:** only shortcuts actually seen in `menu_bar(list)` or verified.

@@ -15,7 +15,7 @@ For this reply only, ignore the usual output format. Return one JSON object, wit
   "skill_updates": [
     {
       "name": "lowercase-skill-slug (e.g. slack, user-preferences)",
-      "description": "One line, at most 160 characters",
+      "description": "One line for the index",
       "category": "app | preference | workflow",
       "bundle_ids": ["Reverse-DNS bundle IDs, for app skills"],
       "content": "The full markdown body, only to correct a skill shown in <existing_skills>. It replaces the whole file, so keep everything that still holds.",

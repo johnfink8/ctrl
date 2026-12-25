@@ -852,8 +852,8 @@ struct CtrlAgentTests {
         let skillStore = SkillStore(rootDirectory: tmpSkills)
 
         let hugePointer = try ToolCall.parse(id: "p1", name: "pointer", rawArguments: "{\"action\":\"click\",\"x\":1e20,\"y\":1e20}")
-        let longBody = String(repeating: "a", count: 50_000)
-        let longSkill = try ToolCall.parse(id: "r1", name: "skill", rawArguments: "{\"action\":\"write\",\"name\":\"long\",\"description\":\"Long skill\",\"content\":\"\(longBody)\"}")
+        let longBody = String(repeating: "a", count: 50_000), longDescription = String(repeating: "b", count: 1_000)
+        let longSkill = try ToolCall.parse(id: "r1", name: "skill", rawArguments: "{\"action\":\"write\",\"name\":\"long\",\"description\":\"\(longDescription)\",\"content\":\"\(longBody)\"}")
         let excludedSkill = try ToolCall.parse(id: "r2", name: "skill", rawArguments: "{\"action\":\"write\",\"name\":\"vault\",\"description\":\"Vault tips\",\"bundle_ids\":[\"com.1password.1password\"],\"content\":\"Never touch.\"}")
         let validSkill = try ToolCall.parse(id: "r3", name: "skill", rawArguments: "{\"action\":\"write\",\"name\":\"terminal-prefs\",\"description\":\"Terminal preferences.\",\"content\":\"- Always use Ghostty.\"}")
         let mock = ScriptedInferenceBackend([
@@ -868,7 +868,8 @@ struct CtrlAgentTests {
         #expect(res.toolInvocations.count == 4)
         #expect(!res.toolInvocations[0].ok) // hugePointer rejected safely
         #expect(res.toolInvocations[1].ok)
-        #expect(try skillStore.readSkill(name: "long").body == longBody)
+        let long = try skillStore.readSkill(name: "long")
+        #expect(long.body == longBody && long.metadata.description == longDescription)
         #expect(!res.toolInvocations[2].ok) // Excluded App bundle_id refused loudly
         #expect(res.toolInvocations[3].ok)  // valid skill saved
         let saved = try skillStore.readSkill(name: "terminal-prefs")
@@ -1127,7 +1128,7 @@ struct CtrlAgentTests {
         // #3: Unparseable edited learn-app.md is NEVER overwritten by seeding or writes!
         let wfDir = realSkillsDir.appendingPathComponent("workflows", isDirectory: true)
         try fm.createDirectory(at: wfDir, withIntermediateDirectories: true)
-        let customLearnApp = "---\nname: learn-app\ndescription: \(String(repeating: "x", count: 175))\ncategory: workflow\n---\n\nMy hand-edited draft."
+        let customLearnApp = "---\nname: learn-app\ndescription:\ncategory: workflow\n---\n\nMy hand-edited draft."
         let learnAppURL = wfDir.appendingPathComponent("learn-app.md")
         try customLearnApp.write(to: learnAppURL, atomically: true, encoding: .utf8)
         let seedDir = base.appendingPathComponent("seed", isDirectory: true)
