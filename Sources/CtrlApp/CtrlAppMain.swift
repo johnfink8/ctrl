@@ -13,7 +13,8 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var statusLineItem: NSMenuItem!
     private var stopTaskItem: NSMenuItem!
-    private var cancelWatchesItem: NSMenuItem!
+    private var watchItems: [NSMenuItem] = []
+    private var isGlyphActive = false
     private var setupNeededItem: NSMenuItem!
     private var commandBarMenuItem: NSMenuItem!
     private var liveToggleItem: NSMenuItem!
@@ -39,6 +40,9 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         }
         controller.onStatusGlyphAccentChanged = { [weak self] active in
             self?.updateStatusGlyph(active: active)
+        }
+        controller.onWatchesChanged = { [weak self] in
+            self?.showWatches()
         }
         controller.onOpenSettings = { [weak self] in
             self?.handleSettings()
@@ -84,6 +88,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         controller.shutdown()
+        CommandRunner.stopAllBeforeQuitting()
     }
 
     private func setupMenuBar() {
@@ -101,11 +106,6 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         stopTaskItem.target = self
         stopTaskItem.isHidden = true
         menu.addItem(stopTaskItem)
-
-        cancelWatchesItem = NSMenuItem(title: "Cancel All Watches", action: #selector(handleCancelWatches), keyEquivalent: "")
-        cancelWatchesItem.target = self
-        cancelWatchesItem.isHidden = true
-        menu.addItem(cancelWatchesItem)
 
         setupNeededItem = NSMenuItem(title: "Setup Required: Grant Permissions…", action: #selector(handleOpenPermissions), keyEquivalent: "")
         setupNeededItem.target = self
@@ -158,15 +158,35 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
+    private func showWatches() {
+        guard let menu = statusItem?.menu else { return }
+        watchItems.forEach(menu.removeItem)
+        watchItems = WatchMenu.items(
+            for: controller.core.watches, target: self, cancel: #selector(handleCancelWatch), cancelAll: #selector(handleCancelWatches)
+        )
+        let start = menu.index(of: stopTaskItem) + 1
+        for (offset, item) in watchItems.enumerated() { menu.insertItem(item, at: start + offset) }
+        updateStatusGlyph(active: isGlyphActive)
+    }
+
     private func updateStatusGlyph(active: Bool) {
+        isGlyphActive = active
         guard let button = statusItem?.button else { return }
         let color: NSColor = active ? .controlAccentColor : .labelColor
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 15, weight: .semibold),
             .foregroundColor: color,
         ]
-        button.attributedTitle = NSAttributedString(string: "⌃", attributes: attrs)
-        button.toolTip = active ? "ctrl — active" : "ctrl"
+        let title = NSMutableAttributedString(string: "⌃", attributes: attrs)
+        let watching = controller.core.watches.count
+        if watching > 0 {
+            title.append(NSAttributedString(string: " \(watching)", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+                .foregroundColor: color,
+            ]))
+        }
+        button.attributedTitle = title
+        button.toolTip = (active ? "ctrl — active" : "ctrl") + (watching > 0 ? ", watching \(watching)" : "")
     }
 
     /// H6: Only re-query permissions & audio devices when the menu opens or app activates, NEVER per HUD frame.
@@ -176,15 +196,6 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         }
         statusLineItem?.title = controller.statusText
         stopTaskItem?.isHidden = !controller.core.isTurnRunning
-        if controller.core.watchLabels.isEmpty {
-            cancelWatchesItem?.isHidden = true
-        } else if controller.core.watchLabels.count == 1 {
-            cancelWatchesItem?.title = "Cancel Watch: \(controller.core.watchLabels[0])"
-            cancelWatchesItem?.isHidden = false
-        } else {
-            cancelWatchesItem?.title = "Cancel All Watches (\(controller.core.watchLabels.count))"
-            cancelWatchesItem?.isHidden = false
-        }
         commandBarMenuItem?.title = "Command Bar… (\(controller.config.commandBarShortcut))"
         if let missing = controller.missingRequiredPermissionsSummary {
             setupNeededItem?.title = "Setup Needed: Grant \(missing)…"
@@ -213,7 +224,11 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleCancelWatches() {
         controller.cancelAllWatches()
-        refreshMenuState()
+    }
+
+    @objc private func handleCancelWatch(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        controller.cancelWatch(id)
     }
 
     @objc private func handleCommandBar() {

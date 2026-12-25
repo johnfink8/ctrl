@@ -29,7 +29,9 @@ extension GlobalInputMonitor: UserPresence {}
 final class AppController {
     /// The client's own settings, plus a copy of the core's.
     var config: CtrlConfig
-    var core = HostState()
+    var core = HostState() {
+        didSet { if oldValue.watches != core.watches { onWatchesChanged?() } }
+    }
 
     // Which core
     /// The core on another machine ctrl is paired with, whether or not it is in use.
@@ -118,7 +120,7 @@ final class AppController {
     private let clock = SessionClock()
     private var pillDismissTask: Task<Void, Never>?
     private var pttActive = false {
-        didSet { reportCapturingVoice(before: oldValue || liveSessionStarted) }
+        didSet { capturingVoiceChanged(before: oldValue || liveSessionStarted) }
     }
     private var pttPress: UInt64 = 0
     private var pttStartedAt: Double = 0
@@ -129,14 +131,16 @@ final class AppController {
         silenceLimitSeconds: 1.0
     )
     private var liveSessionStarted = false {
-        didSet { reportCapturingVoice(before: pttActive || oldValue) }
+        didSet { capturingVoiceChanged(before: pttActive || oldValue) }
     }
+    private var liveStartedAt: Double = 0
     private var liveHasTranscript = false
 
     // Panel visibility hooks wired by CtrlAppDelegate
     var onHUDStateChanged: ((HUDState) -> Void)?
     var onCommandBarToggle: (() -> Void)?
     var onStatusGlyphAccentChanged: ((Bool) -> Void)?
+    var onWatchesChanged: (() -> Void)?
     var onOpenSettings: (() -> Void)?
 
     /// - Parameter makeLocalCore: Makes the core for this Mac. By default a real one, kept in the user's home folder.
@@ -203,8 +207,8 @@ final class AppController {
             )
         }
         speaker.onSpeakingStateChanged = { [weak self] _ in self?.refreshStatusGlyph() }
-        speaker.onEnded = { [weak self] id, interrupted in
-            self?.connection.send(.speechEnded(through: id, interrupted: interrupted))
+        speaker.onEnded = { [weak self] id, heard in
+            self?.connection.send(.speechEnded(through: id, heard: heard))
         }
         speaker.onSpeechFailed = { [weak self] failedText, reason in
             guard let self else { return }
@@ -389,9 +393,10 @@ final class AppController {
 
     // MARK: - Asking the Core
 
-    func submitUserRequest(_ rawText: String, source: TurnInputSource = .commandBar) {
+    func submitUserRequest(_ rawText: String, source: TurnInputSource = .commandBar, startedAgo: Double = 0) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        if source != .commandBar { speaker.dropCutOff() }
 
         // Instant local voice recourse (works in both Live Mode and Push-to-Talk).
         if let cmd = LiveVoiceCommand.match(text) {
@@ -417,7 +422,7 @@ final class AppController {
                 break
             }
         }
-        if !connection.send(.submit(text: text, source: source)) {
+        if !connection.send(.submit(text: text, source: source, startedAgo: startedAgo)) {
             showInPanel(prompt: "Not sent", "\(text)\n\n\(core.connectionText)")
             sayUnreachable("Not sent")
         }
@@ -441,9 +446,19 @@ final class AppController {
     func cancelAllWatches() {
         Task {
             guard case .count(let count) = await connection.request(.cancelAllWatches) else {
-                return sayUnreachable("Watches not cancelled")
+                return sayUnreachable("Nothing cancelled")
             }
-            setHUD(.acting(status: count == 1 ? "Cancelled 1 watch" : "Cancelled \(count) watches"))
+            setHUD(.acting(status: "Cancelled \(count)"))
+            scheduleAutoDismiss(after: 1.5)
+        }
+    }
+
+    func cancelWatch(_ id: String) {
+        Task {
+            guard case .count(let count) = await connection.request(.cancelWatch(id: id)) else {
+                return sayUnreachable("Not cancelled")
+            }
+            setHUD(.acting(status: count == 0 ? "That had already ended" : "Cancelled"))
             scheduleAutoDismiss(after: 1.5)
         }
     }
@@ -492,8 +507,20 @@ final class AppController {
         connection.send(.testVoice)
     }
 
-    private func reportCapturingVoice(before: Bool) {
-        if before != isCapturingVoice { connection.send(.capturingVoice(isCapturingVoice)) }
+    private func capturingVoiceChanged(before: Bool) {
+        guard before != isCapturingVoice else { return }
+        connection.send(.capturingVoice(isCapturingVoice))
+        if isCapturingVoice { speaker.hold() } else { releaseSpeechOnceQuiet() }
+    }
+
+    /// Lets ctrl speak again once nothing is being recorded or transcribed. Until then it is not known whether the user
+    /// interrupted or the microphone only heard a noise.
+    private func releaseSpeechOnceQuiet() {
+        // Later, because whoever just ended a recording may be about to have it transcribed.
+        Task {
+            guard !isCapturingVoice, pendingFinalizations.isEmpty else { return }
+            speaker.release()
+        }
     }
 
     // MARK: - Hearing from the Core
@@ -525,7 +552,7 @@ final class AppController {
             if !isCapturingVoice { setHUD(.acting(status: "Added context: \(text.prefix(48))")) }
         case .notice(let notice):
             let spoken = expectSpeech(notice.speech)
-            if !spoken || notice.alwaysShow || config.showAnswerPanelWithTTS {
+            if !spoken || speaker.isHeld || notice.alwaysShow || config.showAnswerPanelWithTTS {
                 showInPanel(id: notice.id, prompt: notice.title, notice.text)
             }
         case .flash(let flash):
@@ -571,14 +598,9 @@ final class AppController {
         }
     }
 
-    /// Gets ready to play these sentences, or turns them down if the user has started talking.
-    /// Returns whether they will be heard.
+    /// Gets ready to play these sentences. Returns whether there are any.
     private func expectSpeech(_ lines: [SpokenLine]?) -> Bool {
-        guard let last = lines?.last, let lines else { return false }
-        guard !isCapturingVoice else {
-            speaker.stop(through: last.id)
-            return false
-        }
+        guard let lines, !lines.isEmpty else { return false }
         speaker.expect(lines)
         return true
     }
@@ -593,11 +615,6 @@ final class AppController {
         case .instant(let status):
             setHUD(.acting(status: status))
             scheduleAutoDismiss(after: 0.9)
-        case .cancelled(.watchPostponed):
-            setHUD(.acting(status: "Paused watch follow-up — will retry when idle"))
-            scheduleAutoDismiss(after: 1.8)
-        case .cancelled(.watchDropped):
-            setHUD(.idle)
         case .cancelled(let reason):
             if reason == .listeningPaused || isLivePaused {
                 setHUD(.acting(status: isLiveListening ? "Paused — say \"resume control\"" : "Paused"))
@@ -617,8 +634,8 @@ final class AppController {
 
     private func show(_ answer: Answer) {
         let spoken = expectSpeech(answer.speech)
-        // An answer that was meant to be heard but will not be, for example because the user is talking, is shown instead.
-        let unheard = config.ttsEnabled && !answer.speakText.isEmpty && !spoken
+        // What cannot be heard, or not until the user has finished talking, can be read.
+        let unheard = config.ttsEnabled && !answer.speakText.isEmpty && (!spoken || speaker.isHeld)
         let text = unheard ? (answer.printText.isEmpty ? answer.speakText : answer.fullText) : answer.printText
         let shown = (!config.ttsEnabled || config.showAnswerPanelWithTTS || unheard) && !text.isEmpty
         if shown {
@@ -1049,20 +1066,11 @@ final class AppController {
                 return
             }
 
-            // If an existing live dictation session is somehow already open, keep feeding it!
-            if liveSessionStarted {
-                if config.sttBackend == .openAICompatible {
-                    remoteSTTPCMBuffer.append(pcm)
-                } else {
-                    streamingSTT?.appendPCM24kMono(pcm)
-                }
-            } else {
-                // Keep a tight ~240 ms (6-chunk) rolling buffer of the user's interrupting onset.
-                if preRoll.maxChunks != 6 {
-                    preRoll = AudioPreRollBuffer(maxChunks: 6)
-                }
-                preRoll.append(pcm)
+            // Keep a tight ~240 ms (6-chunk) rolling buffer of the user's interrupting onset.
+            if preRoll.maxChunks != 6 {
+                preRoll = AudioPreRollBuffer(maxChunks: 6)
             }
+            preRoll.append(pcm)
             bargeInDetector.aecEnabled = mic.voiceProcessingActive && speaker.isPlayingIntegratedVPIO
 
             if bargeInDetector.feed(
@@ -1076,26 +1084,9 @@ final class AppController {
                     "voice",
                     "Voice barge-in triggered (rms=\(String(format: "%.4f", rms)), aec=\(bargeInDetector.aecEnabled)); interrupting speech"
                 )
-                connection.send(.clearQueue)
-                speaker.stop(skipEchoCooldown: true)
-
-                // Continue an already-open dictation session, or open one carrying the pre-roll onset frames.
-                if !liveSessionStarted {
-                    eosDetector.forceStartSpeaking(at: now)
-                    liveSessionStarted = true
-                    liveHasTranscript = false
-                    remoteSTTPCMBuffer.removeAll(keepingCapacity: true)
-                    var preRollBytes = Data()
-                    for chunk in preRoll.drain() {
-                        remoteSTTPCMBuffer.append(chunk)
-                        preRollBytes.append(chunk)
-                    }
-                    preRoll = AudioPreRollBuffer(maxChunks: 20)
-                    setHUD(.listening(transcript: "Listening…", level: level, liveMode: true))
-                    if config.sttBackend == .appleDictation {
-                        startStreamingDictation(liveMode: true, preRollPCM: preRollBytes, silentWhilePaused: false)
-                    }
-                }
+                speaker.hold(skipEchoCooldown: true)
+                eosDetector.forceStartSpeaking(at: now)
+                startLiveSession(at: now, level: level, paused: false)
             }
             return
         }
@@ -1134,26 +1125,12 @@ final class AppController {
         switch ev {
         case .speechStarted:
             CtrlLogger.shared.info("audio", "VAD onset (rms=\(String(format: "%.4f", rms)), floor=\(String(format: "%.4f", eosDetector.noiseFloorRMS)), thr=\(String(format: "%.4f", eosDetector.speechThresholdRMS)))")
-            liveSessionStarted = true
-            liveHasTranscript = false
-            remoteSTTPCMBuffer.removeAll(keepingCapacity: true)
-            var preRollBytes = Data()
-            for chunk in preRoll.drain() {
-                remoteSTTPCMBuffer.append(chunk)
-                preRollBytes.append(chunk)
-            }
-            // While paused, never show a listening pill or react visually — only listen locally for "resume control".
-            if !paused {
-                setHUD(.listening(transcript: "Listening…", level: level, liveMode: true))
-            }
-            if config.sttBackend == .appleDictation {
-                startStreamingDictation(liveMode: true, preRollPCM: preRollBytes, silentWhilePaused: paused)
-            }
+            startLiveSession(at: now, level: level, paused: paused)
         case .speechEnded:
             liveSessionStarted = false
             let hadText = liveHasTranscript
             liveHasTranscript = false
-            finalizeVoiceAndDispatch(liveMode: true, hadLivePartial: hadText, wasPaused: paused)
+            finalizeVoiceAndDispatch(liveMode: true, startedAt: liveStartedAt, hadLivePartial: hadText, wasPaused: paused)
         case .falseTriggerDiscarded:
             liveSessionStarted = false
             liveHasTranscript = false
@@ -1173,6 +1150,27 @@ final class AppController {
         }
     }
 
+    /// Opens a dictation session that begins with the onset kept in `preRoll`.
+    private func startLiveSession(at now: Double, level: Double, paused: Bool) {
+        liveStartedAt = now
+        liveSessionStarted = true
+        liveHasTranscript = false
+        remoteSTTPCMBuffer.removeAll(keepingCapacity: true)
+        var preRollBytes = Data()
+        for chunk in preRoll.drain() {
+            remoteSTTPCMBuffer.append(chunk)
+            preRollBytes.append(chunk)
+        }
+        preRoll = AudioPreRollBuffer(maxChunks: 20)
+        // While paused, never show a listening pill or react visually — only listen locally for "resume control".
+        if !paused {
+            setHUD(.listening(transcript: "Listening…", level: level, liveMode: true))
+        }
+        if config.sttBackend == .appleDictation {
+            startStreamingDictation(liveMode: true, preRollPCM: preRollBytes, silentWhilePaused: paused)
+        }
+    }
+
     private func handlePTTBeginPreCapture() {
         // M2: Do NOT start the microphone on initial modifier-down (<180ms hold threshold) so
         // ordinary `Ctrl+C`, `Ctrl+R`, and `Ctrl+Click` never touch the mic or flash the orange dot.
@@ -1188,7 +1186,6 @@ final class AppController {
 
     private func handlePTTStartListening() {
         pttStartedAt = clock.now()
-        speaker.stop()
         guard MicStreamer.permission == .authorized else {
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 Task { @MainActor [weak self] in self?.refreshPermissionsAndDevices() }
@@ -1270,7 +1267,7 @@ final class AppController {
         }
         pttActive = false
         listeningGate.close()
-        finalizeVoiceAndDispatch(liveMode: false, hadLivePartial: true)
+        finalizeVoiceAndDispatch(liveMode: false, startedAt: pttStartedAt, hadLivePartial: true)
     }
 
     private func cancelVoiceCapture() {
@@ -1304,10 +1301,9 @@ final class AppController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if liveMode {
-                    self.eosDetector.noteTranscriptUpdate(isFinal: isFinal)
-                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        self.liveHasTranscript = true
-                    }
+                    let hasWords = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    self.eosDetector.noteTranscriptUpdate(isFinal: isFinal, hasWords: hasWords)
+                    if hasWords { self.liveHasTranscript = true }
                     // Immediate deterministic wake/pause/resume reaction on high-confidence streaming partials
                     // so saying "pause control" / "paw control" / "resume control" acts in ~100 ms instead of waiting for EOS.
                     if let immediate = LiveVoiceCommand.matchImmediatePartial(text) {
@@ -1358,6 +1354,7 @@ final class AppController {
         self.streamingStartTask = Task {
             do {
                 try await session.start()
+                if liveMode, self.streamingSTT === session { self.eosDetector.recognizingSince = self.clock.now() }
             } catch {
                 CtrlLogger.shared.error("stt", "StreamingDictationSession start failed: \(error)")
                 let endsPress = !liveMode && self.pttActive && self.streamingSTT === session
@@ -1376,9 +1373,10 @@ final class AppController {
             t.cancel()
         }
         pendingFinalizations.removeAll()
+        releaseSpeechOnceQuiet()
     }
 
-    private func finalizeVoiceAndDispatch(liveMode: Bool, hadLivePartial: Bool, wasPaused: Bool = false) {
+    private func finalizeVoiceAndDispatch(liveMode: Bool, startedAt: Double, hadLivePartial: Bool, wasPaused: Bool = false) {
         let backend = config.sttBackend
         let activeSession = streamingSTT
         let startTask = streamingStartTask
@@ -1473,7 +1471,9 @@ final class AppController {
                     return
                 }
                 CtrlLogger.shared.info("stt", "provider=\(sttResult.provider) post_eos=\(sttResult.elapsedMs)ms chars=\(text.count) text=\"\(text)\"")
-                self.submitUserRequest(text, source: liveMode ? .liveVoice : .pushToTalk)
+                self.submitUserRequest(
+                    text, source: liveMode ? .liveVoice : .pushToTalk, startedAgo: self.clock.now() - startedAt
+                )
             } catch is CancellationError {
                 return
             } catch {
@@ -1491,9 +1491,8 @@ final class AppController {
         pendingFinalizations.append(task)
         Task { [weak self] in
             await task.value
-            await MainActor.run { [weak self] in
-                self?.pendingFinalizations.removeAll { $0 == task }
-            }
+            self?.pendingFinalizations.removeAll { $0 == task }
+            self?.releaseSpeechOnceQuiet()
         }
     }
 
@@ -1563,7 +1562,7 @@ final class AppController {
         }
         var watchSuffix = ""
         if case .count(let count) = answer, count > 0 {
-            watchSuffix = " & cancelled \(count) agent watch\(count == 1 ? "" : "es")"
+            watchSuffix = " & cancelled \(count) in the background"
         }
         setHUD(.acting(status: wasLive ? "Live listening off\(watchSuffix) (Esc Esc)" : "Stopped\(watchSuffix) (Esc Esc)"))
         scheduleAutoDismiss(after: 1.2)

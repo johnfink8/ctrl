@@ -10,8 +10,6 @@ public struct HostSettings: Codable, Equatable, Sendable {
     public var thinkingParameterStyle: ThinkingParameterStyle
     public var coordinateSpace: CoordinateSpace
     public var excludedBundleIDs: [String]
-    public var actionTimeoutSeconds: TimeInterval
-    public var visionTimeoutSeconds: TimeInterval
     public var maxScreenshotEdge: Int
     public var jpegQuality: Double
     public var ttsEnabled: Bool
@@ -35,8 +33,6 @@ public extension CtrlConfig {
                 thinkingParameterStyle: thinkingParameterStyle,
                 coordinateSpace: coordinateSpace,
                 excludedBundleIDs: excludedBundleIDs,
-                actionTimeoutSeconds: actionTimeoutSeconds,
-                visionTimeoutSeconds: visionTimeoutSeconds,
                 maxScreenshotEdge: maxScreenshotEdge,
                 jpegQuality: jpegQuality,
                 ttsEnabled: ttsEnabled,
@@ -56,8 +52,6 @@ public extension CtrlConfig {
             thinkingParameterStyle = newValue.thinkingParameterStyle
             coordinateSpace = newValue.coordinateSpace
             excludedBundleIDs = newValue.excludedBundleIDs
-            actionTimeoutSeconds = newValue.actionTimeoutSeconds
-            visionTimeoutSeconds = newValue.visionTimeoutSeconds
             maxScreenshotEdge = newValue.maxScreenshotEdge
             jpegQuality = newValue.jpegQuality
             ttsEnabled = newValue.ttsEnabled

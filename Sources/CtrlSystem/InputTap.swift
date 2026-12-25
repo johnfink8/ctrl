@@ -1,17 +1,17 @@
 import CoreGraphics
 import CtrlCore
 import Foundation
+import os
 
-/// Listen-only `CGEventTap`: detects deliberate user input (yield immediately) and `Esc Esc`
-/// (hard killswitch). Never blocks or mutates events; ignores events tagged with `Ctrl.eventTag`.
+/// Listen-only `CGEventTap`: notices `Esc Esc` (hard killswitch) and when the user last did something. Never blocks or
+/// mutates events; ignores events tagged with `Ctrl.eventTag`.
 public final class UserInputTap: @unchecked Sendable {
-    public var onDecision: ((InputArbiter.Decision, ObservedInput) -> Void)?
-    public var onEscape: (() -> Void)?
-    public var agentBusy: () -> Bool = { false }
-    public private(set) var arbiter = InputArbiter()
+    /// Called on the main thread.
+    public var onKillSwitch: (() -> Void)?
     public private(set) var error: String?
 
     private let clock: SessionClock
+    private let watcher = OSAllocatedUnfairLock(initialState: InputWatcher())
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
 
@@ -48,33 +48,14 @@ public final class UserInputTap: @unchecked Sendable {
         case .scrollWheel: kind = .scroll
         default: return nil
         }
-        let isKey = kind == .keyDown || kind == .keyUp || kind == .flagsChanged
         let code = (kind == .keyDown || kind == .keyUp) ? UInt16(event.getIntegerValueField(.keyboardEventKeycode)) : nil
-        let p = isKey ? nil : Optional(event.location)
-        let flags = kind == .flagsChanged ? Optional(event.flags.rawValue & modifierMask) : nil
-        return ObservedInput(
-            kind: kind,
-            keyCode: code,
-            userData: event.getIntegerValueField(.eventSourceUserData),
-            time: time,
-            x: p.map { Double($0.x) },
-            y: p.map { Double($0.y) },
-            flags: flags
-        )
+        return ObservedInput(kind: kind, keyCode: code, userData: event.getIntegerValueField(.eventSourceUserData), time: time)
     }
 
-    @discardableResult
-    public func handle(_ input: ObservedInput) -> InputArbiter.Decision {
-        if input.kind == .keyDown, input.keyCode == Keys.escapeKeyCode, !input.isOurs {
-            onEscape?()
-        }
-        let d = arbiter.observe(input, agentBusy: agentBusy())
-        if d != .ignore { onDecision?(d, input) }
-        return d
-    }
-
-    public func resetKillSwitch() {
-        arbiter.killSwitch.reset()
+    /// How long ago the user last typed, clicked, dragged or scrolled.
+    public var idleSeconds: Double {
+        let now = clock.now()
+        return watcher.withLock { $0.idleSeconds(now: now) }
     }
 
     @discardableResult
@@ -86,7 +67,7 @@ public final class UserInputTap: @unchecked Sendable {
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                 if let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) }
             } else if let o = UserInputTap.observe(type, event, time: me.clock.now()) {
-                me.handle(o)
+                if me.watcher.withLock({ $0.observe(o) }) { me.onKillSwitch?() }
             }
             return Unmanaged.passUnretained(event)
         }

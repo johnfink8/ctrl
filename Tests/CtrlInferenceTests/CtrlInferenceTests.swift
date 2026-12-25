@@ -2,10 +2,12 @@ import CtrlCore
 import CtrlInference
 import Foundation
 import Testing
+import os
 
 /// Deterministic URLProtocol stub for testing `SfnxClient` without touching the network.
 final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    nonisolated(unsafe) static var failureAfterData: URLError?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -26,13 +28,27 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
                 client?.urlProtocol(self, didLoad: data[offset..<end])
                 offset = end
             }
-            client?.urlProtocolDidFinishLoading(self)
+            if let failure = Self.failureAfterData {
+                client?.urlProtocol(self, didFailWithError: failure)
+            } else {
+                client?.urlProtocolDidFinishLoading(self)
+            }
         } catch {
             client?.urlProtocol(self, didFailWithError: error)
         }
     }
 
     override func stopLoading() {}
+}
+
+private extension InputStream {
+    func readAll() -> Data {
+        open()
+        defer { close() }
+        var all = Data(), buffer = [UInt8](repeating: 0, count: 4096)
+        while case let count = read(&buffer, maxLength: buffer.count), count > 0 { all.append(contentsOf: buffer[..<count]) }
+        return all
+    }
 }
 
 @Suite("CtrlInference", .serialized)
@@ -104,6 +120,78 @@ struct CtrlInferenceTests {
         #expect(try call.arguments.requireString("table_id") == "e1")
         #expect(try call.arguments.requireInt("element_id") == 4)
         #expect(try call.arguments.requireBool("submit") == true)
+    }
+
+    @Test("What the model thought goes back to it, under its server's own name for it", arguments: ["reasoning_content", "reasoning"], ThinkingParameterStyle.allCases)
+    func reasoningGoesBack(field: String, style: ThinkingParameterStyle) async throws {
+        let sse = """
+        data: {"choices":[{"delta":{"\(field)":"The reviews "}}]}
+
+        data: {"choices":[{"delta":{"\(field)":"are in /tmp."}}]}
+
+        data: {"choices":[{"delta":{"content":"Five."},"finish_reason":"stop"}]}
+
+        data: [DONE]
+
+        """
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockURLProtocol.self]
+        let sent = OSAllocatedUnfairLock(initialState: [Data]())
+        MockURLProtocol.handler = { req in
+            let body = try #require(req.httpBodyStream).readAll()
+            sent.withLock { $0.append(body) }
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data(sse.utf8))
+        }
+        let client = OpenAIClient(
+            baseURL: try #require(URL(string: "http://127.0.0.1:8080/v1")), thinkingParameterStyle: style, sessionConfiguration: cfg
+        )
+        let options = ChatRequestOptions(model: "test-model")
+        let resp = try await client.chat(messages: [.userText("How many?")], options: options)
+        #expect(resp.thinkingBlocks == [.thinking(text: "The reviews are in /tmp.", signature: "")])
+
+        let next: [ChatMessage] = [.userText("How many?"), .assistant(content: resp.content, toolCalls: [], thinkingBlocks: resp.thinkingBlocks)]
+        _ = try await client.chat(messages: next, options: options)
+        let body = try #require(try JSONDecoder().decode(JSONValue.self, from: sent.withLock { $0[1] }).objectValue)
+        #expect(body["messages"]?.arrayValue?.last == .object([
+            "role": .string("assistant"), "content": .string("Five."), field: .string("The reviews are in /tmp."),
+        ]))
+    }
+
+    @Test("Claude is not sent reasoning it didn't sign")
+    func unsignedReasoningStaysHere() throws {
+        let body = try AnthropicClient.encodeMessagesBody(
+            messages: [.userText("How many?"), .assistant(content: "Five.", toolCalls: [], thinkingBlocks: [.thinking(text: "In /tmp.", signature: "")])],
+            tools: [], options: ChatRequestOptions(model: "claude-opus-5-6"), stream: true
+        )
+        #expect(!String(decoding: body, as: UTF8.self).contains("In /tmp."))
+    }
+
+    @Test("Claude may write as much as the model can, which its server is asked once")
+    func claudeOutputLimit() async throws {
+        let sse = """
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hi."}}
+
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+
+        data: {"type":"message_stop"}
+
+        """
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockURLProtocol.self]
+        let asked = OSAllocatedUnfairLock(initialState: [String]())
+        MockURLProtocol.handler = { req in
+            let path = try #require(req.url?.path())
+            asked.withLock { $0.append(path) }
+            let body = path.hasSuffix("/messages") ? sse : #"{"id":"claude-opus-5-6","max_input_tokens":1000000,"max_tokens":128000}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data(body.utf8))
+        }
+        let client = AnthropicClient(baseURL: try #require(URL(string: "http://127.0.0.1:8080/v1")), sessionConfiguration: cfg)
+        for _ in 1...2 { _ = try await client.chat(messages: [.userText("Hi")], options: ChatRequestOptions(model: "claude-opus-5-6")) }
+        #expect(asked.withLock { $0 } == ["/v1/models/claude-opus-5-6", "/v1/messages", "/v1/messages"])
+
+        let model = try JSONDecoder().decode(ModelInfo.self, from: Data(#"{"id":"claude-opus-5-6","max_input_tokens":1000000,"max_tokens":128000}"#.utf8))
+        #expect(model.nCtx == 1_000_000)
+        #expect(model.maxOutput == 128_000)
     }
 
     @Test("SfnxClient decodes live sfnx nested /v1/models schema")
@@ -467,7 +555,7 @@ struct CtrlInferenceTests {
 
         let resp = try await client.chat(
             messages: [.system("sys"), .userText("open safari")],
-            options: ChatRequestOptions(model: "claude-sonnet-4-6", enableThinking: true)
+            options: ChatRequestOptions(model: "claude-sonnet-4-6", enableThinking: true, maxTokens: 64)
         )
         #expect(seenAPIKeys == ["sk-ant-test-key", "sk-ant-test-key"])
         #expect(seenVersions == [AnthropicClient.apiVersion, AnthropicClient.apiVersion])
@@ -548,7 +636,7 @@ struct CtrlInferenceTests {
         let client: any InferenceClient = anthropic
             ? AnthropicClient(baseURL: url, apiKey: "key", sessionConfiguration: cfg)
             : OpenAIClient(baseURL: url, apiKey: "key", sessionConfiguration: cfg)
-        return try await client.chat(messages: [.userText("hi")], tools: [], options: ChatRequestOptions(model: "m"))
+        return try await client.chat(messages: [.userText("hi")], tools: [], options: ChatRequestOptions(model: "m", maxTokens: 64))
     }
 
     @Test("A declined reply throws with its reason, even when it holds a complete tool call")
@@ -585,6 +673,29 @@ struct CtrlInferenceTests {
             _ = try await reply(from: "data: {not json}\n\n", anthropic: anthropic)
         }
         #expect(error?.description.contains("malformed") == true)
+    }
+
+    @Test("A connection that drops in the middle of a line is a cut-off reply, not a garbled one", arguments: [true, false], [true, false])
+    func cutOffReply(anthropic: Bool, withError: Bool) async throws {
+        let whole = anthropic
+            ? "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Test drive\"}}\n\n"
+            : "data: {\"choices\":[{\"delta\":{\"content\":\"Test drive\"}}]}\n\n"
+        MockURLProtocol.failureAfterData = withError ? URLError(.networkConnectionLost) : nil
+        defer { MockURLProtocol.failureAfterData = nil }
+        do {
+            _ = try await reply(from: whole + whole.prefix(50), anthropic: anthropic)
+            Issue.record("Expected truncatedStream error")
+        } catch InferenceError.truncatedStream {
+            // expected
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
+
+    @Test("A finished reply stands even when the connection drops in the line after it")
+    func cutOffAfterFinish() async throws {
+        let done = "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DO"
+        #expect(try await reply(from: done, anthropic: false).content == "Done.")
     }
 
     @Test("OpenAI gets its own token limit field, and reasoning off only where tools need it", arguments: [

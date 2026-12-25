@@ -1,5 +1,6 @@
 import CtrlCore
 import Foundation
+import Synchronization
 
 /// Backward-compatible alias for `OpenAIClient`.
 public typealias SfnxClient = OpenAIClient
@@ -20,6 +21,8 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
     public let baseURL: URL
     public let apiKey: String?
     public let thinkingParameterStyle: ThinkingParameterStyle
+    /// What this server calls the model's reasoning. It goes back under the same name.
+    private let reasoningField = Mutex("reasoning_content")
     public let session: URLSession
 
     public init(
@@ -39,30 +42,12 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
     /// - For local/LAN hosts, clears `connectionProxyDictionary` so macOS system proxies never intercept
     ///   direct LAN traffic.
     /// - For remote/cloud hosts, preserves macOS system proxy settings.
-    /// - `waitsForConnectivity = true` allows macOS Local Network privacy authorization cleanly.
-    /// - Default resource timeout is 300 s so per-request `timeoutSeconds` governs the deadline.
-    public static func makeSessionConfiguration(
-        for baseURL: URL,
-        resourceTimeoutSeconds: TimeInterval = 300
-    ) -> URLSessionConfiguration {
+    /// - Nothing limits how long a reply may take: only silence from the server ends a request.
+    public static func makeSessionConfiguration(for baseURL: URL) -> URLSessionConfiguration {
         let cfg = URLSessionConfiguration.ephemeral
         if APIEndpointAuth.isLocalOrLANHost(baseURL) {
             cfg.connectionProxyDictionary = [:]
         }
-        cfg.waitsForConnectivity = true
-        cfg.timeoutIntervalForRequest = 60
-        cfg.timeoutIntervalForResource = max(8, resourceTimeoutSeconds)
-        cfg.httpMaximumConnectionsPerHost = 4
-        return cfg
-    }
-
-    /// Direct-LAN URLSessionConfiguration that bypasses macOS system proxies.
-    public static func makeLANConfiguration(resourceTimeoutSeconds: TimeInterval = 300) -> URLSessionConfiguration {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.connectionProxyDictionary = [:]
-        cfg.waitsForConnectivity = true
-        cfg.timeoutIntervalForRequest = 60
-        cfg.timeoutIntervalForResource = max(8, resourceTimeoutSeconds)
         cfg.httpMaximumConnectionsPerHost = 4
         return cfg
     }
@@ -76,9 +61,10 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         applyAuthorization(to: &req)
 
-        // M11: Bound connectivity wait to the requested probe timeout while preserving injected protocolClasses.
         let probeCfg = (session.configuration.copy() as? URLSessionConfiguration)
-            ?? Self.makeSessionConfiguration(for: baseURL, resourceTimeoutSeconds: timeoutSeconds)
+            ?? Self.makeSessionConfiguration(for: baseURL)
+        // macOS may first have to ask the user whether this app can reach the local network.
+        probeCfg.waitsForConnectivity = true
         probeCfg.timeoutIntervalForResource = max(1, timeoutSeconds)
         let probeSession = URLSession(configuration: probeCfg)
         defer { probeSession.finishTasksAndInvalidate() }
@@ -112,6 +98,10 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
             let task = Task {
                 do {
                     try await self.runStream(messages: messages, tools: tools, options: options, continuation: continuation)
+                } catch let error as URLError where error.code == .networkConnectionLost {
+                    continuation.finish(throwing: InferenceError.truncatedStream(error.localizedDescription))
+                } catch let error as URLError where error.code != .cancelled {
+                    continuation.finish(throwing: InferenceError.transport(error.localizedDescription))
                 } catch {
                     continuation.finish(throwing: error)
                 }
@@ -148,7 +138,8 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         options: ChatRequestOptions,
         stream: Bool,
         includeChatTemplateKwargs: Bool = true,
-        isOpenAI: Bool = false
+        isOpenAI: Bool = false,
+        reasoningField: String = "reasoning_content"
     ) throws -> Data {
         let model = options.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else {
@@ -156,7 +147,7 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         }
         var root: [String: JSONValue] = [
             "model": .string(model),
-            "messages": .array(messages.map(encodeMessage)),
+            "messages": .array(messages.map { encodeMessage($0, reasoningField: reasoningField) }),
             "stream": .bool(stream),
         ]
         if includeChatTemplateKwargs {
@@ -236,9 +227,10 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
             options: options,
             stream: true,
             includeChatTemplateKwargs: includeThinkingKwargs,
-            isOpenAI: baseURL.host()?.lowercased() == "api.openai.com"
+            isOpenAI: baseURL.host()?.lowercased() == "api.openai.com",
+            reasoningField: reasoningField.withLock { $0 }
         )
-        var req = URLRequest(url: endpoint("chat/completions"), timeoutInterval: options.timeoutSeconds)
+        var req = URLRequest(url: endpoint("chat/completions"), timeoutInterval: options.silenceLimitSeconds)
         req.httpMethod = "POST"
         req.httpBody = body
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -246,12 +238,6 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         applyAuthorization(to: &req)
 
         let tStart = DispatchTime.now().uptimeNanoseconds
-        // Enforce a per-request total stream deadline matching at least `options.timeoutSeconds` (and honoring
-        // any stricter session resource timeout), so slow thinking/vision streams aren't clipped at 25 s.
-        let streamDeadlineNanos: UInt64 = {
-            let secs = max(1.0, options.timeoutSeconds)
-            return tStart &+ UInt64(secs * 1_000_000_000)
-        }()
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
             (bytes, response) = try await session.bytes(for: req)
@@ -318,6 +304,9 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
 
             if let delta = choice.delta {
                 if let rc = delta.reasoning_content ?? delta.reasoning, !rc.isEmpty {
+                    if reasoning.isEmpty {
+                        reasoningField.withLock { $0 = delta.reasoning_content == nil ? "reasoning" : "reasoning_content" }
+                    }
                     markFirstTokenIfNeeded()
                     reasoning.append(rc)
                     continuation.yield(.reasoningDelta(rc))
@@ -347,9 +336,6 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         lineBuf.reserveCapacity(4096)
         for try await byte in bytes {
             try Task.checkCancellation()
-            if DispatchTime.now().uptimeNanoseconds > streamDeadlineNanos {
-                throw InferenceError.transport("The request timed out after \(Int(options.timeoutSeconds))s.")
-            }
             lineBuf.append(byte)
             if byte == 0x0A {
                 let events = parser.feed(lineBuf)
@@ -370,9 +356,12 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
                 }
             }
         }
+        // Whatever follows the last blank line may be half an event. Dropping it hides nothing: the check below
+        // reports a reply that is incomplete without it.
         for ev in parser.finish() {
             switch ev {
-            case .data(let payload): try handleSSEPayload(payload)
+            case .data(let payload):
+                do { try handleSSEPayload(payload) } catch InferenceError.invalidResponse {}
             case .done: sawDone = true
             }
         }
@@ -404,6 +393,7 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         let final = ChatResponse(
             content: content,
             reasoning: reasoning,
+            thinkingBlocks: reasoning.isEmpty ? [] : [.thinking(text: reasoning, signature: "")],
             toolCalls: parsedCalls,
             finishReason: finishReason,
             usage: usage,
@@ -414,7 +404,7 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         continuation.finish()
     }
 
-    private static func encodeMessage(_ msg: ChatMessage) -> JSONValue {
+    private static func encodeMessage(_ msg: ChatMessage, reasoningField: String) -> JSONValue {
         switch msg {
         case .system(let text):
             return .object(["role": .string("system"), "content": .string(text)])
@@ -437,13 +427,15 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
             }
             return .object(["role": .string("user"), "content": .array(encodedParts)])
 
-        case .assistant(let content, let toolCalls, _):
+        case .assistant(let content, let toolCalls, let thinkingBlocks):
             var obj: [String: JSONValue] = ["role": .string("assistant")]
             if let content {
                 obj["content"] = .string(content)
             } else {
                 obj["content"] = .null
             }
+            let thinking = thinkingBlocks.compactMap { if case .thinking(let text, _) = $0 { text } else { nil } }.joined()
+            if !thinking.isEmpty { obj[reasoningField] = .string(thinking) }
             if !toolCalls.isEmpty {
                 obj["tool_calls"] = .array(toolCalls.map { tc in
                     var call: [String: JSONValue] = [

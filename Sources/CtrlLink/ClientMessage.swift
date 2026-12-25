@@ -3,20 +3,18 @@ import Foundation
 
 /// Everything the client tells the core.
 public enum ClientMessage: Codable, Equatable, Sendable {
-    /// Something the user said or typed.
-    case submit(text: String, source: TurnInputSource)
+    /// Something the user said or typed. They began `startedAgo` seconds before this was sent.
+    case submit(text: String, source: TurnInputSource, startedAgo: Double = 0)
     /// Stops the running task and forgets everything waiting behind it.
     case stopTask
     /// Stops the running task and the requests waiting behind it, but keeps watch follow-ups for later.
     case haltTask(reason: String)
-    /// Forgets the requests waiting behind the running task, which continues.
-    case clearQueue
     /// The user started or stopped talking. The core starts nothing of its own while they are talking.
     case capturingVoice(Bool)
     /// The user finished without a new request, so anything waiting can go ahead.
     case resumeQueue
-    /// Every spoken sentence up to `through` has been heard, or was cut off if `interrupted`.
-    case speechEnded(through: Int, interrupted: Bool)
+    /// Nothing up to `through` is left to play. `heard` is the last sentence that played to its end.
+    case speechEnded(through: Int, heard: Int)
     case testVoice
     case changeSettings(HostSettings)
     case refreshPermissions
@@ -49,6 +47,8 @@ public enum HostRequest: Codable, Equatable, Sendable {
     case killSwitch
     /// Replies with how many watches it cancelled.
     case cancelAllWatches
+    /// Replies with how many watches it cancelled, which is none if that one had already ended.
+    case cancelWatch(id: String)
 }
 
 public enum HostReply: Codable, Equatable, Sendable {

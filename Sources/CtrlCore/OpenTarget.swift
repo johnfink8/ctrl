@@ -1,11 +1,20 @@
 import Foundation
 
-/// Resolves app names, plain folders, and validated web/mailto links.
+/// Resolves app names, files, plain folders, and validated web/mailto links.
 /// Pure and testable without touching the real filesystem.
-public enum OpenTarget: Equatable, Sendable {
+public enum OpenTarget: Equatable, Sendable, CustomStringConvertible {
     case folder(path: String)
     case app(path: String)
+    case file(path: String, app: String)
     case link(url: URL)
+
+    public var description: String {
+        switch self {
+        case .folder(let path), .app(let path): path
+        case .file(let path, let app): "\(path) in \((app as NSString).lastPathComponent)"
+        case .link(let url): url.absoluteString
+        }
+    }
 
     public enum LinkError: String, Error, Sendable {
         case scheme = "open_scheme_refused"

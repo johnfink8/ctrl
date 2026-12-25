@@ -3,6 +3,7 @@ import CtrlCore
 import CtrlInference
 import CtrlSystem
 import Foundation
+import os
 
 // MARK: - Testable Backend Protocols
 
@@ -36,14 +37,20 @@ public struct CapturedAXContext: Sendable {
     public var tableID: String
     public var elements: [AXElementInfo]
     public var truncated: Bool
+    /// The app was too slow to list everything in the time allowed.
+    public var outOfTime: Bool
 
-    public init(appName: String, bundleID: String?, pid: pid_t, tableID: String, elements: [AXElementInfo], truncated: Bool) {
+    public init(
+        appName: String, bundleID: String?, pid: pid_t, tableID: String, elements: [AXElementInfo], truncated: Bool,
+        outOfTime: Bool = false
+    ) {
         self.appName = appName
         self.bundleID = bundleID
         self.pid = pid
         self.tableID = tableID
         self.elements = elements
         self.truncated = truncated
+        self.outOfTime = outOfTime
     }
 }
 
@@ -160,9 +167,11 @@ public protocol DesktopEnvironment: Sendable {
     func keyChord(_ combo: String, repeatCount: Int) async -> ToolExecutionResult
     func typeText(_ text: String) async -> ToolExecutionResult
     func openApp(_ name: String) async -> ToolExecutionResult
+    func openFile(_ path: String, app: String?, excludedBundleIDs: [String]) async -> ToolExecutionResult
+    func appName(ofTable tableID: String, elementID: Int) async -> String?
     func openURL(_ url: String) async -> ToolExecutionResult
     func queryApp(_ app: String) async -> AppQueryResult
-    func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int) async -> CommandRunResult
+    func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int?, output: CommandOutput?) async -> CommandRunResult
     func readClipboard() async -> ToolExecutionResult
     func setClipboard(_ text: String) async -> ToolExecutionResult
     func writeClipboardImageFile(path: String) async -> ToolExecutionResult
@@ -172,7 +181,7 @@ public protocol DesktopEnvironment: Sendable {
     func clickMenuItem(appName: String?, path: String) async -> ToolExecutionResult
     func listWindows(appName: String?, excludedBundleIDs: [String]) async -> [WindowInfo]
     func focusWindow(appName: String, titleContains: String) async -> ToolExecutionResult
-    func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?) async -> BrowserActionResult
+    func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?, offset: Int) async -> BrowserActionResult
     func runningAppNames(excluding excludedBundleIDs: [String]) async -> [String]
     func touchShot(id: String) async -> Bool
     func touchShot(id: String, refreshedFrom freshID: String?) async -> Bool
@@ -195,6 +204,10 @@ public extension DesktopEnvironment {
         ToolExecutionResult(ok: true, detail: "Session control: \(action.rawValue)", via: "stub", data: ["action": action.rawValue])
     }
     func resetCancellation() async {}
+    func openFile(_ path: String, app: String?, excludedBundleIDs: [String]) async -> ToolExecutionResult {
+        ToolExecutionResult(ok: false, errorCode: "open_unavailable", detail: "Opening files unavailable in this environment.", via: "none")
+    }
+    func appName(ofTable tableID: String, elementID: Int) async -> String? { nil }
     func captureAppAX(appName: String?, limit: Int, filter: String?) async -> CapturedAXContext? {
         await captureAppAX(appName: appName, limit: limit)
     }
@@ -242,7 +255,7 @@ public extension DesktopEnvironment {
     ) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "pointer_unavailable", detail: "Pointer actions unavailable in this environment.", via: "none")
     }
-    func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?) async -> BrowserActionResult {
+    func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?, offset: Int) async -> BrowserActionResult {
         BrowserActionResult(ok: false, app: app ?? "frontmost", output: "", error: "Browser tool unavailable in this environment.")
     }
     func runningAppNames(excluding excludedBundleIDs: [String]) async -> [String] { [] }
@@ -261,7 +274,7 @@ public extension DesktopEnvironment {
     func focusWindow(appName: String, titleContains: String) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "window_unavailable", detail: "Window focus unavailable in this environment.", via: "none")
     }
-    func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int) async -> CommandRunResult {
+    func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int?, output: CommandOutput?) async -> CommandRunResult {
         CommandRunResult(ok: false, exitCode: -1, error: "Command execution unavailable in this environment.")
     }
     func axReadText(tableID: String, elementID: Int, offset: Int, maxChars: Int) async -> ToolExecutionResult {
@@ -404,24 +417,33 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         return names.sorted()
     }
 
-    public func captureFrontmostAX(limit: Int) -> CapturedAXContext? {
-        captureAppAX(appName: nil, limit: limit, filter: nil)
+    /// A quick look, for what the model gets without asking.
+    public func captureFrontmostAX(limit: Int) async -> CapturedAXContext? {
+        await listControls(of: nil, limit: limit, filter: nil, seconds: 0.45)
     }
 
-    public func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? {
-        captureAppAX(appName: appName, limit: limit, filter: nil)
+    public func captureAppAX(appName: String?, limit: Int) async -> CapturedAXContext? {
+        await captureAppAX(appName: appName, limit: limit, filter: nil)
     }
 
-    public func captureAppAX(appName: String?, limit: Int, filter: String?) -> CapturedAXContext? {
+    public func captureAppAX(appName: String?, limit: Int, filter: String?) async -> CapturedAXContext? {
+        await listControls(of: appName, limit: limit, filter: filter, seconds: 3)
+    }
+
+    private func listControls(of appName: String?, limit: Int, filter: String?, seconds: Double) async -> CapturedAXContext? {
         guard AXPermission.trusted else { return nil }
-        let app: NSRunningApplication?
-        if let appName, !appName.isEmpty {
-            app = BrowserInspector.findRunningBrowserApp(appName) ?? Apps.find(appName)
-            guard app != nil else { return nil }
-        } else {
-            app = nil
+        let snap = await apart { () -> AXTableSnapshot? in
+            var app: NSRunningApplication?
+            if let appName, !appName.isEmpty {
+                app = BrowserInspector.findRunningBrowserApp(appName) ?? Apps.find(appName)
+                guard app != nil else { return nil }
+            }
+            return AXSearch.captureTable(
+                of: app, limit: min(max(1, limit), 150), filter: filter, maxNodes: seconds > 1 ? 20_000 : 2_500,
+                deadlineSeconds: seconds
+            )
         }
-        guard let snap = AXSearch.captureTable(of: app, limit: min(max(1, limit), 150), filter: filter) else { return nil }
+        guard let snap else { return nil }
         let (id, _) = tables.add(snap.entries)
         return CapturedAXContext(
             appName: snap.appName,
@@ -429,7 +451,8 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             pid: snap.pid,
             tableID: id,
             elements: snap.elements,
-            truncated: snap.truncated
+            truncated: snap.truncated,
+            outOfTime: snap.outOfTime
         )
     }
 
@@ -674,9 +697,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             guard let entry = elementEntry else {
                 return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Element handle not available.", via: "none")
             }
-            if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
-                return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)", via: "none")
-            }
+            if let stale = executor.stale(entry) { return stale }
             let rawFrame: CGRect? = entry.ref.frame ?? entry.snapshot.center.map { _ in
                 CGRect(x: entry.info.x, y: entry.info.y, width: entry.info.w, height: entry.info.h)
             }
@@ -1177,14 +1198,40 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         }
         return res
     }
+    public func openFile(_ path: String, app: String?, excludedBundleIDs: [String]) -> ToolExecutionResult {
+        let res = executor.openFile(path, app: app, excludedBundleIDs: excludedBundleIDs)
+        if res.ok { bumpNavEpoch("opened \(path)") }
+        return res
+    }
+    public func appName(ofTable tableID: String, elementID: Int) -> String? {
+        tables.lookup(table: tableID, n: elementID)
+            .flatMap { NSRunningApplication(processIdentifier: $0.snapshot.pid)?.localizedName }
+    }
     public func openURL(_ url: String) -> ToolExecutionResult {
         let res = executor.openURL(url)
         if res.ok { bumpNavEpoch("opened URL") }
         return res
     }
-    public func queryApp(_ app: String) -> AppQueryResult { AppQuery.query(app: app) }
-    public func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int) async -> CommandRunResult {
-        await CommandRunner.run(command: command, cwd: cwd, timeoutSeconds: timeoutSeconds, dryRun: executor.dryRun)
+    /// Runs something that waits on another app without holding up every other call to this actor.
+    private nonisolated func apart<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await apart { _ in work() }
+    }
+
+    /// `work` is told when nobody waits for its result any more.
+    private nonisolated func apart<T: Sendable>(_ work: @escaping @Sendable (_ isCancelled: @escaping @Sendable () -> Bool) -> T) async -> T {
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { done in
+                DispatchQueue.global(qos: .userInitiated).async { done.resume(returning: work { cancelled.withLock { $0 } }) }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
+    public nonisolated func queryApp(_ app: String) async -> AppQueryResult { await AppQuery.query(app: app) }
+    public func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int?, output: CommandOutput?) async -> CommandRunResult {
+        await CommandRunner.run(command: command, cwd: cwd, timeoutSeconds: timeoutSeconds, output: output, dryRun: executor.dryRun)
     }
     public func readClipboard() -> ToolExecutionResult { executor.readClipboard() }
     public func setClipboard(_ text: String) -> ToolExecutionResult { executor.setClipboard(text) }
@@ -1300,20 +1347,23 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         return res
     }
 
-    public func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?) -> BrowserActionResult {
+    public func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?, offset: Int) async -> BrowserActionResult {
+        let dryRun = executor.dryRun
         switch action.lowercased() {
         case "tabs":
-            return BrowserInspector.listTabs(app: app)
+            return await BrowserInspector.listTabs(app: app)
         case "switch_tab":
-            let res = BrowserInspector.switchTab(app: app, tabIndex: tabIndex, titleContains: titleContains, dryRun: executor.dryRun)
+            let res = await BrowserInspector.switchTab(app: app, tabIndex: tabIndex, titleContains: titleContains, dryRun: dryRun)
             if res.ok { bumpNavEpoch("switched browser tab") }
             return res
         case "close_tab":
-            let res = BrowserInspector.closeTab(app: app, tabIndex: tabIndex, titleContains: titleContains, dryRun: executor.dryRun)
+            let res = await BrowserInspector.closeTab(app: app, tabIndex: tabIndex, titleContains: titleContains, dryRun: dryRun)
             if res.ok { bumpNavEpoch("closed browser tab") }
             return res
         case "read_page":
-            return BrowserInspector.readPage(app: app, filter: filter)
+            return await apart { isCancelled in
+                BrowserInspector.readPage(app: app, filter: filter, offset: offset, isCancelled: isCancelled)
+            }
         default:
             return BrowserActionResult(ok: false, app: app ?? "frontmost", output: "", error: "Unknown browser action '\(action)'; expected tabs, switch_tab, close_tab, or read_page.")
         }
@@ -1400,7 +1450,6 @@ public enum TurnEvent: Sendable {
     case status(String)
     /// Emitted when a step runs with `enable_thinking: true` (e.g. stuck recovery, escalation, or Always On).
     case reasoning(status: String)
-    case textDelta(String)
     case toolStarted(name: String, args: String)
     case toolFinished(name: String, ok: Bool, detail: String)
 }
@@ -1427,21 +1476,7 @@ public enum TurnStatus: String, Codable, Equatable, Sendable {
     case ignored
     case tier0Executed = "tier0"
     case cancelled
-    case stuckAborted = "stuck"
-    case limitReached = "limit_reached"
     case failed
-}
-
-public struct MidTurnInjection: Equatable, Sendable {
-    public var text: String
-    public var source: TurnInputSource
-    public var timestamp: Date
-
-    public init(text: String, source: TurnInputSource = .commandBar, timestamp: Date = Date()) {
-        self.text = text
-        self.source = source
-        self.timestamp = timestamp
-    }
 }
 
 public struct TurnResult: Sendable {
@@ -1461,9 +1496,8 @@ public struct TurnResult: Sendable {
     public var hadPreToolNarration: Bool
     /// Fresh mid-turn context items that arrived after the final tool boundary (while the final reply was streaming)
     /// so the caller can dispatch them immediately as the next turn without losing user input.
-    public var unconsumedInjections: [MidTurnInjection]
-    /// Human-readable descriptions of any mid-turn context items dropped because they exceeded `midTurnDropAfterSeconds` (Finding #10).
-    public var droppedStaleInjections: [String]
+    /// What the user said during the turn that the model never got to see.
+    public var unheardWords: [UserWords]
 
     public init(
         traceID: String,
@@ -1480,8 +1514,7 @@ public struct TurnResult: Sendable {
         totalMs: Double,
         error: String?,
         hadPreToolNarration: Bool,
-        unconsumedInjections: [MidTurnInjection] = [],
-        droppedStaleInjections: [String] = []
+        unheardWords: [UserWords] = []
     ) {
         self.traceID = traceID
         self.status = status
@@ -1497,8 +1530,7 @@ public struct TurnResult: Sendable {
         self.totalMs = totalMs
         self.error = error
         self.hadPreToolNarration = hadPreToolNarration
-        self.unconsumedInjections = unconsumedInjections
-        self.droppedStaleInjections = droppedStaleInjections
+        self.unheardWords = unheardWords
     }
 }
 
@@ -1540,50 +1572,43 @@ public struct CompactionResult: Equatable, Sendable {
     }
 }
 
+/// None of these ends a request. Only the user does that, or a model server that stays gone.
 public struct AgentLimits: Sendable {
-    public var maxSteps: Int
-    public var maxToolCalls: Int
-    public var wallClockTimeoutSeconds: TimeInterval
-    public var maxRepeatedIdenticalCalls: Int
-    /// Hard prompt-token ceiling triggering automatic in-turn compaction before exceeding the model's context window.
-    public var maxContextPromptTokens: Int
-    /// Mid-turn context injections older than this (in seconds) carry an explicit `[STALE WARNING]` tag.
-    public var midTurnStaleWarningSeconds: TimeInterval
-    /// Mid-turn context injections older than this (in seconds) are dropped as expired instead of polluting context.
-    public var midTurnDropAfterSeconds: TimeInterval
+    /// How long a turn waits for a tool before the tool carries on in the background.
+    public var toolWaitSeconds: TimeInterval
+    /// How long a turn keeps asking a model server that fails. One that restarts needs a minute or two.
+    public var serverPatienceSeconds: TimeInterval
+    /// How much conversation, in tokens, to allow a model whose server doesn't say how much it can read.
+    public var assumedContextWindow: Int
 
     public init(
-        maxSteps: Int = 40,
-        maxToolCalls: Int = 80,
-        wallClockTimeoutSeconds: TimeInterval = 180,
-        maxRepeatedIdenticalCalls: Int = 3,
-        maxContextPromptTokens: Int = 96_000,
-        midTurnStaleWarningSeconds: TimeInterval = 20,
-        midTurnDropAfterSeconds: TimeInterval = 90
+        toolWaitSeconds: TimeInterval = 1,
+        serverPatienceSeconds: TimeInterval = 300,
+        assumedContextWindow: Int = 128_000
     ) {
-        self.maxSteps = maxSteps
-        self.maxToolCalls = maxToolCalls
-        self.wallClockTimeoutSeconds = wallClockTimeoutSeconds
-        self.maxRepeatedIdenticalCalls = maxRepeatedIdenticalCalls
-        self.maxContextPromptTokens = maxContextPromptTokens
-        self.midTurnStaleWarningSeconds = midTurnStaleWarningSeconds
-        self.midTurnDropAfterSeconds = midTurnDropAfterSeconds
+        self.toolWaitSeconds = toolWaitSeconds
+        self.serverPatienceSeconds = serverPatienceSeconds
+        self.assumedContextWindow = assumedContextWindow
     }
 }
 
 // MARK: - Serialized TurnCoordinator Actor
 
 /// Strictly serialized coordinator owning the active append-only `ThreadSession`, Tier 0 matcher,
-/// bounded Tier 1 tool loop, real-frontmost-app `SafetyGate`, focus-drift guard, active wall-clock
-/// cancellation, `Esc Esc` killswitch hook, and SQLite trace recording.
+/// Tier 1 tool loop, real-frontmost-app `SafetyGate`, focus-drift guard, `Esc Esc` killswitch hook,
+/// and SQLite trace recording.
 public actor TurnCoordinator {
     public let inference: InferenceBackend
     public let environment: DesktopEnvironment
     public let store: CtrlStore
     public let skillStore: SkillStore
     public let watchManager: WatchManager
+    /// Where slow tools carry on. Without it, turns wait for every tool, since nobody would deliver the results later.
+    private let background: BackgroundWork?
     public let tools: [ToolDefinition]
     public let limits: AgentLimits
+    /// How long ago the user last typed, clicked or scrolled on this machine.
+    private let userIdleSeconds: @Sendable () -> Double
 
     public private(set) var config: CtrlConfig
     public private(set) var thread: ThreadSession
@@ -1605,8 +1630,10 @@ public actor TurnCoordinator {
     private var turnWaiters: [CheckedContinuation<Bool, Never>] = []
     private var activeWorkTask: Task<TurnResult, Never>?
     private var cancelReason: String?
-    /// Mailbox for non-interrupting mid-turn context injected at tool boundaries with freshness timestamps.
-    private var midTurnInbox: [MidTurnInjection] = []
+    /// What the user said since the last step, for the model to see before its next one.
+    private var midTurnInbox: [UserWords] = []
+    /// What the running turn is doing, to say what was going on when the user spoke.
+    private var activity = ""
     /// Finding #9: Remembers a refused bulk-delete `(actionLabel, selectedCount)` across turns so saying
     /// "yes" / "go ahead" on the next turn approves that exact operation.
     private var pendingBulkDeleteRefusal: (actionLabel: String, selectedCount: Int)? = nil
@@ -1615,9 +1642,16 @@ public actor TurnCoordinator {
     private var activeShotsByHash: [String: String] = [:]
     private var userTurnsInThread: Int = 0
     private var lastPromptTokens: Int = 0
+    /// How many tokens the model can read, once its server has said so.
+    private var contextWindow: Int?
+    /// Skill drafts staged during the current turn, which that same turn must not approve.
+    private var stagedPendingInThisTurn: Set<String> = []
+    /// The user stopped the last turn, and the thread does not say so yet.
+    private var stoppedRequest = false
+    private var screenChanges = ScreenChangeLog()
 
     public var needsIdleCompaction: Bool {
-        userTurnsInThread >= 6 || lastPromptTokens >= 16_000 || thread.screenshotCount >= 3
+        userTurnsInThread >= 6 || lastPromptTokens >= readableTokens / 4 || thread.screenshotCount >= 3
     }
 
     public init(
@@ -1626,24 +1660,28 @@ public actor TurnCoordinator {
         store: CtrlStore,
         skillStore: SkillStore = SkillStore(),
         watchManager: WatchManager = WatchManager(),
+        background: BackgroundWork? = nil,
         config: CtrlConfig = CtrlConfig(),
         systemPrompt: String,
         compactionPrompt: String? = nil,
         inventory: SystemInventory? = nil,
         tools: [ToolDefinition] = ToolRegistry.tier1Tools,
-        limits: AgentLimits = AgentLimits()
+        limits: AgentLimits = AgentLimits(),
+        userIdleSeconds: @escaping @Sendable () -> Double = { .infinity }
     ) throws {
         self.inference = inference
         self.environment = environment
         self.store = store
         self.skillStore = skillStore
         self.watchManager = watchManager
+        self.background = background
         self.config = config
         self.systemPrompt = systemPrompt
         self.compactionPrompt = compactionPrompt
         self.inventory = inventory
         self.tools = tools.sorted { $0.name < $1.name }
         self.limits = limits
+        self.userIdleSeconds = userIdleSeconds
 
         // Fail loudly on database read errors instead of silently treating a broken DB as "no rules".
         let profile = try store.loadProfile()
@@ -1674,33 +1712,27 @@ public actor TurnCoordinator {
         _ = try store.indexUnindexedThreads(excludingThreadID: session.id)
     }
 
+    public func setContextWindow(_ tokens: Int?) {
+        contextWindow = tokens
+    }
+
     public func updateConfig(_ newConfig: CtrlConfig) {
         self.config = newConfig
     }
 
-    /// Enqueues additional user context into the currently running turn so it lands cleanly at the next
-    /// tool boundary without interrupting or cancelling active work. Returns `false` if no turn is active.
-    public func injectMidTurnContext(
-        _ text: String,
-        source: TurnInputSource = .commandBar,
-        timestamp: Date = Date()
-    ) -> Bool {
-        guard turnInProgress else { return false }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        midTurnInbox.append(MidTurnInjection(text: trimmed, source: source, timestamp: timestamp))
+    /// Adds what the user just said to the running turn, where the model sees it before its next step.
+    /// Returns false if no turn is running.
+    public func hear(_ words: UserWords) -> Bool {
+        guard turnInProgress, !words.text.isEmpty else { return false }
+        var words = words
+        words.circumstance = activity
+        midTurnInbox.append(words)
         return true
     }
 
-    public func clearMidTurnInbox() {
-        midTurnInbox.removeAll()
-    }
-
     /// Cancels the active turn immediately and releases held OS keys/mouse buttons.
-    /// Wired to user takeover and Tier 0 `"stop"`.
     public func cancelCurrentTurn(reason: String = "cancelled by user") async {
         cancelReason = reason
-        midTurnInbox.removeAll()
         activeWorkTask?.cancel()
         await environment.releaseHeldInput()
     }
@@ -1709,7 +1741,6 @@ public actor TurnCoordinator {
     /// runs after `Esc Esc` kill switch or app shutdown.
     public func cancelAllTurns(reason: String = "Esc Esc kill switch") async {
         cancelReason = reason
-        midTurnInbox.removeAll()
         let queued = turnWaiters
         turnWaiters.removeAll()
         for waiter in queued {
@@ -1752,6 +1783,7 @@ public actor TurnCoordinator {
         self.touchedBundleIDsInThread.removeAll()
         self.threadObservedUntrustedContent = false
         self.pendingBulkDeleteRefusal = nil
+        self.stoppedRequest = false
         let session = ThreadSession(
             systemPrompt: systemPrompt,
             profileText: profile,
@@ -1821,44 +1853,34 @@ public actor TurnCoordinator {
 
         // #9: Provide current skill text for preference skills & skills touched in this thread so
         // compaction consolidates cleanly into full `"content"` replacements instead of blindly appending.
-        let consolidationContext = buildCompactionSkillsContext()
+        let (consolidationContext, shownSkills) = buildCompactionSkillsContext()
         let promptText = consolidationContext.isEmpty
             ? basePromptText
             : "\(consolidationContext)\n\n\(basePromptText)"
 
         // #18: Keep the exact same `tools` list as normal turns so `sfnx` reuses 95%+ of the cached Zone 0 + Zone 2 prefix!
-        // #17: Raise compaction cap to 2048 tokens and explicitly handle `finish_reason == "length"` or stray tool calls with a retry.
         var reflectionMessages = thread.fullMessages + [.userText(promptText)]
         let opts = ChatRequestOptions(
             model: config.modelID,
-            enableThinking: false,
-            maxTokens: 2048,
-            timeoutSeconds: config.visionTimeoutSeconds
+            enableThinking: false
         )
         var resp = try await collectStream(messages: reflectionMessages, options: opts, onEvent: nil)
         try Task.checkCancellation()
 
-        if resp.finishReason == "length" || !resp.toolCalls.isEmpty {
-            let retryPrompt = resp.finishReason == "length"
-                ? "Your previous compaction JSON was truncated at max_tokens. Return a tighter, shorter valid JSON object (keep thread_summary under 150 words and at most 3 episodic_entries, no tool calls)."
-                : "Do not call any tools during compaction. Return ONLY the single valid JSON reflection object."
-            reflectionMessages.append(.assistant(
-                content: resp.toolCalls.isEmpty ? resp.content : nil,
-                toolCalls: resp.toolCalls,
-                thinkingBlocks: resp.thinkingBlocks
-            ))
+        if !resp.toolCalls.isEmpty {
+            reflectionMessages.append(.assistant(content: resp.content, toolCalls: resp.toolCalls, thinkingBlocks: resp.thinkingBlocks))
             for tc in resp.toolCalls {
                 reflectionMessages.append(.tool(callID: tc.id, name: tc.name, content: "{\"ok\":false,\"error\":\"tools_disabled_during_compaction\"}"))
             }
-            reflectionMessages.append(.userText(retryPrompt))
+            reflectionMessages.append(.userText("Do not call any tools during compaction. Return ONLY the single valid JSON reflection object."))
             resp = try await collectStream(messages: reflectionMessages, options: opts, onEvent: nil)
             try Task.checkCancellation()
-            if resp.finishReason == "length" {
-                throw CompactionError.invalidJSON("reflection truncated at max_tokens (finish_reason=length)")
-            }
             if !resp.toolCalls.isEmpty {
                 throw CompactionError.invalidJSON("reflection returned tool calls instead of JSON")
             }
+        }
+        if resp.finishReason == "length" {
+            throw CompactionError.invalidJSON("the model server cut the reflection off after \(resp.usage.completionTokens) tokens")
         }
 
         let payload = try Self.decodeCompactionPayload(resp.content)
@@ -1954,8 +1976,10 @@ public actor TurnCoordinator {
         if !isDryRun {
             for upd in preparedUpdates {
                 do {
-                    if let fullContent = upd.content {
-                        let existing = existingByName[upd.name]
+                    let existing = existingByName[upd.name]
+                    let mayReplace = existing == nil || shownSkills.contains(upd.name)
+                    if upd.content != nil, !mayReplace, upd.notes.isEmpty { throw SkillError.replacedUnseen(upd.name) }
+                    if let fullContent = upd.content, mayReplace {
                         let mergedBundles: [String]? = upd.bundleIDs.isEmpty
                             ? nil
                             : Array(Set((existing?.bundleIDs ?? []) + upd.bundleIDs)).sorted()
@@ -2022,8 +2046,7 @@ public actor TurnCoordinator {
             let warmOpts = ChatRequestOptions(
                 model: config.modelID,
                 enableThinking: warmThink,
-                maxTokens: warmThink ? 96 : 32,
-                timeoutSeconds: requestTimeout()
+                maxTokens: warmThink ? 96 : 32
             )
             let warmResp = try await collectStream(messages: seedMessages, options: warmOpts, onEvent: nil)
             try Task.checkCancellation()
@@ -2079,9 +2102,9 @@ public actor TurnCoordinator {
         )
     }
 
-    /// #9: Builds a bounded snapshot of existing relevant skills (preference skills + app skills touched
-    /// in this thread) so compaction can return consolidated full `"content"` replacements.
-    private func buildCompactionSkillsContext() -> String {
+    /// #9: Existing relevant skills (preference skills + app skills touched in this thread), whole, so compaction can return
+    /// consolidated full `"content"` replacements, and the names of those it may replace.
+    private func buildCompactionSkillsContext() -> (text: String, shown: Set<String>) {
         let scan = skillStore.listIndex()
         let relevant = scan.skills.filter { meta in
             if meta.category == .preference { return true }
@@ -2090,18 +2113,19 @@ public actor TurnCoordinator {
                 touchedBundleIDsInThread.contains(bid.lowercased())
             }
         }
-        guard !relevant.isEmpty else { return "" }
         var blocks: [String] = []
-        var totalChars = 0
+        var shown: Set<String> = []
         for meta in relevant {
-            guard let res = try? skillStore.readSkillBounded(name: meta.name, maxChars: 2400) else { continue }
-            let block = "### \(meta.name) (\(meta.category.rawValue), bundles: \(meta.bundleIDs.joined(separator: ", ")))\n\(res.document.body)"
-            if totalChars + block.count > 6000 { break }
-            totalChars += block.count
-            blocks.append(block)
+            do {
+                let body = try skillStore.readSkill(name: meta.name).body
+                blocks.append("### \(meta.name) (\(meta.category.rawValue), bundles: \(meta.bundleIDs.joined(separator: ", ")))\n\(body)")
+                shown.insert(meta.name)
+            } catch {
+                CtrlLogger.shared.warn("compaction", "Could not show skill '\(meta.name)' for consolidation: \(error)")
+            }
         }
-        guard !blocks.isEmpty else { return "" }
-        return "<existing_skills_for_consolidation>\n\(blocks.joined(separator: "\n\n"))\n</existing_skills_for_consolidation>"
+        guard !blocks.isEmpty else { return ("", []) }
+        return ("<existing_skills_for_consolidation>\n\(blocks.joined(separator: "\n\n"))\n</existing_skills_for_consolidation>", shown)
     }
 
     /// #7: Lenient per-entry decoding for compaction JSON so one malformed `skill_updates` entry
@@ -2229,10 +2253,9 @@ public actor TurnCoordinator {
         let opts = ChatRequestOptions(
             model: config.modelID,
             enableThinking: warmThink,
-            maxTokens: warmThink ? 96 : 32,
-            timeoutSeconds: requestTimeout()
+            maxTokens: warmThink ? 96 : 32
         )
-        let resp = try await collectStream(messages: seedMessages, options: opts, onEvent: nil)
+        let resp = try await collectStreamOnce(messages: seedMessages, tools: nil, options: opts)
         let seedReply = (try? StructuredReply.parse(resp.content, ttsEnabled: config.ttsEnabled)) != nil
             ? resp.content.trimmingCharacters(in: .whitespacesAndNewlines)
             : thread.silentSeedReply
@@ -2240,8 +2263,7 @@ public actor TurnCoordinator {
         return resp
     }
 
-    /// Runs one user request strictly serialized against other turns, with active wall-clock
-    /// timeout enforcement across streaming and tool calls.
+    /// Runs one user request strictly serialized against other turns, for as long as it takes.
     public func runTurn(
         userText: String,
         captureAX: Bool = true,
@@ -2250,8 +2272,25 @@ public actor TurnCoordinator {
         watchEventDetail: String? = nil,
         onEvent: (@Sendable (TurnEvent) -> Void)? = nil
     ) async -> TurnResult {
+        await runTurn(
+            [UserWords(userText, source: inputSource)], captureAX: captureAX, taintUntrustedContent: taintUntrustedContent,
+            watchEventDetail: watchEventDetail, onEvent: onEvent
+        )
+    }
+
+    /// - Parameter now: The time by the clock that `words` were timed with.
+    public func runTurn(
+        _ words: [UserWords],
+        now: Date = Date(),
+        captureAX: Bool = true,
+        taintUntrustedContent: Bool = false,
+        watchEventDetail: String? = nil,
+        onEvent: (@Sendable (TurnEvent) -> Void)? = nil
+    ) async -> TurnResult {
+        let userText = words.text
+        let inputSource = words.source
         // Tier 0 `"stop"` / `"cancel"` preempts any running turn immediately without waiting in the queue!
-        if inputSource != .watch && Tier0Matcher.match(userText) == .cancel {
+        if inputSource.isUser && Tier0Matcher.match(userText) == .cancel {
             await cancelCurrentTurn(reason: "Tier 0 stop command")
             let traceID = Self.newTraceID()
             recordTraceSafe(
@@ -2294,9 +2333,9 @@ public actor TurnCoordinator {
 
         let workTask = Task<TurnResult, Never> {
             await self.executeTurnBody(
-                userText: userText,
+                words,
+                now: now,
                 captureAX: captureAX,
-                inputSource: inputSource,
                 taintUntrustedContent: taintUntrustedContent,
                 watchEventDetail: watchEventDetail,
                 onEvent: onEvent
@@ -2304,38 +2343,12 @@ public actor TurnCoordinator {
         }
         activeWorkTask = workTask
 
-        // Active wall-clock watchdog: cancels `workTask` even if blocked mid-stream, in a tool, or on a prompt!
-        let timeoutSec = limits.wallClockTimeoutSeconds
-        let watchdog = Task { [weak self] in
-            let nanos = UInt64(max(0.05, timeoutSec) * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: nanos)
-            guard !Task.isCancelled else { return }
-            await self?.markTimedOutAndCancel(workTask, seconds: timeoutSec)
-        }
-
         var result = await workTask.value
-        watchdog.cancel()
-        // Finding #1 & #10: Drain any remaining mid-turn injections centrally in `runTurn` for EVERY
-        // non-cancel exit (`.completed`, `.ignored`, `.failed`, `.limitReached`, `.stuckAborted`, `.tier0Executed`)
-        // so user words never vanish or leak into an unrelated future turn!
-        if result.status != .cancelled {
-            let leftover = drainFreshMidTurnInbox(now: Date())
-            if !leftover.kept.isEmpty {
-                result.unconsumedInjections.append(contentsOf: leftover.kept)
-            }
-            if !leftover.droppedDescriptions.isEmpty {
-                result.droppedStaleInjections.append(contentsOf: leftover.droppedDescriptions)
-            }
-        } else {
-            midTurnInbox.removeAll()
-        }
+        // Whatever the user said too late for the model to hear goes back to the caller, however the turn ended.
+        result.unheardWords = midTurnInbox
+        midTurnInbox.removeAll()
+        if result.status == .cancelled { stoppedRequest = cancelReason != nil }
         return result
-    }
-
-    private func markTimedOutAndCancel(_ task: Task<TurnResult, Never>, seconds: TimeInterval) async {
-        cancelReason = "wall-clock timeout (\(String(format: "%.1f", seconds))s)"
-        task.cancel()
-        await environment.releaseHeldInput()
     }
 
     private func acquireTurnSlot() async -> Bool {
@@ -2360,19 +2373,22 @@ public actor TurnCoordinator {
     // MARK: - Core Turn Execution
 
     private func executeTurnBody(
-        userText: String,
+        _ words: [UserWords],
+        now: Date,
         captureAX: Bool,
-        inputSource: TurnInputSource,
         taintUntrustedContent: Bool,
         watchEventDetail: String?,
         onEvent: (@Sendable (TurnEvent) -> Void)?
     ) async -> TurnResult {
+        let userText = words.text
+        let inputSource = words.source
+        activity = "while you were thinking"
         await environment.resetCancellation()
         let tStart = DispatchTime.now().uptimeNanoseconds
         let traceID = Self.newTraceID()
 
-        // 1. Tier 0 deterministic instant commands (0 ms, zero LLM call) — never fire Tier 0 on background watch wakeups
-        if inputSource != .watch, let tier0 = Tier0Matcher.match(userText) {
+        // 1. Tier 0 deterministic instant commands (0 ms, zero LLM call), only for what the user said
+        if inputSource.isUser, let tier0 = Tier0Matcher.match(userText) {
             let outcome = await executeTier0(tier0)
             let totalMs = elapsedMs(since: tStart)
             let inv = RecordedToolInvocation(name: "tier0", rawArguments: userText, ok: outcome.ok, detail: outcome.detail)
@@ -2391,21 +2407,13 @@ public actor TurnCoordinator {
             )
         }
 
-        // #14: Hard context-window ceiling check — automatically compact BEFORE appending a new turn
-        // when prompt tokens pass `limits.maxContextPromptTokens` so long sessions never wedge!
-        if lastPromptTokens >= limits.maxContextPromptTokens && userTurnsInThread > 0 {
-            onEvent?(.status("Compacting long session…"))
-            do {
-                if let compacted = try await performCompactionLocked(reflectionPrompt: nil, warmNewThread: false) {
-                    CtrlLogger.shared.info("compaction", "Auto-compacted at \(lastPromptTokens) tokens -> \(compacted.newThreadID)")
-                }
-            } catch {
-                CtrlLogger.shared.warn("compaction", "Ceiling compaction failed at \(lastPromptTokens) tokens: \(error)")
-                if lastPromptTokens >= 200_000 {
-                    // Emergency reset well before 262k window hard limit so the session remains usable.
-                    try? resetThreadLocked()
-                }
-            }
+        let finishedWork = await background?.takeFinished(startingTurn: true) ?? []
+        if inputSource == .background && finishedWork.isEmpty {
+            return TurnResult(
+                traceID: traceID, status: .ignored, answerText: "", toolInvocations: [], steps: 0,
+                promptTokens: 0, cachedTokens: 0, completionTokens: 0, firstTTFTMs: nil,
+                totalMs: elapsedMs(since: tStart), error: nil, hadPreToolNarration: false
+            )
         }
 
         // 2. Capture frontmost AX observation (compact <=50 rows) — H1: never read AX of an Excluded App!
@@ -2451,6 +2459,10 @@ public actor TurnCoordinator {
             touchedBundleIDsInThread.insert(bid.lowercased())
         }
         let activeWatchSummaries = await watchManager.listWatches().map { "\($0.id): \($0.label)" }
+        let runningWork = await background?.jobs.filter { !$0.isFinished }.map { $0.headerText() } ?? []
+        let resultBlocks = finishedWork.map(\.block)
+        let followsStoppedRequest = stoppedRequest
+        stoppedRequest = false
         var observation = DesktopObservation(
             appName: initialFront?.name,
             bundleID: initialFront?.bundleID,
@@ -2460,11 +2472,15 @@ public actor TurnCoordinator {
             pendingSkills: pendingSkillNames,
             skillNotices: skillNotices,
             activeWatches: activeWatchSummaries,
+            runningWork: runningWork,
+            backgroundResults: resultBlocks,
+            followsStoppedRequest: followsStoppedRequest,
             watchEventDetail: watchEventDetail
         )
         if captureAX && !initialFrontExcluded {
             axContext = await environment.captureFrontmostAX(limit: ElementOrdering.defaultLimit)
             if let ax = axContext {
+                screenChanges.look(at: ax, limit: ElementOrdering.defaultLimit)
                 if let bid = ax.bundleID, !bid.isEmpty {
                     touchedBundleIDsInThread.insert(bid.lowercased())
                 }
@@ -2487,11 +2503,15 @@ public actor TurnCoordinator {
                     tableID: ax.tableID,
                     elements: ax.elements,
                     truncated: ax.truncated,
+                    outOfTime: ax.outOfTime,
                     appRules: appRules,
                     matchingSkills: computeMatchingSkills(for: ax.bundleID ?? initialFront?.bundleID),
                     pendingSkills: pendingSkillNames,
                     skillNotices: skillNotices,
                     activeWatches: activeWatchSummaries,
+                    runningWork: runningWork,
+                    backgroundResults: resultBlocks,
+                    followsStoppedRequest: followsStoppedRequest,
                     watchEventDetail: watchEventDetail
                 )
             }
@@ -2532,7 +2552,6 @@ public actor TurnCoordinator {
         // yielded <= 3 elements (GPU canvas, image viewer, custom renderer) and Screen Recording is
         // granted, attach an active-window screenshot automatically (reusing unchanged frame hash if hot).
         var initialScreenshot: (shotID: String, jpeg: Data, caption: String)? = nil
-        var visionStepNext = false
         if captureAX && !initialFrontExcluded,
            let ax = axContext, ax.elements.count <= 3,
            await environment.hasScreenCapturePermission {
@@ -2555,7 +2574,6 @@ public actor TurnCoordinator {
                     }
                     let caption = "[Auto-screenshot \(shot.shotID) (\(shot.width)x\(shot.height), coords: \(coordLabel)) attached because AX was sparse (\(ax.elements.count) elements).]"
                     initialScreenshot = (shot.shotID, shot.jpeg, caption)
-                    visionStepNext = true
                 }
             case .failed(let err):
                 // Finding #8: Never silently swallow automatic screenshot failures.
@@ -2563,8 +2581,7 @@ public actor TurnCoordinator {
             }
         }
 
-        // Snapshot thread state BEFORE appending the user turn so ignored `live-mic` background utterances
-        // roll back cleanly (preserving `sfnx`'s already-cached Zone 2 prefix and keeping history unpolluted).
+        // Snapshot thread state BEFORE appending the user turn, for requests that leave no trace or only a short one.
         let threadBeforeTurn = thread
         let userTurnsBeforeTurn = userTurnsInThread
         let activeShotsBeforeTurn = activeShotsByHash
@@ -2576,6 +2593,7 @@ public actor TurnCoordinator {
             activeShotsByHash = activeShotsBeforeTurn
             loadedSkillFingerprints = loadedFingerprintsBeforeTurn
             threadObservedUntrustedContent = observedUntrustedBeforeTurn
+            stoppedRequest = followsStoppedRequest
         }
 
         // Apply deletion/stale-fingerprint state updates for this turn (rolled back if `.ignored`).
@@ -2587,14 +2605,38 @@ public actor TurnCoordinator {
         if taintUntrustedContent || (axContext != nil && !(axContext?.elements.isEmpty ?? true)) || initialScreenshot != nil {
             threadObservedUntrustedContent = true
         }
-        var stagedPendingInThisTurn = Set<String>()
+        stagedPendingInThisTurn.removeAll()
 
-        let userMsg = thread.appendUserTurn(
-            userText: userText,
-            observation: observation,
-            screenshot: initialScreenshot,
-            inputSource: inputSource
-        )
+        var pendingVisionAttachments: [(shotID: String, jpeg: Data, caption: String, frameHash: String)] = []
+        /// Takes note of what a result holds, once the model is about to see it.
+        func takeIn(_ outcome: DispatchOutcome) {
+            if outcome.readUntrustedScreen { threadObservedUntrustedContent = true }
+            if let clip = outcome.clipboardRead {
+                recentClipboardText = clip
+                recentSensitiveRead = true
+            }
+            if outcome.readSensitive { recentSensitiveRead = true }
+            recentObservedURLs.formUnion(outcome.observedURLs)
+            if let ax = outcome.axBaseline {
+                thread.recordAXBaseline(appName: ax.appName, bundleID: ax.bundleID, tableID: ax.tableID, elements: ax.elements)
+            }
+            if let vision = outcome.visionAttachment {
+                pendingVisionAttachments.append(vision)
+            }
+        }
+        /// Adds waiting screenshots to the conversation. Their reuse hashes count only from then on.
+        func attachScreenshots() {
+            for vision in pendingVisionAttachments {
+                let msg = thread.appendVisionObservation(shotID: vision.shotID, jpeg: vision.jpeg, caption: vision.caption)
+                if !vision.frameHash.isEmpty {
+                    activeShotsByHash[vision.frameHash] = vision.shotID
+                }
+                persistTurnSafe(role: "user", content: extractUserText(msg))
+            }
+            pendingVisionAttachments.removeAll()
+        }
+
+        let userMsg = thread.appendUserTurn(words, now: now, observation: observation, screenshot: initialScreenshot)
         let extractedUserMsgText = extractUserText(userMsg)
         var userTurnPersisted = false
         func persistUserTurnIfNeeded() {
@@ -2604,15 +2646,20 @@ public actor TurnCoordinator {
             }
         }
         userTurnsInThread += 1
+        for work in finishedWork { takeIn(work.outcome) }
+        if !pendingVisionAttachments.isEmpty {
+            persistUserTurnIfNeeded()
+            attachScreenshots()
+        }
 
         // Finding #9: Keep any pending bulk-delete refusal only if this user turn is confirming it;
         // clear stale refusals when the user moves on to a new unrelated request.
-        if inputSource != .watch && !DestructiveActionGuard.userConfirmedRefusedBulkDelete(userText) {
+        if inputSource.isUser && !DestructiveActionGuard.userConfirmedRefusedBulkDelete(userText) {
             pendingBulkDeleteRefusal = nil
         }
 
-        var effectiveUserTextForGuards = userText
-        var turnDroppedStaleInjections: [String] = []
+        // A turn about finished work carries no words of the user's, so nothing in it can count as their consent.
+        var effectiveUserTextForGuards = inputSource == .background ? "" : userText
 
         var invocations: [RecordedToolInvocation] = []
         var totalPromptTokens = 0
@@ -2621,56 +2668,48 @@ public actor TurnCoordinator {
         var firstTTFT: Double?
         var finalAnswer = ""
         var hadPreToolNarration = false
-        var lastCallSignature: String?
-        var repeatedCallCount = 0
-        var totalCallCounts: [String: Int] = [:]
-        var semanticRepeatCounts: [String: Int] = [:]
-        var totalSemanticProgressResets: [String: Int] = [:]
-        var lastAXTableHash: String? = axContext.map { ElementOrdering.tableHash(of: $0.elements) }
-        var lastRepeatCheckAXHash: String? = lastAXTableHash
-        var unchangedAXStreak = 0
-        var unchangedVisionStreak = 0
-        var stuckRecoveryAttempts = 0
-        var invalidOutputAttempts = 0
-        let maxInvalidOutputRetries = 2
-        var lengthRetryCount = 0
-        var forceThinkingNextStep = false
+        var repeats = RepeatedCalls()
+        var refusedReplies = 0
         var lastStepHadFailure = false
+        var step = 0
 
-        // 3. Bounded Tier 1 loop
-        for step in 1...limits.maxSteps {
+        // 3. Tier 1 loop: the model decides when it is done.
+        while true {
+            step += 1
+            let thisStep = step
+            let stepStart = DispatchTime.now().uptimeNanoseconds
+            var modelMs: Double?
+            var toolTimes: [String] = []
+            defer {
+                let model = modelMs.map { "\($0)ms" } ?? "none"
+                CtrlLogger.shared.info(
+                    "timing",
+                    "trace=\(traceID) step=\(thisStep) total=\(elapsedMs(since: stepStart))ms model=\(model) tools=\(toolTimes.joined(separator: ","))"
+                )
+            }
             if Task.isCancelled {
                 return finishTurn(
-                    traceID: traceID, status: cancellationStatus(), userText: userText, frontApp: initialFront?.name,
+                    traceID: traceID, status: .cancelled, userText: userText, frontApp: initialFront?.name,
                     answer: finalAnswer, invocations: invocations, steps: step - 1,
                     prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                     ttft: firstTTFT, startNanos: tStart, error: cancelReason ?? "cancelled", hadNarration: hadPreToolNarration
                 )
             }
 
-            let isRecoveryStep = forceThinkingNextStep
-            forceThinkingNextStep = false
-            let shouldThink = isRecoveryStep || config.thinkingMode == .on ||
+            let shouldThink = config.thinkingMode == .on ||
                 (config.thinkingMode == .escalate && (step >= 4 || lastStepHadFailure))
-            if shouldThink {
-                onEvent?(.reasoning(status: isRecoveryStep ? "Reasoning through another approach…" : "Reasoning…"))
-            }
-            let isVisionTurn = visionStepNext
-            visionStepNext = false
-            let opts = ChatRequestOptions(
-                model: config.modelID,
-                enableThinking: shouldThink,
-                maxTokens: shouldThink ? 4096 : 2048,
-                timeoutSeconds: requestTimeout(isSlow: shouldThink || isVisionTurn)
-            )
+            if shouldThink { onEvent?(.reasoning(status: "Reasoning…")) }
+            let opts = ChatRequestOptions(model: config.modelID, enableThinking: shouldThink)
             lastStepHadFailure = false
 
+            activity = "while you were thinking"
             let response: ChatResponse
             do {
-                response = try await collectStream(messages: thread.fullMessages, options: opts, onEvent: onEvent)
+                response = try await askModel(options: opts, onEvent: onEvent)
+                modelMs = elapsedMs(since: stepStart)
             } catch is CancellationError {
                 return finishTurn(
-                    traceID: traceID, status: cancellationStatus(), userText: userText, frontApp: initialFront?.name,
+                    traceID: traceID, status: .cancelled, userText: userText, frontApp: initialFront?.name,
                     answer: finalAnswer, invocations: invocations, steps: step,
                     prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                     ttft: firstTTFT, startNanos: tStart, error: cancelReason ?? "cancelled", hadNarration: hadPreToolNarration
@@ -2678,14 +2717,20 @@ public actor TurnCoordinator {
             } catch {
                 if Task.isCancelled {
                     return finishTurn(
-                        traceID: traceID, status: cancellationStatus(), userText: userText, frontApp: initialFront?.name,
+                        traceID: traceID, status: .cancelled, userText: userText, frontApp: initialFront?.name,
                         answer: finalAnswer, invocations: invocations, steps: step,
                         prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                         ttft: firstTTFT, startNanos: tStart, error: cancelReason ?? "cancelled", hadNarration: hadPreToolNarration
                     )
                 }
                 // A model that declined goes on declining while the conversation still holds that request.
-                if case InferenceError.refused = error { rollBackThread() }
+                if case InferenceError.refused = error {
+                    rollBackThread()
+                    if !finishedWork.isEmpty {
+                        let ids = finishedWork.map(\.job.id).joined(separator: ", ")
+                        CtrlLogger.shared.warn("background", "Results of \(ids) went with the request the model refused")
+                    }
+                }
                 return finishTurn(
                     traceID: traceID, status: .failed, userText: userText, frontApp: initialFront?.name,
                     answer: finalAnswer, invocations: invocations, steps: step,
@@ -2704,244 +2749,118 @@ public actor TurnCoordinator {
                 hadPreToolNarration = true
             }
 
-            // #2: Detect truncated text replies (`finish_reason == "length"`) — retry once asking for a
-            // concise valid JSON reply before failing loudly!
-            if response.toolCalls.isEmpty && response.finishReason == "length" {
-                thread.appendAssistant(content: response.content, toolCalls: [], thinkingBlocks: response.thinkingBlocks)
-                if lengthRetryCount == 0 && step < limits.maxSteps {
-                    lengthRetryCount += 1
-                    let schema = config.ttsEnabled ? "{\"speak\": \"...\", \"print\": \"...\"}" : "{\"print\": \"...\"}"
-                    thread.appendUserFeedback(
-                        "Your previous reply was truncated at max_tokens before finishing valid JSON. Reply again much more concisely as a single raw JSON object: \(schema)."
-                    )
-                    onEvent?(.status("Shortening reply…"))
-                    continue
-                }
-                persistTurnSafe(role: "assistant", content: response.content)
-                return finishTurn(
-                    traceID: traceID, status: .failed, userText: userText, frontApp: initialFront?.name,
-                    answer: response.content.trimmingCharacters(in: .whitespacesAndNewlines),
-                    invocations: invocations, steps: step,
-                    prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                    ttft: firstTTFT, startNanos: tStart,
-                    error: "response truncated at max_tokens (finish_reason=length)",
-                    hadNarration: hadPreToolNarration
+            if response.finishReason == "length" {
+                CtrlLogger.shared.warn(
+                    "inference",
+                    "The model server cut a reply off: prompt=\(response.usage.promptTokens) written=\(response.usage.completionTokens)"
                 )
-            }
+                // It ran out of room for the conversation and the reply together.
+                let used = response.usage.promptTokens + response.usage.completionTokens
+                if used >= roomForConversation, makeRoom() { continue }
 
-            // Append assistant message (automatically strips pre-tool narration before storing in Zone 2)
-            thread.appendAssistant(content: response.content, toolCalls: response.toolCalls, thinkingBlocks: response.thinkingBlocks)
-
-            // #19: Tool calls cut off at `finish_reason == "length"` — tell the model the call was too long
-            // so it splits large text into smaller chunks instead of retrying the same oversized call as "Malformed JSON".
-            if !response.toolCalls.isEmpty && response.finishReason == "length" {
+                thread.appendAssistant(content: response.content, toolCalls: response.toolCalls, thinkingBlocks: response.thinkingBlocks)
                 persistUserTurnIfNeeded()
-            persistTurnSafe(role: "assistant", content: nil)
+                persistTurnSafe(role: "assistant", content: response.content.isEmpty ? nil : response.content)
+                let cut = "cut off after \(response.usage.completionTokens) tokens, the most the model server writes at once"
                 for call in response.toolCalls {
-                    let msg = "Tool call '\(call.name)' was truncated at max_tokens (finish_reason=length). Break the text or action into smaller chunks and try again."
-                    let payload = encodeToolJSON([
-                        "ok": .bool(false),
-                        "error": .string("tool_call_truncated"),
-                        "detail": .string(msg),
-                    ])
-                    invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: msg))
-                    onEvent?(.toolFinished(name: call.name, ok: false, detail: "Truncated at token limit"))
+                    let detail = "This call was \(cut), so it did not run. Do it in several calls."
+                    let payload = encodeToolJSON(["ok": .bool(false), "error": .string("cut_off"), "detail": .string(detail)])
+                    invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: detail))
+                    onEvent?(.toolFinished(name: call.name, ok: false, detail: "Cut off, trying again"))
                     appendAndPersistTool(call: call, json: payload, redactDisk: false)
+                }
+                if response.toolCalls.isEmpty {
+                    thread.appendUserFeedback(
+                        "System note: Your reply was \(cut), so the user has not seen it. Reply again, shorter, or put the long part in a file over several calls."
+                    )
                 }
                 lastStepHadFailure = true
                 continue
             }
 
-            if response.toolCalls.isEmpty {
-                do {
-                    let parsed = try StructuredReply.parse(response.content, ttsEnabled: config.ttsEnabled)
-                    finalAnswer = parsed.combinedDisplayText
+            thread.appendAssistant(content: response.content, toolCalls: response.toolCalls, thinkingBlocks: response.thinkingBlocks)
 
-                    // Ignored `live-mic` room audio (zero tools, empty speak & print):
-                    // roll back Zone 2 to the pre-turn cached prefix and skip SQLite turns persistence.
-                    if inputSource == .liveVoice && invocations.isEmpty && parsed.speak.isEmpty && parsed.print.isEmpty {
-                        rollBackThread()
-                        return finishTurn(
-                            traceID: traceID, status: .ignored, userText: userText, frontApp: initialFront?.name,
-                            answer: "", speakText: "", printText: "",
-                            invocations: [], steps: step,
-                            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                            ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration
-                        )
-                    }
-
-                    persistUserTurnIfNeeded()
-                    persistTurnSafe(role: "assistant", content: finalAnswer.isEmpty ? nil : finalAnswer)
-                    return finishTurn(
-                        traceID: traceID, status: .completed, userText: userText, frontApp: initialFront?.name,
-                        answer: finalAnswer, speakText: parsed.speak, printText: parsed.print,
-                        invocations: invocations, steps: step,
-                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                        ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration,
-                        droppedStaleInjections: turnDroppedStaleInjections
-                    )
-                } catch let replyErr as StructuredReplyError {
-                    invalidOutputAttempts += 1
-                    CtrlLogger.shared.warn(
-                        "agent",
-                        "Refused invalid final output (attempt \(invalidOutputAttempts)/\(maxInvalidOutputRetries + 1)): \(replyErr)"
-                    )
-                    if invalidOutputAttempts <= maxInvalidOutputRetries && step < limits.maxSteps {
-                        let correction = replyErr.correctionPrompt(ttsEnabled: config.ttsEnabled)
-                        thread.appendUserFeedback(correction)
-                        lastStepHadFailure = true
-                        onEvent?(.status("Refining output format…"))
-                        continue
-                    }
-                    return finishTurn(
-                        traceID: traceID, status: .failed, userText: userText, frontApp: initialFront?.name,
-                        answer: "", speakText: "", printText: "",
-                        invocations: invocations, steps: step,
-                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                        ttft: firstTTFT, startNanos: tStart,
-                        error: "invalid final output after \(maxInvalidOutputRetries) retries: \(replyErr)",
-                        hadNarration: hadPreToolNarration
-                    )
-                } catch {
-                    return finishTurn(
-                        traceID: traceID, status: .failed, userText: userText, frontApp: initialFront?.name,
-                        answer: "", speakText: "", printText: "",
-                        invocations: invocations, steps: step,
-                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                        ttft: firstTTFT, startNanos: tStart,
-                        error: "failed to validate final output: \(error)",
-                        hadNarration: hadPreToolNarration
-                    )
-                }
+            // The server could not read the call, so it passed it on as text.
+            if response.toolCalls.isEmpty, response.content.contains("<tool_call>") {
+                CtrlLogger.shared.warn("inference", "A tool call arrived as text: \(response.content.prefix(200))")
+                thread.appendUserFeedback("System note: That tool call could not be read, so it did not run. Call one of your tools by its exact name.")
+                lastStepHadFailure = true
+                continue
             }
 
+            if response.toolCalls.isEmpty {
+                let reply: StructuredReply
+                do {
+                    reply = try StructuredReply.parse(response.content, ttsEnabled: config.ttsEnabled)
+                } catch {
+                    refusedReplies += 1
+                    CtrlLogger.shared.warn("agent", "Reply in the wrong format: \(error)")
+                    let usable = StructuredReply(
+                        asWritten: response.content, ttsEnabled: config.ttsEnabled, evenIfBroken: refusedReplies > 2
+                    )
+                    guard usable != nil || refusedReplies > 2 else {
+                        thread.appendUserFeedback(error.correctionPrompt(ttsEnabled: config.ttsEnabled))
+                        lastStepHadFailure = true
+                        continue
+                    }
+                    guard let usable else {
+                        return finishTurn(
+                            traceID: traceID, status: .failed, userText: userText, frontApp: initialFront?.name,
+                            answer: "", invocations: invocations, steps: step,
+                            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
+                            ttft: firstTTFT, startNanos: tStart, error: "The model server keeps sending empty replies.",
+                            hadNarration: hadPreToolNarration
+                        )
+                    }
+                    reply = usable
+                }
+                finalAnswer = reply.combinedDisplayText
+
+                // Something said in the room that needed no answer: only the words and the silence stay in the
+                // conversation, without what was on the screen, and nothing goes into the saved history.
+                if inputSource == .liveVoice && invocations.isEmpty && reply.speak.isEmpty && reply.print.isEmpty {
+                    rollBackThread()
+                    thread.appendRemark(words, now: now)
+                    await background?.putBack()
+                    return finishTurn(
+                        traceID: traceID, status: .ignored, userText: userText, frontApp: initialFront?.name,
+                        answer: "", speakText: "", printText: "",
+                        invocations: [], steps: step,
+                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
+                        ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration
+                    )
+                }
+
+                persistUserTurnIfNeeded()
+                persistTurnSafe(role: "assistant", content: finalAnswer.isEmpty ? nil : finalAnswer)
+                return finishTurn(
+                    traceID: traceID, status: .completed, userText: userText, frontApp: initialFront?.name,
+                    answer: finalAnswer, speakText: reply.speak, printText: reply.print,
+                    invocations: invocations, steps: step,
+                    prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
+                    ttft: firstTTFT, startNanos: tStart, error: nil, hadNarration: hadPreToolNarration
+                )
+            }
+
+            refusedReplies = 0
             persistUserTurnIfNeeded()
-            persistTurnSafe(role: "assistant", content: nil)
+            persistTurnSafe(role: "assistant", content: response.content.isEmpty ? nil : response.content)
 
             // Execute each tool call; EVERY early exit balances all remaining tool calls in history!
-            var pendingVisionAttachments: [(shotID: String, jpeg: Data, caption: String, frameHash: String)] = []
             for (idx, call) in response.toolCalls.enumerated() {
                 let remaining = Array(response.toolCalls.dropFirst(idx))
 
                 if Task.isCancelled {
                     balanceSkippedTools(remaining, reason: cancelReason ?? "cancelled")
                     return finishTurn(
-                        traceID: traceID, status: cancellationStatus(), userText: userText, frontApp: initialFront?.name,
+                        traceID: traceID, status: .cancelled, userText: userText, frontApp: initialFront?.name,
                         answer: finalAnswer, invocations: invocations, steps: step,
                         prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
                         ttft: firstTTFT, startNanos: tStart, error: cancelReason ?? "cancelled", hadNarration: hadPreToolNarration
                     )
                 }
 
-                if invocations.count >= limits.maxToolCalls {
-                    balanceSkippedTools(remaining, reason: "max tool calls (\(limits.maxToolCalls)) reached")
-                    return finishTurn(
-                        traceID: traceID, status: .limitReached, userText: userText, frontApp: initialFront?.name,
-                        answer: finalAnswer, invocations: invocations, steps: step,
-                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                        ttft: firstTTFT, startNanos: tStart, error: "max tool calls (\(limits.maxToolCalls)) reached",
-                        hadNarration: hadPreToolNarration
-                    )
-                }
-
-                // Stuck detection:
-                // 1. Adjacent identical repeats (3x in a row) always abort.
-                // 2. Multi-step cycle cap applies ONLY to idempotent read/open tools (`open_app`, `query_app`,
-                //    `windows`, `search_history`), NEVER to `get_ax_elements` (which legitimately runs after
-                //    every UI mutation and is already guarded by `unchangedAXStreak`!).
-                let sig = "\(call.name)::\(call.rawArguments)"
-                if sig == lastCallSignature {
-                    repeatedCallCount += 1
-                } else {
-                    lastCallSignature = sig
-                    repeatedCallCount = 1
-                }
-                let isCycleCapped = ["open_app", "query_app", "windows", "search_history", "browser"].contains(call.name)
-                if isCycleCapped {
-                    totalCallCounts[sig, default: 0] += 1
-                }
-                // Semantic repeat tracking: catches loops where table_id, shot_id, or scroll pages increment
-                // (`scroll(top, pages=5/10/15)`, `ax_press` on same label, or repeated `pointer` clicks in same spot).
-                // #8: Guard coordinate range before converting to Int so out-of-range values like `1e20` never trap!
-                var semanticKey: String? = nil
-                if call.name == "scroll", let dir = try? call.arguments.optionalString("direction")?.lowercased() {
-                    semanticKey = "scroll::\(dir)"
-                } else if call.name == "ax_press",
-                          let tid = try? call.arguments.optionalString("table_id"),
-                          let eid = try? call.arguments.optionalInt("element_id"),
-                          let el = await environment.lookupElement(tableID: tid, elementID: eid) {
-                    semanticKey = "ax_press::\(el.role)::\(el.displayName.lowercased())"
-                } else if call.name == "pointer",
-                          let act = try? call.arguments.optionalString("action")?.lowercased(),
-                          let px = try? call.arguments.optionalDouble("x"), px.isFinite, (-1_000_000.0...1_000_000.0).contains(px),
-                          let py = try? call.arguments.optionalDouble("y"), py.isFinite, (-1_000_000.0...1_000_000.0).contains(py) {
-                    semanticKey = "pointer::\(act)::\(Int(px) / 25)::\(Int(py) / 25)"
-                }
-                if let sk = semanticKey {
-                    semanticRepeatCounts[sk, default: 0] += 1
-                }
-                let semanticThreshold = call.name == "scroll" ? 4 : max(limits.maxRepeatedIdenticalCalls, 3)
-                let semanticHit = semanticKey.map { semanticRepeatCounts[$0, default: 0] >= semanticThreshold } ?? false
-                let cycleHit = (isCycleCapped && totalCallCounts[sig, default: 0] >= max(limits.maxRepeatedIdenticalCalls, 3)) || semanticHit
-                var isStuckLoop = repeatedCallCount >= limits.maxRepeatedIdenticalCalls || cycleHit
-
-                // #3: Before refusing a repeated UI action (`scroll`, `key_chord`, `ax_press`, `pointer`) as a loop,
-                // check whether the live AX table actually changed (e.g. scrolling a long page, clicking Continue in a wizard,
-                // or undoing multiple edits). Allow progress up to a generous ceiling of 12 repeats!
-                if isStuckLoop && ["scroll", "key_chord", "ax_press", "pointer"].contains(call.name) {
-                    let progressKey = semanticKey ?? sig
-                    let resetsUsed = totalSemanticProgressResets[progressKey, default: 0]
-                    if resetsUsed < 4, let liveAX = await environment.captureFrontmostAX(limit: 30) {
-                        let liveHash = ElementOrdering.tableHash(of: liveAX.elements)
-                        if let prevHash = lastRepeatCheckAXHash, liveHash != prevHash {
-                            lastRepeatCheckAXHash = liveHash
-                            totalSemanticProgressResets[progressKey, default: 0] += 1
-                            repeatedCallCount = 1
-                            if let sk = semanticKey { semanticRepeatCounts[sk] = 1 }
-                            isStuckLoop = false
-                        } else {
-                            lastRepeatCheckAXHash = liveHash
-                        }
-                    }
-                }
-
-                if isStuckLoop {
-                    let count = max(
-                        repeatedCallCount,
-                        max(totalCallCounts[sig, default: 0], semanticKey.map { semanticRepeatCounts[$0, default: 0] } ?? 0)
-                    )
-                    if stuckRecoveryAttempts == 0 {
-                        // First loop signal: send one thinking+planning recovery turn with a system note
-                        // instead of aborting immediately so the model can reason its way out!
-                        stuckRecoveryAttempts += 1
-                        forceThinkingNextStep = true
-                        repeatedCallCount = 0
-                        lastCallSignature = nil
-                        totalCallCounts.removeAll()
-                        semanticRepeatCounts.removeAll()
-                        let targetDesc = semanticKey ?? call.name
-                        let note = "System note: you seem to be repeating '\(targetDesc)' (\(count)x) without making progress. Stop repeating this action — step back, reason about why it didn't work, and either try a genuinely different approach (such as get_ax_elements with filter, browser, menu_bar, windows, or open_app) or explain concisely to the user what you see."
-                        let payload = encodeToolJSON([
-                            "ok": .bool(false),
-                            "error": .string("loop_detected"),
-                            "system_note": .string(note),
-                        ])
-                        invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: "loop_detected: escalating to thinking recovery"))
-                        onEvent?(.toolFinished(name: call.name, ok: false, detail: "Rethinking approach…"))
-                        appendAndPersistTool(call: call, json: payload, redactDisk: false)
-                        balanceSkippedTools(Array(remaining.dropFirst()), reason: "paused batch for thinking recovery after repeated \(call.name)")
-                        break
-                    }
-                    balanceSkippedTools(remaining, reason: "stuck loop: repeated \(call.name) \(count)x")
-                    return finishTurn(
-                        traceID: traceID, status: .stuckAborted, userText: userText, frontApp: initialFront?.name,
-                        answer: finalAnswer, invocations: invocations, steps: step,
-                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                        ttft: firstTTFT, startNanos: tStart, error: "stuck loop: repeated \(call.name) \(count)x",
-                        hadNarration: hadPreToolNarration
-                    )
-                }
-
+                activity = "during \(call.name)"
                 onEvent?(.toolStarted(name: call.name, args: call.rawArguments))
 
                 // Malformed tool JSON -> structured ToolResult so model self-corrects on next step!
@@ -3048,102 +2967,35 @@ public actor TurnCoordinator {
                 }
 
                 // Dispatch tool execution — all errors become structured JSON ToolResults!
-                let dispatched = await dispatchTool(
+                let toolStart = DispatchTime.now().uptimeNanoseconds
+                let dispatched = await runTool(
                     call,
                     currentUserText: effectiveUserTextForGuards,
                     inputSource: inputSource,
-                    inspectedTargetElement: targetEl,
-                    stagedPendingInThisTurn: &stagedPendingInThisTurn
+                    inspectedTargetElement: targetEl
                 )
+                toolTimes.append("\(call.name):\(elapsedMs(since: toolStart))ms\(dispatched.backgroundID.map { "(\($0))" } ?? "")")
                 if !dispatched.ok { lastStepHadFailure = true }
-                if dispatched.readUntrustedScreen {
-                    threadObservedUntrustedContent = true
-                }
-                if let clip = dispatched.clipboardRead {
-                    recentClipboardText = clip
-                    recentSensitiveRead = true
-                }
-                if dispatched.readSensitive {
-                    recentSensitiveRead = true
-                }
-                if !dispatched.observedURLs.isEmpty {
-                    recentObservedURLs.formUnion(dispatched.observedURLs)
-                }
-                if let vision = dispatched.visionAttachment {
-                    pendingVisionAttachments.append(vision)
-                    visionStepNext = true
-                }
-
-                // Zero-progress AX loop guard: if repeated `get_ax_elements` calls keep returning the
-                // exact same unchanged AX table, first escalate to ONE thinking+planning recovery turn
-                // with a clear system note; only abort if it STILL loops after thinking!
-                var toolJSONToPersist = dispatched.json
-                var abortUnchangedAX = false
-                var breakForThinkingRecovery = false
-                if let h = dispatched.axTableHash {
-                    if h == lastAXTableHash {
-                        unchangedAXStreak += 1
-                        if unchangedAXStreak >= 4 {
-                            if stuckRecoveryAttempts == 0 {
-                                stuckRecoveryAttempts += 1
-                                forceThinkingNextStep = true
-                                unchangedAXStreak = 0
-                                breakForThinkingRecovery = true
-                                let note = "System note: the app's Accessibility tree has not changed across 4 consecutive inspections. Stop repeating the same shortcut/inspection cycle — step back, reason about what's happening, and either try a different tool (like browser, get_ax_elements with filter, menu_bar, windows, scroll, or query_app) or tell the user clearly what you found."
-                                if let data = dispatched.json.data(using: .utf8),
-                                   var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                                    obj["system_note"] = note
-                                    if let updated = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
-                                       let str = String(data: updated, encoding: .utf8) {
-                                        toolJSONToPersist = str
-                                    }
-                                }
-                            } else {
-                                abortUnchangedAX = true
-                            }
-                        }
-                    } else {
-                        lastAXTableHash = h
-                        unchangedAXStreak = 0
+                var json = dispatched.json
+                if !Self.canFinishLater(call) && !Self.leavesScreenAlone.contains(call.name) {
+                    if dispatched.ok { screenChanges.acted(call.name) }
+                    if userIdleSeconds() * 1000 < elapsedMs(since: toolStart) {
+                        json = Self.adding(note: "The user was typing, clicking or scrolling while this ran, so check what it did.", to: json)
                     }
                 }
+                takeIn(dispatched)
 
-                // Finding #6: Zero-progress vision loop guard (look_at_screen returning unchanged screen 3x in a row).
-                var abortUnchangedVision = false
-                if call.name == "look_at_screen" && dispatched.ok {
-                    if dispatched.reusedScreenshot {
-                        unchangedVisionStreak += 1
-                        if unchangedVisionStreak >= 3 {
-                            if stuckRecoveryAttempts == 0 {
-                                stuckRecoveryAttempts += 1
-                                forceThinkingNextStep = true
-                                unchangedVisionStreak = 0
-                                breakForThinkingRecovery = true
-                                let note = "System note: the screen has not changed across 3 consecutive look_at_screen calls. Stop repeating look_at_screen/pointer cycles — step back, reason about why the UI didn't change, and either try a different tool or tell the user clearly what you see."
-                                if let data = toolJSONToPersist.data(using: .utf8),
-                                   var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                                    obj["system_note"] = note
-                                    if let updated = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
-                                       let str = String(data: updated, encoding: .utf8) {
-                                        toolJSONToPersist = str
-                                    }
-                                }
-                            } else {
-                                abortUnchangedVision = true
-                            }
-                        }
-                    } else {
-                        unchangedVisionStreak = 0
-                    }
+                if Self.canFinishLater(call), let note = repeats.note(call, result: dispatched) {
+                    json = Self.adding(note: note, to: json)
+                    lastStepHadFailure = true
                 }
 
                 invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: dispatched.ok, detail: dispatched.detail))
                 onEvent?(.toolFinished(name: call.name, ok: dispatched.ok, detail: dispatched.detail))
-                appendAndPersistTool(call: call, json: toolJSONToPersist, redactDisk: dispatched.redactDiskPersistence)
+                appendAndPersistTool(call: call, json: json, redactDisk: dispatched.redactDiskPersistence)
 
                 if let haltAction = dispatched.haltTurnAction {
                     balanceSkippedTools(Array(remaining.dropFirst()), reason: "halted by pause(\(haltAction.rawValue))")
-                    midTurnInbox.removeAll()
                     await environment.releaseHeldInput()
                     return finishTurn(
                         traceID: traceID, status: .cancelled, userText: userText, frontApp: liveFrontBefore?.name ?? initialFront?.name,
@@ -3154,77 +3006,170 @@ public actor TurnCoordinator {
                         hadNarration: hadPreToolNarration
                     )
                 }
-
-                if breakForThinkingRecovery {
-                    balanceSkippedTools(Array(remaining.dropFirst()), reason: "paused batch for thinking recovery after unchanged screen/AX")
-                    break
-                }
-                if abortUnchangedAX || abortUnchangedVision {
-                    let why = abortUnchangedVision
-                        ? "stuck loop: screen unchanged across \(unchangedVisionStreak) look_at_screen calls"
-                        : "stuck loop: AX tree unchanged across \(unchangedAXStreak) inspections"
-                    balanceSkippedTools(Array(remaining.dropFirst()), reason: why)
-                    return finishTurn(
-                        traceID: traceID, status: .stuckAborted, userText: userText, frontApp: liveFrontBefore?.name ?? initialFront?.name,
-                        answer: "Stopped: the app's UI did not change across repeated inspections.",
-                        invocations: invocations, steps: step,
-                        prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-                        ttft: firstTTFT, startNanos: tStart, error: why,
-                        hadNarration: hadPreToolNarration
-                    )
-                }
             }
 
-            // Finding #3: Append screenshots AFTER all tool responses AND only record their reuse hash
-            // here once the JPEG is actually committed to Zone 2 (so early exits never leave phantom hashes!).
-            for vision in pendingVisionAttachments {
-                let msg = thread.appendVisionObservation(shotID: vision.shotID, jpeg: vision.jpeg, caption: vision.caption)
-                if !vision.frameHash.isEmpty {
-                    activeShotsByHash[vision.frameHash] = vision.shotID
-                }
-                persistTurnSafe(role: "user", content: extractUserText(msg))
-            }
+            let finishedMeanwhile = await background?.takeFinished(startingTurn: false) ?? []
+            for work in finishedMeanwhile { takeIn(work.outcome) }
 
-            // Mid-turn context injection at clean tool boundaries (append-only, preserving KV cache,
-            // with timestamps, stale warnings, and expiry drops).
-            let midTurn = drainAndFormatMidTurnContext(now: Date())
-            if !midTurn.droppedDescriptions.isEmpty {
-                turnDroppedStaleInjections.append(contentsOf: midTurn.droppedDescriptions)
+            // Screenshots go after all tool responses.
+            attachScreenshots()
+
+            let heard = midTurnInbox
+            midTurnInbox.removeAll()
+            effectiveUserTextForGuards += heard.map { "\n" + $0.text }.joined()
+            let said = heard.isEmpty ? nil : """
+                <mid_turn_context>
+                The user said this while you were working:
+                \(heard.map { $0.lineDuringTurn(now: Date()) }.joined(separator: "\n"))
+                </mid_turn_context>
+                """
+            let news = (finishedMeanwhile.map(\.block) + [said].compactMap { $0 }).joined(separator: "\n")
+            if !news.isEmpty {
+                thread.appendUserFeedback(news)
+                persistTurnSafe(role: "user", content: news)
             }
-            if let injectedBlock = midTurn.formattedBlock {
-                if !midTurn.appendedTexts.isEmpty {
-                    effectiveUserTextForGuards += "\n" + midTurn.appendedTexts.joined(separator: "\n")
-                }
-                thread.appendUserFeedback(injectedBlock)
-                persistTurnSafe(role: "user", content: injectedBlock)
-                onEvent?(.status("Incorporating mid-turn context…"))
-            }
+            if said != nil { onEvent?(.status("Taking in what you said…")) }
         }
-
-        return finishTurn(
-            traceID: traceID, status: .limitReached, userText: userText, frontApp: initialFront?.name,
-            answer: finalAnswer, invocations: invocations, steps: limits.maxSteps,
-            prompt: totalPromptTokens, cached: totalCachedTokens, completion: totalCompletionTokens,
-            ttft: firstTTFT, startNanos: tStart, error: "max steps (\(limits.maxSteps)) reached",
-            hadNarration: hadPreToolNarration
-        )
     }
 
     // MARK: - Tool Dispatch
 
-    private struct DispatchOutcome {
-        var ok: Bool
-        var detail: String
-        var json: String
-        var readSensitive: Bool = false
-        var readUntrustedScreen: Bool = false
-        var observedURLs: Set<String> = []
-        var clipboardRead: String? = nil
-        var redactDiskPersistence: Bool = false
-        var axTableHash: String? = nil
-        var reusedScreenshot: Bool = false
-        var visionAttachment: (shotID: String, jpeg: Data, caption: String, frameHash: String)? = nil
-        var haltTurnAction: SessionControlAction? = nil
+    /// Commands and reading can finish later. Whatever touches the screen or the clipboard has to land before the next
+    /// step, and while the turn is running, because only then does stopping the turn stop it.
+    static func canFinishLater(_ call: ToolCall) -> Bool {
+        let action = ((try? call.arguments.optionalString("action")) ?? nil)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch call.name {
+        case "run_command", "query_app", "get_ax_elements", "look_at_screen", "search_history": return true
+        case "browser": return action == "tabs" || action == "read_page"
+        case "windows": return action != "focus"
+        case "menu_bar": return action != "click"
+        case "ax_text": return action == "read"
+        default: return false
+        }
+    }
+
+    private static let leavesScreenAlone: Set<String> = [
+        "background", "skill", "watch", "pause", "clipboard", "read_clipboard", "set_clipboard", "capture_image",
+    ]
+
+    /// Runs a tool, and moves it to the background if the turn has waited long enough for it.
+    private func runTool(
+        _ call: ToolCall,
+        currentUserText: String,
+        inputSource: TurnInputSource,
+        inspectedTargetElement: AXElementInfo?
+    ) async -> DispatchOutcome {
+        guard let background, Self.canFinishLater(call) else {
+            return await dispatchTool(
+                call, currentUserText: currentUserText, inputSource: inputSource, inspectedTargetElement: inspectedTargetElement
+            )
+        }
+        if let job = await background.running(call) {
+            let detail = "This is already running as \(job.id), so it was not started again. Its result will be sent to you when it finishes."
+            return DispatchOutcome(ok: true, detail: detail, json: encodeToolJSON([
+                "ok": .bool(true), "status": .string("already_running"), "id": .string(job.id), "note": .string(detail),
+            ]))
+        }
+        if call.name == "run_command", await background.runningCommands >= BackgroundWork.commandLimit {
+            let detail = "\(BackgroundWork.commandLimit) commands are already running. Stop one with `background` first."
+            return DispatchOutcome(ok: false, detail: detail, json: encodeToolJSON([
+                "ok": .bool(false), "error": .string("too_much_running"), "detail": .string(detail),
+            ]))
+        }
+
+        var output: CommandOutput?
+        if call.name == "run_command" {
+            do {
+                output = try CommandOutput()
+            } catch {
+                let detail = "Did not run it, because its output could not be stored: \(error.localizedDescription)"
+                return DispatchOutcome(ok: false, detail: detail, json: encodeToolJSON([
+                    "ok": .bool(false), "error": .string("no_place_for_output"), "detail": .string(detail),
+                ]))
+            }
+        }
+        let started = Date()
+        let work = Task { [output] in
+            await self.dispatchTool(
+                call, currentUserText: currentUserText, inputSource: inputSource, inspectedTargetElement: inspectedTargetElement,
+                commandOutput: output
+            )
+        }
+        let inTime = await withTaskCancellationHandler {
+            await work.value(within: limits.toolWaitSeconds)
+        } onCancel: {
+            work.cancel()
+        }
+        if let inTime { return inTime }
+        if Task.isCancelled { return await work.value }
+
+        let id = await background.adopt(work, call: call, started: started, output: output)
+        return DispatchOutcome(
+            ok: true,
+            detail: "Still running in the background as \(id)",
+            json: encodeToolJSON([
+                "ok": .bool(true), "status": .string("running"), "id": .string(id),
+                "note": .string("Still running, now in the background. Its result will be sent to you when it finishes."),
+            ]),
+            backgroundID: id
+        )
+    }
+
+    /// Lets the agent see what is running, read what it has printed, and stop it.
+    private func lookAfterBackground(_ call: ToolCall) async throws -> DispatchOutcome {
+        func failure(_ code: String, _ detail: String) -> DispatchOutcome {
+            DispatchOutcome(ok: false, detail: detail, json: encodeToolJSON([
+                "ok": .bool(false), "error": .string(code), "detail": .string(detail),
+            ]))
+        }
+        let running = await background?.jobs.filter { !$0.isFinished } ?? []
+        let action = try call.arguments.requireString("action").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if action == "list" {
+            return DispatchOutcome(ok: true, detail: "\(running.count) running", json: encodeToolJSON([
+                "ok": .bool(true), "running": .array(running.map { .string($0.headerText()) }),
+            ]))
+        }
+        guard action == "output" || action == "stop" else {
+            return failure("invalid_arguments", "Unknown background action '\(action)'; expected list, output, or stop.")
+        }
+
+        let id = try call.arguments.requireString("id").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let background, let found = await background.look(at: id) else {
+            let ids = running.map(\.id).joined(separator: ", ")
+            return failure("not_running", "There is no \(id). \(ids.isEmpty ? "Nothing is running." : "Running: \(ids).")")
+        }
+        if found.job.isFinished {
+            return DispatchOutcome(ok: true, detail: "\(id) has finished", json: encodeToolJSON([
+                "ok": .bool(true), "id": .string(id), "status": .string("finished"),
+                "note": .string("It has finished. Its result will be sent to you before your next step."),
+            ]))
+        }
+        let isStopping = action == "stop"
+        if isStopping { _ = await background.cancelForAgent(id) }
+
+        var result: [String: JSONValue] = [
+            "ok": .bool(true), "id": .string(id), "status": .string(isStopping ? "stopped" : "running"),
+            "progress": .string(found.job.progress()),
+        ]
+        var printed = ""
+        if let output = found.output {
+            let look = output.look()
+            for (name, news, file) in [("stdout", look.out, output.files.out), ("stderr", look.err, output.files.err)] where !news.text.isEmpty {
+                result[name] = .string(news.text)
+                printed += news.text
+                if news.skipped > 0 {
+                    result["\(name)_left_out"] = .string("\(news.skipped) bytes before this. All of it is in \(file.path) while the command runs.")
+                }
+            }
+            if look.isEmpty { result["note"] = .string("Nothing new since you last looked.") }
+        }
+        return DispatchOutcome(
+            ok: true,
+            detail: "\(isStopping ? "Stopped" : "Looked at") \(id) (\(found.job.what.prefix(90)))",
+            json: encodeToolJSON(result),
+            readUntrustedScreen: !printed.isEmpty,
+            observedURLs: printed.contains("://") ? SafetyGate.extractURLs(from: printed) : []
+        )
     }
 
     private func validatePointerCallArguments(
@@ -3283,7 +3228,7 @@ public actor TurnCoordinator {
         currentUserText: String,
         inputSource: TurnInputSource,
         inspectedTargetElement: AXElementInfo?,
-        stagedPendingInThisTurn: inout Set<String>
+        commandOutput: CommandOutput? = nil
     ) async -> DispatchOutcome {
         do {
             switch call.name {
@@ -3459,8 +3404,14 @@ public actor TurnCoordinator {
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
 
             case "open_app":
-                let app = try call.arguments.requireString("app")
-                let res = await environment.openApp(app)
+                let app = try call.arguments.optionalString("app").flatMap { $0.isEmpty ? nil : $0 }
+                let path = try call.arguments.optionalString("path").flatMap { $0.isEmpty ? nil : $0 }
+                let res: ToolExecutionResult
+                if let path {
+                    res = await environment.openFile(path, app: app, excludedBundleIDs: config.excludedBundleIDs)
+                } else {
+                    res = await environment.openApp(try call.arguments.requireString("app"))
+                }
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
 
             case "open_url":
@@ -3492,8 +3443,8 @@ public actor TurnCoordinator {
             case "run_command":
                 let command = try call.arguments.requireString("command")
                 let cwd = try call.arguments.optionalString("cwd")
-                let timeout = min(max((try call.arguments.optionalInt("timeout_seconds")) ?? CommandRunner.defaultTimeoutSeconds, CommandRunner.minTimeoutSeconds), CommandRunner.maxTimeoutSeconds)
-                let res = await environment.runCommand(command, cwd: cwd, timeoutSeconds: timeout)
+                let timeout = try call.arguments.optionalInt("timeout_seconds")
+                let res = await environment.runCommand(command, cwd: cwd, timeoutSeconds: timeout, output: commandOutput)
                 var obj: [String: JSONValue] = [
                     "ok": .bool(res.ok),
                     "exit_code": .int(res.exitCode),
@@ -3532,6 +3483,9 @@ public actor TurnCoordinator {
                     observedURLs: urls
                 )
 
+            case "background":
+                return try await lookAfterBackground(call)
+
             case "menu_bar":
                 let action = ((try? call.arguments.optionalString("action")) ?? "list").lowercased()
                 let app = try call.arguments.optionalString("app")
@@ -3553,7 +3507,7 @@ public actor TurnCoordinator {
                     let filter = try call.arguments.optionalString("filter")
                     let limit = min(max(1, (try call.arguments.optionalInt("limit")) ?? 60), 200)
                     guard let res = await environment.listMenuItems(appName: app, filter: filter, limit: limit) else {
-                        let msg = "Could not inspect menu bar (app not running or Accessibility permission missing)."
+                        let msg = await whyNoControls(app)
                         return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("menu_unavailable"), "detail": .string(msg)]))
                     }
                     let formatted = res.items.map { item -> String in
@@ -3617,7 +3571,8 @@ public actor TurnCoordinator {
                     app: app,
                     tabIndex: tabIndex,
                     titleContains: titleContains,
-                    filter: filter
+                    filter: filter,
+                    offset: (try call.arguments.optionalInt("offset")) ?? 0
                 )
                 var payloadObj: [String: JSONValue] = [
                     "ok": .bool(res.ok),
@@ -3627,9 +3582,7 @@ public actor TurnCoordinator {
                     "truncated": .bool(res.truncated),
                     "error": res.error.map(JSONValue.string) ?? .null,
                 ]
-                if let reason = res.truncationReason {
-                    payloadObj["truncation_reason"] = .string(reason)
-                }
+                if let next = res.nextOffset { payloadObj["next_offset"] = .int(next) }
                 let payload = encodeToolJSON(payloadObj)
                 let sensitive = BrowserInspector.isSensitiveWebURL(res.pageURL)
                 var urls = res.output.contains("://") ? SafetyGate.extractURLs(from: res.output) : []
@@ -3648,15 +3601,13 @@ public actor TurnCoordinator {
                 let limit = min(max(1, (try call.arguments.optionalInt("limit")) ?? ElementOrdering.defaultLimit), 150)
                 let filter = try call.arguments.optionalString("filter")
                 guard let snap = await environment.captureAppAX(appName: app, limit: limit, filter: filter) else {
-                    let msg = "Could not capture AX elements (app not found or Accessibility permission missing)."
+                    let msg = await whyNoControls(app)
                     return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("ax_unavailable"), "detail": .string(msg)]))
                 }
-                if filter == nil {
-                    thread.recordAXBaseline(appName: snap.appName, bundleID: snap.bundleID, tableID: snap.tableID, elements: snap.elements)
-                }
+                if filter == nil { screenChanges.look(at: snap, limit: limit) }
                 let tableText = ElementOrdering.formatPromptTable(
                     tableID: snap.tableID, appName: snap.appName, bundleID: snap.bundleID,
-                    elements: snap.elements, truncated: snap.truncated
+                    elements: snap.elements, truncated: snap.truncated, outOfTime: snap.outOfTime
                 )
                 let sensitive = SafetyGate.isMessagingApp(appName: snap.appName, bundleID: snap.bundleID)
                 let tableHash = filter == nil ? ElementOrdering.tableHash(of: snap.elements) : nil
@@ -3675,7 +3626,8 @@ public actor TurnCoordinator {
                     readSensitive: sensitive,
                     readUntrustedScreen: !snap.elements.isEmpty,
                     observedURLs: urls,
-                    axTableHash: tableHash
+                    axTableHash: tableHash,
+                    axBaseline: filter == nil ? snap : nil
                 )
 
             case "ax_press":
@@ -3693,7 +3645,11 @@ public actor TurnCoordinator {
                         await environment.axPress(tableID: tableID, elementID: elementID)
                     }
                     if !outcome.ok && outcome.json.contains("\"stale_target\"") {
-                        return await handleStaleTarget(ToolExecutionResult(ok: false, errorCode: "stale_target", detail: outcome.detail, via: "none"))
+                        let app = targetInfo == nil ? nil : await environment.appName(ofTable: tableID, elementID: elementID)
+                        return await handleStaleTarget(ToolExecutionResult(
+                            ok: false, errorCode: "stale_target", detail: outcome.detail, via: "none",
+                            data: app.map { ["app": $0] } ?? [:]
+                        ))
                     }
                     return outcome
                 }
@@ -3835,7 +3791,6 @@ public actor TurnCoordinator {
                 switch action {
                 case "list":
                     let watches = await watchManager.listWatches()
-                    let now = Date().timeIntervalSince1970
                     let items: [JSONValue] = watches.map { w in
                         var entry: [String: JSONValue] = [
                             "watch_id": .string(w.id),
@@ -3843,17 +3798,21 @@ public actor TurnCoordinator {
                             "condition": .string(w.condition.rawValue),
                             "label": .string(w.label),
                             "wakeup": .string(w.wakeup.rawValue),
-                            "expires_in_seconds": .int(max(0, Int((w.expiresAt - now).rounded()))),
                         ]
+                        entry.merge(watchEnd(w)) { $1 }
                         if let t = w.target { entry["target"] = .string(t) }
                         if let p = w.pattern { entry["pattern"] = .string(p) }
                         if let trig = w.onTrigger { entry["on_trigger"] = .string(trig) }
                         return .object(entry)
                     }
+                    let running = await background?.jobs.filter { !$0.isFinished } ?? []
                     return DispatchOutcome(
                         ok: true,
-                        detail: "Listed \(watches.count) active watch(es)",
-                        json: encodeToolJSON(["ok": .bool(true), "count": .int(watches.count), "watches": .array(items)])
+                        detail: "Listed \(watches.count) active watch(es)" + (running.isEmpty ? "" : " and \(running.count) running"),
+                        json: encodeToolJSON([
+                            "ok": .bool(true), "count": .int(watches.count), "watches": .array(items),
+                            "running": .array(running.map { .string($0.headerText()) }),
+                        ])
                     )
 
                 case "cancel":
@@ -3862,13 +3821,21 @@ public actor TurnCoordinator {
                         let msg = "watch(action=\"cancel\") requires watch_id (or \"all\")."
                         return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
                     }
+                    if let job = await background?.cancelForAgent(watchID.lowercased()) {
+                        let msg = job.isFinished
+                            ? "\(job.id) has already finished. Its result will be sent to you."
+                            : "Stopped \(job.id) (\(job.what.prefix(90)))."
+                        return DispatchOutcome(ok: !job.isFinished, detail: msg, json: encodeToolJSON(["ok": .bool(!job.isFinished), "id": .string(job.id), "detail": .string(msg)]))
+                    }
                     if await environment.isDryRun {
                         let msg = "Dry-run: would cancel watch '\(watchID)'."
                         return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "via": .string("dry-run"), "watch_id": .string(watchID), "detail": .string(msg)]))
                     }
                     if watchID.lowercased() == "all" {
                         let count = await watchManager.cancelAllWatches()
+                        let running = await background?.jobs.filter { !$0.isFinished }.map(\.id) ?? []
                         let msg = "Cancelled \(count) active watch(es)."
+                            + (running.isEmpty ? "" : " Still running in the background: \(running.joined(separator: ", ")).")
                         return DispatchOutcome(ok: true, detail: msg, json: encodeToolJSON(["ok": .bool(true), "cancelled_count": .int(count), "detail": .string(msg)]))
                     }
                     do {
@@ -3899,6 +3866,12 @@ public actor TurnCoordinator {
                     }
                     let pattern = try call.arguments.optionalString("pattern")
                     let delaySeconds = try call.arguments.optionalInt("delay_seconds")
+                    let at: Date?
+                    do {
+                        at = try call.arguments.optionalString("at").flatMap { $0.isEmpty ? nil : try WatchTime.date($0) }
+                    } catch let err as WatchError {
+                        return DispatchOutcome(ok: false, detail: "\(err)", json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string("\(err)")]))
+                    }
                     let timeoutSeconds = try call.arguments.optionalInt("timeout_seconds")
                     let idleSeconds = try call.arguments.optionalInt("idle_seconds")
                     let rawWakeup = ((try call.arguments.optionalString("wakeup")) ?? "notify").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -3915,6 +3888,7 @@ public actor TurnCoordinator {
                         condition: parsedCondition,
                         pattern: pattern,
                         delaySeconds: delaySeconds,
+                        at: at,
                         timeoutSeconds: timeoutSeconds,
                         idleSeconds: idleSeconds,
                         wakeup: wakeup,
@@ -3952,7 +3926,6 @@ public actor TurnCoordinator {
                             excludedBundleIDs: config.excludedBundleIDs,
                             resolvedTargetBundleID: resolvedBid
                         )
-                        let now = Date().timeIntervalSince1970
                         var out: [String: JSONValue] = [
                             "ok": .bool(true),
                             "watch_id": .string(summary.id),
@@ -3960,8 +3933,8 @@ public actor TurnCoordinator {
                             "condition": .string(summary.condition.rawValue),
                             "label": .string(summary.label),
                             "wakeup": .string(summary.wakeup.rawValue),
-                            "expires_in_seconds": .int(max(0, Int((summary.expiresAt - now).rounded()))),
                         ]
+                        out.merge(watchEnd(summary)) { $1 }
                         if let t = summary.target { out["target"] = .string(t) }
                         if let p = summary.pattern { out["pattern"] = .string(p) }
                         if let trig = summary.onTrigger { out["on_trigger"] = .string(trig) }
@@ -3981,7 +3954,7 @@ public actor TurnCoordinator {
                     return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
                 }
 
-            case "clipboard":
+            case "clipboard", "read_clipboard":
                 let action = ((try call.arguments.optionalString("action")) ?? "read").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 switch action {
                 case "write", "set":
@@ -3996,42 +3969,23 @@ public actor TurnCoordinator {
                     let res = await environment.readClipboard()
                     let text = res.data["text"] ?? ""
                     let hasImage = res.data["has_image"] == "true"
-                    let truncated = String(text.prefix(4000))
-                    let payload = encodeToolJSON([
-                        "ok": .bool(res.ok),
-                        "text": .string(truncated),
-                        "has_image": .bool(hasImage),
-                        "truncated": .bool(text.count > 4000),
-                    ])
+                    let part = TextPart(of: text, from: (try call.arguments.optionalInt("offset")) ?? 0)
+                    var result: [String: JSONValue] = ["ok": .bool(res.ok), "text": .string(part.text), "has_image": .bool(hasImage)]
+                    if let note = part.note { result["note"] = .string(note) }
+                    let payload = encodeToolJSON(result)
                     return DispatchOutcome(
                         ok: res.ok,
                         detail: res.detail,
                         json: payload,
                         readSensitive: true,
-                        readUntrustedScreen: res.ok && !truncated.isEmpty,
-                        clipboardRead: truncated,
+                        readUntrustedScreen: res.ok && !part.text.isEmpty,
+                        clipboardRead: part.text,
                         redactDiskPersistence: true
                     )
                 default:
                     let msg = "Unknown clipboard action '\(action)'; expected read, write, or write_image."
                     return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("invalid_arguments"), "detail": .string(msg)]))
                 }
-
-            case "read_clipboard":
-                let res = await environment.readClipboard()
-                let text = res.data["text"] ?? ""
-                let truncated = String(text.prefix(4000))
-                let payload = encodeToolJSON(["ok": .bool(res.ok), "text": .string(truncated), "truncated": .bool(text.count > 4000)])
-                // Redact clipboard secrets when persisting turns to SQLite on disk!
-                return DispatchOutcome(
-                    ok: res.ok,
-                    detail: res.detail,
-                    json: payload,
-                    readSensitive: true,
-                    readUntrustedScreen: res.ok && !truncated.isEmpty,
-                    clipboardRead: truncated,
-                    redactDiskPersistence: true
-                )
 
             case "set_clipboard":
                 let text = try call.arguments.requireString("text")
@@ -4057,8 +4011,11 @@ public actor TurnCoordinator {
             case "search_history":
                 let threadIDArg = (try call.arguments.optionalString("thread_id"))?.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let tid = threadIDArg, !tid.isEmpty {
-                    let limit = min(max(1, (try call.arguments.optionalInt("limit")) ?? 20), 40)
-                    let snippets = try store.loadSessionTranscript(threadID: tid, maxMessages: limit)
+                    let offset = max(0, (try call.arguments.optionalInt("offset")) ?? 0)
+                    let all = try store.loadSessionTranscript(threadID: tid)
+                    let snippets = Self.newest(
+                        all.dropLast(offset), count: (try call.arguments.optionalInt("limit")) ?? 40, characters: 2 * TextPart.size
+                    )
                     let msgArr: [JSONValue] = snippets.map { s in
                         .object([
                             "role": .string(s.role),
@@ -4070,7 +4027,11 @@ public actor TurnCoordinator {
                         "ok": .bool(true),
                         "thread_id": .string(tid),
                         "messages": .array(msgArr),
+                        "total_messages": .int(all.count),
                     ]
+                    if all.count > offset + snippets.count {
+                        out["older_messages"] = .string("For the \(all.count - offset - snippets.count) before these, pass offset=\(offset + snippets.count).")
+                    }
                     if snippets.isEmpty {
                         out["note"] = .string("No stored user/assistant messages found for thread_id '\(tid)'.")
                     }
@@ -4186,10 +4147,9 @@ public actor TurnCoordinator {
                 case "read":
                     let name = try call.arguments.requireString("name")
                     do {
-                        let res = try skillStore.readSkillBounded(name: name)
-                        let doc = res.document
+                        let doc = try skillStore.readSkill(name: name)
                         loadedSkillFingerprints[doc.metadata.name] = doc.metadata.fingerprint
-                        var out: [String: JSONValue] = [
+                        let out: [String: JSONValue] = [
                             "ok": .bool(true),
                             "name": .string(doc.metadata.name),
                             "category": .string(doc.metadata.category.rawValue),
@@ -4197,12 +4157,8 @@ public actor TurnCoordinator {
                             "description": .string(doc.metadata.description),
                             "updated": doc.metadata.updatedAt.map(JSONValue.string) ?? .null,
                             "content": .string(doc.body),
-                            "truncated": .bool(res.truncated),
                         ]
-                        if res.truncated {
-                            out["original_length"] = .int(res.originalBodyLength)
-                        }
-                        return DispatchOutcome(ok: true, detail: "Read skill '\(doc.metadata.name)' (\(doc.body.count) chars\(res.truncated ? ", truncated" : ""))", json: encodeToolJSON(out))
+                        return DispatchOutcome(ok: true, detail: "Read skill '\(doc.metadata.name)' (\(doc.body.count) chars)", json: encodeToolJSON(out))
                     } catch let err as SkillError {
                         let msg = "\(err)"
                         return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("skill_error"), "detail": .string(msg)]))
@@ -4224,8 +4180,8 @@ public actor TurnCoordinator {
                     // #6: Distinguish omitted `bundle_ids` (nil -> preserve existing) from explicit `[]` (clear).
                     let rawBundleIDs = try call.arguments.optionalStringArray("bundle_ids")
 
-                    // Strictly validate BEFORE dry-run / staging so bad slugs, bundle IDs, excluded apps,
-                    // or >3,200-char bodies fail loudly in every mode (#6, #14).
+                    // Strictly validate BEFORE dry-run / staging so bad slugs, bundle IDs, excluded apps
+                    // or empty bodies fail loudly in every mode (#6, #14).
                     do {
                         let slug = try SkillStore.validateSlug(name)
                         _ = try SkillStore.validateDescription(description)
@@ -4237,9 +4193,6 @@ public actor TurnCoordinator {
                         }
                         let trimmedBody = content.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmedBody.isEmpty else { throw SkillError.emptyBody }
-                        guard trimmedBody.count <= SkillStore.maxBodyLength else {
-                            throw SkillError.bodyTooLong(length: trimmedBody.count, max: SkillStore.maxBodyLength)
-                        }
                         for bid in validatedBundles ?? [] {
                             if SafetyGate.isExcluded(bundleID: bid, appName: nil, excludedBundleIDs: config.excludedBundleIDs) {
                                 throw SkillError.excludedApp(bid)
@@ -4314,7 +4267,7 @@ public actor TurnCoordinator {
                         // #1: Hard harness gate — cannot self-approve a skill drafted in the SAME turn,
                         // cannot approve from a background watch wakeup turn, and cannot approve unless
                         // the user's own utterance explicitly consents!
-                        if inputSource == .watch {
+                        if !inputSource.isUser {
                             let msg = "Refused approval for pending skill '\(slug)': background watch wakeups cannot approve pending skills. Ask the user directly."
                             return DispatchOutcome(ok: false, detail: msg, json: encodeToolJSON(["ok": .bool(false), "error": .string("approval_required"), "detail": .string(msg)]))
                         }
@@ -4399,11 +4352,16 @@ public actor TurnCoordinator {
             "error": .string("stale_target"),
             "detail": .string(res.detail),
         ]
-        if let fresh = await environment.captureFrontmostAX(limit: ElementOrdering.defaultLimit) {
-            thread.recordAXBaseline(appName: fresh.appName, bundleID: fresh.bundleID, tableID: fresh.tableID, elements: fresh.elements)
+        var fresh: CapturedAXContext?
+        if let app = res.data["app"] {
+            fresh = await environment.captureAppAX(appName: app, limit: ElementOrdering.defaultLimit)
+        }
+        if fresh == nil { fresh = await environment.captureFrontmostAX(limit: ElementOrdering.defaultLimit) }
+        if let fresh {
+            screenChanges.look(at: fresh, limit: ElementOrdering.defaultLimit)
             let table = ElementOrdering.formatPromptTable(
                 tableID: fresh.tableID, appName: fresh.appName, bundleID: fresh.bundleID,
-                elements: fresh.elements, truncated: fresh.truncated
+                elements: fresh.elements, truncated: fresh.truncated, outOfTime: fresh.outOfTime
             )
             obj["refreshed_table_id"] = .string(fresh.tableID)
             obj["refreshed_ax"] = .string(table)
@@ -4411,7 +4369,8 @@ public actor TurnCoordinator {
                 ok: false,
                 detail: res.detail,
                 json: encodeToolJSON(obj),
-                readSensitive: SafetyGate.isMessagingApp(appName: fresh.appName, bundleID: fresh.bundleID)
+                readSensitive: SafetyGate.isMessagingApp(appName: fresh.appName, bundleID: fresh.bundleID),
+                axBaseline: fresh
             )
         }
         return DispatchOutcome(ok: false, detail: res.detail, json: encodeToolJSON(obj))
@@ -4490,30 +4449,67 @@ public actor TurnCoordinator {
         }
     }
 
-    /// Claude 5 and later think on every request, so each one gets the longer limit.
-    private func requestTimeout(isSlow: Bool = false) -> TimeInterval {
-        let alwaysThinks = config.apiProtocol == .anthropic && AnthropicClient.thinksByDefault(model: config.modelID)
-        return isSlow || alwaysThinks ? config.visionTimeoutSeconds : config.actionTimeoutSeconds
+    /// How long the conversation may get. The last fifth of what the model can read is for what it writes.
+    private var roomForConversation: Int { readableTokens / 5 * 4 }
+
+    private var readableTokens: Int { contextWindow ?? limits.assumedContextWindow }
+
+    /// Empties old results out of the conversation. Returns whether there was anything to empty.
+    private func makeRoom() -> Bool {
+        let before = lastPromptTokens
+        guard thread.makeRoom() else { return false }
+        activeShotsByHash.removeAll()
+        lastPromptTokens = 0
+        CtrlLogger.shared.info("compaction", "Emptied old results out of the conversation at \(before) tokens")
+        return true
     }
 
+    /// Asks the model for its next step, making room first if the conversation has filled up what it can read.
+    private func askModel(options: ChatRequestOptions, onEvent: (@Sendable (TurnEvent) -> Void)?) async throws -> ChatResponse {
+        if lastPromptTokens >= roomForConversation { _ = makeRoom() }
+        while true {
+            do {
+                return try await collectStream(messages: thread.fullMessages, options: options, onEvent: onEvent)
+            } catch let error as InferenceError where error.isTooLong {
+                guard makeRoom() else { throw error }
+            }
+        }
+    }
+
+    /// Asks again for as long as the server may still recover. Nothing in a reply is acted on until all of it has
+    /// arrived intact, so asking again repeats no action.
     private func collectStream(
         messages: [ChatMessage],
         tools overrideTools: [ToolDefinition]? = nil,
         options: ChatRequestOptions,
-        emitTextDeltas: Bool = false,
         onEvent: (@Sendable (TurnEvent) -> Void)?
+    ) async throws -> ChatResponse {
+        var failures = 0
+        var firstFailure = Date()
+        while true {
+            do {
+                return try await collectStreamOnce(messages: messages, tools: overrideTools, options: options)
+            } catch let error as InferenceError where error.mayPass {
+                try Task.checkCancellation()
+                failures += 1
+                if failures == 1 { firstFailure = Date() }
+                CtrlLogger.shared.warn("inference", "Attempt \(failures): \(error)")
+                if failures > 2, Date().timeIntervalSince(firstFailure) >= limits.serverPatienceSeconds { throw error }
+                if failures > 1 { onEvent?(.status("The model server isn't answering, still trying…")) }
+                try await Task.sleep(for: .seconds(failures == 1 ? 0 : min(pow(2, Double(failures - 2)), 10)))
+            }
+        }
+    }
+
+    private func collectStreamOnce(
+        messages: [ChatMessage],
+        tools overrideTools: [ToolDefinition]?,
+        options: ChatRequestOptions
     ) async throws -> ChatResponse {
         var final: ChatResponse?
         for try await event in inference.streamChat(messages: messages, tools: overrideTools ?? tools, options: options) {
             try Task.checkCancellation()
-            switch event {
-            case .textDelta(let delta):
-                if emitTextDeltas {
-                    onEvent?(.textDelta(delta))
-                }
-            case .reasoningDelta:
-                break
-            case .completed(let resp):
+            if case .completed(let resp) = event {
                 final = resp
             }
         }
@@ -4532,6 +4528,16 @@ public actor TurnCoordinator {
             "summary": .string(s.summary),
             "recent_requests": .array(s.recentRequests.map(JSONValue.string)),
         ])
+    }
+
+    /// The last `count` messages, or fewer if they are long, but at least one.
+    static func newest(_ messages: some BidirectionalCollection<SessionTurnSnippet>, count: Int, characters: Int) -> [SessionTurnSnippet] {
+        var left = characters
+        let kept = messages.reversed().prefix(max(1, count)).prefix { message in
+            defer { left -= message.text.count }
+            return left == characters || left >= message.text.count
+        }
+        return kept.reversed()
     }
 
     private static func formatHistoryTimestamp(_ unixTime: Double) -> String {
@@ -4556,11 +4562,11 @@ public actor TurnCoordinator {
         }
     }
 
-    private func cancellationStatus() -> TurnStatus {
-        if let reason = cancelReason, reason.hasPrefix("wall-clock timeout") {
-            return .limitReached
-        }
-        return .cancelled
+    private static func adding(note: String, to json: String) -> String {
+        guard var result = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] else { return json }
+        result["system_note"] = note
+        guard let data = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes]) else { return json }
+        return String(decoding: data, as: UTF8.self)
     }
 
     private func finishTurn(
@@ -4579,9 +4585,7 @@ public actor TurnCoordinator {
         ttft: Double?,
         startNanos: UInt64,
         error: String?,
-        hadNarration: Bool,
-        unconsumedInjections: [MidTurnInjection] = [],
-        droppedStaleInjections: [String] = []
+        hadNarration: Bool
     ) -> TurnResult {
         let totalMs = elapsedMs(since: startNanos)
         recordTraceSafe(
@@ -4599,53 +4603,8 @@ public actor TurnCoordinator {
             speakText: speakText, printText: printText,
             toolInvocations: invocations, steps: steps,
             promptTokens: prompt, cachedTokens: cached, completionTokens: completion,
-            firstTTFTMs: ttft, totalMs: totalMs, error: error, hadPreToolNarration: hadNarration,
-            unconsumedInjections: unconsumedInjections,
-            droppedStaleInjections: droppedStaleInjections
+            firstTTFTMs: ttft, totalMs: totalMs, error: error, hadPreToolNarration: hadNarration
         )
-    }
-
-    private func drainFreshMidTurnInbox(now: Date) -> (kept: [MidTurnInjection], droppedDescriptions: [String]) {
-        guard !midTurnInbox.isEmpty else { return ([], []) }
-        let pending = midTurnInbox
-        midTurnInbox.removeAll()
-        var kept: [MidTurnInjection] = []
-        var dropped: [String] = []
-        for item in pending {
-            let age = max(0, now.timeIntervalSince(item.timestamp))
-            if age > limits.midTurnDropAfterSeconds {
-                let desc = "\(item.text) (\(Int(age.rounded()))s old)"
-                dropped.append(desc)
-                CtrlLogger.shared.warn("agent", "Dropped stale mid-turn context (\(Int(age))s old > \(Int(limits.midTurnDropAfterSeconds))s): \(item.text.prefix(100))")
-            } else {
-                kept.append(item)
-            }
-        }
-        return (kept, dropped)
-    }
-
-    private func drainAndFormatMidTurnContext(now: Date) -> (formattedBlock: String?, appendedTexts: [String], droppedDescriptions: [String]) {
-        let drained = drainFreshMidTurnInbox(now: now)
-        guard !drained.kept.isEmpty else { return (nil, [], drained.droppedDescriptions) }
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "HH:mm:ss"
-        var lines: [String] = []
-        var texts: [String] = []
-        for item in drained.kept {
-            let age = max(0, now.timeIntervalSince(item.timestamp))
-            let ageSec = Int(age.rounded())
-            let ts = fmt.string(from: item.timestamp)
-            let staleTag = age >= limits.midTurnStaleWarningSeconds
-                ? " [STALE WARNING: captured \(ageSec)s ago — verify if still relevant before acting]"
-                : ""
-            lines.append("- [\(ts), \(ageSec)s ago, Input: \(item.source.rawValue)]\(staleTag) \(item.text)")
-            if item.source != .watch {
-                texts.append(item.text)
-            }
-        }
-        let block = "<mid_turn_context>\nNew user context arrived while you were working (adjust your remaining steps if relevant; do not repeat already-completed work):\n\(lines.joined(separator: "\n"))\n</mid_turn_context>"
-        return (block, texts, drained.droppedDescriptions)
     }
 
     private func runWithDestructiveVerification(
@@ -4808,6 +4767,22 @@ public actor TurnCoordinator {
         } catch {
             CtrlLogger.shared.error("agent", "Failed to persist turn (\(role)): \(error)")
         }
+    }
+
+    /// Why an app's controls or menus could not be read.
+    private func whyNoControls(_ app: String?) async -> String {
+        guard AXPermission.trusted else {
+            return "ctrl has no Accessibility permission, so it cannot see or use controls. The user can allow it in System Settings > Privacy & Security > Accessibility."
+        }
+        guard let app, !app.isEmpty else { return "No app is in front." }
+        let running = await environment.runningAppNames(excluding: config.excludedBundleIDs)
+        return "\(app) is not running." + (running.isEmpty ? "" : " Running: \(running.joined(separator: ", ")).")
+    }
+
+    private func watchEnd(_ watch: WatchSummary) -> [String: JSONValue] {
+        guard let end = watch.expiresAt else { return ["waits": .string("until it happens")] }
+        let text = WatchTime.text(Date(timeIntervalSince1970: end))
+        return [watch.kind == .timer ? "goes_off_at" : "gives_up_at": .string(text)]
     }
 
     private func encodeExecResult(_ res: ToolExecutionResult) -> String {

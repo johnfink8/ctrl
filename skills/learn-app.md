@@ -24,7 +24,7 @@ Run this workflow when the user asks you to learn, explore, or figure out how a 
    - `category`: `"app"`.
    - `bundle_ids`: exact reverse-DNS bundle ID(s) observed in the AX/header output (e.g. `["com.tinyspeck.slackmacgap"]`).
    - `description`: crisp 1-line summary (under 140 chars) of what the playbook covers.
-   - `content`: tight, durable markdown (aim for < 2,200 chars, max 3,200) covering:
+   - `content`: tight, durable markdown covering:
      - **Navigation & Layout:** primary surfaces (sidebar, composer, tabs, search) and which tool works best (`ax_press`, `menu_bar`, `browser`, or `look_at_screen`).
      - **Verified Shortcuts & Menu Paths:** only shortcuts actually seen in `menu_bar(list)` or verified.
      - **Input & Submission Quirks:** e.g. whether `ax_set_value(..., submit=true)` sends, whether it's Electron/web-based, or how to verify actions landed.

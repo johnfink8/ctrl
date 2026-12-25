@@ -13,7 +13,8 @@ final class FakeModel: InferenceClient, InferenceBackend, @unchecked Sendable {
     private let lock = NSLock()
     let speechIsOn: Bool
     private var _held = false
-    private var _replies: [String] = []
+    private var _holdFrom = Int.max
+    private var _replies: [(content: String, calls: [ToolCall])] = []
     private var _requests: [String] = []
     private var _models: Result<[ModelInfo], InferenceError> = .success([])
 
@@ -22,6 +23,12 @@ final class FakeModel: InferenceClient, InferenceBackend, @unchecked Sendable {
     var held: Bool {
         get { lock.withLock { _held } }
         set { lock.withLock { _held = newValue } }
+    }
+
+    /// Holds the replies to this request and later ones, counted from 1.
+    var holdFrom: Int {
+        get { lock.withLock { _holdFrom } }
+        set { lock.withLock { _holdFrom = newValue } }
     }
 
     var models: Result<[ModelInfo], InferenceError> {
@@ -33,7 +40,15 @@ final class FakeModel: InferenceClient, InferenceBackend, @unchecked Sendable {
     var requests: [String] { lock.withLock { _requests } }
 
     func reply(speak: String? = nil, print: String = "Done.") {
-        lock.withLock { _replies.append(Self.json(speak: speak, print: print)) }
+        lock.withLock { _replies.append((Self.json(speak: speak, print: print), [])) }
+    }
+
+    func run(_ commands: String...) {
+        let calls = commands.map { command in
+            let arguments = String(decoding: try! JSONEncoder().encode(["command": command]), as: UTF8.self)
+            return try! ToolCall.parse(id: UUID().uuidString, name: "run_command", rawArguments: arguments)
+        }
+        lock.withLock { _replies.append(("", calls)) }
     }
 
     /// ctrl rejects a reply with a "speak" field while speech is off.
@@ -48,16 +63,19 @@ final class FakeModel: InferenceClient, InferenceBackend, @unchecked Sendable {
         tools: [ToolDefinition],
         options: ChatRequestOptions
     ) -> AsyncThrowingStream<ChatStreamEvent, Error> {
-        let content = lock.withLock {
+        let (number, (content, calls)) = lock.withLock {
             _requests.append(messages.last.map { "\($0)" } ?? "")
-            return _replies.isEmpty ? Self.json(speak: speechIsOn ? "" : nil, print: "Done.") : _replies.removeFirst()
+            return (
+                _requests.count,
+                _replies.isEmpty ? (Self.json(speak: speechIsOn ? "" : nil, print: "Done."), []) : _replies.removeFirst()
+            )
         }
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    while self.held { try await Task.sleep(for: .milliseconds(2)) }
+                    while self.held || number >= self.holdFrom { try await Task.sleep(for: .milliseconds(2)) }
                     let response = ChatResponse(
-                        content: content, finishReason: "stop",
+                        content: content, toolCalls: calls, finishReason: calls.isEmpty ? "stop" : "tool_calls",
                         usage: TokenUsage(promptTokens: 10, completionTokens: 2, totalTokens: 12, cachedTokens: 0),
                         ttftMs: 5, totalMs: 10
                     )
@@ -73,9 +91,7 @@ final class FakeModel: InferenceClient, InferenceBackend, @unchecked Sendable {
 }
 
 final class FakePresence: UserPresence, @unchecked Sendable {
-    var idleForSeconds: Double = 60
-    var agentBusy: @Sendable () -> Bool = { false }
-    var onUserTakeover: (@Sendable () -> Void)?
+    var idleSeconds = Double.infinity
 }
 
 /// Says each sentence as its own text, unless the sentence is "Broken." Can be held like `FakeModel`.
@@ -108,6 +124,7 @@ final class HostLab {
     let model: FakeModel
     let presence = FakePresence()
     let voice = FakeVoice()
+    let desktop = FixtureDesktopEnvironment(initial: .init(appName: "Notes", bundleID: "com.apple.Notes", elements: []))
     let secrets = InMemorySecretStore()
     let host: AgentHost
     let folder: URL
@@ -150,16 +167,15 @@ final class HostLab {
             presence: presence,
             systemPrompt: { "You are ctrl." },
             makeModel: { [model] _, _ in model },
-            makeDesktop: { _ in
-                FixtureDesktopEnvironment(initial: .init(appName: "Notes", bundleID: "com.apple.Notes", elements: []))
-            },
+            makeDesktop: { [desktop] _ in desktop },
             frontmostApp: { [front] in front.app },
             permissions: { (accessibility: true, screenRecording: false) },
             askForScreenRecording: {},
             openFile: { _ in },
             saveSettings: { sink.add($0) },
             now: { [clock] in clock.date },
-            followUpPollSeconds: 0.01
+            followUpPollSeconds: 0.01,
+            toolWaitSeconds: 0.05
         ))
         sink.add = { [weak self] in self?.saved.append($0) }
         host.attach { [weak self] in self?.take($0) }
@@ -198,8 +214,8 @@ final class HostLab {
         received.append(message)
         switch message {
         case .reply(let id, let reply): replies[id] = reply
-        case .speechAudio(let id, _) where playsSpeech: send(.speechEnded(through: id, interrupted: false))
-        case .stopSpeaking(let id): send(.speechEnded(through: id, interrupted: true))
+        case .speechAudio(let id, _) where playsSpeech: send(.speechEnded(through: id, heard: id))
+        case .stopSpeaking(let id): send(.speechEnded(through: id, heard: 0))
         default: break
         }
     }

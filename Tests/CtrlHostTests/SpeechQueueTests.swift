@@ -15,6 +15,7 @@ struct SpeechQueueTests {
     private final class Log {
         var sent: [HostMessage] = []
         var idle = 0
+        var cutOff: [String?] = []
         var status: String?
         var clips: [String] {
             sent.compactMap {
@@ -31,6 +32,7 @@ struct SpeechQueueTests {
         queue = SpeechQueue(engines: [.paradee: voice])
         queue.send = { [log] in log.sent.append($0) }
         queue.onIdle = { [log] in log.idle += 1 }
+        queue.onCutOff = { [log] in log.cutOff.append($0) }
         queue.onStatus = { [log] in log.status = $0 }
     }
 
@@ -57,10 +59,11 @@ struct SpeechQueueTests {
 
         // Made is not heard: ctrl is still talking until the client says otherwise.
         #expect(queue.isActive)
-        queue.ended(through: 2, interrupted: false)
+        queue.ended(through: 2, heard: 2)
         #expect(queue.isActive && log.idle == 0)
-        queue.ended(through: 3, interrupted: false)
+        queue.ended(through: 3, heard: 3)
         #expect(!queue.isActive && log.idle == 1)
+        #expect(log.cutOff.isEmpty)
     }
 
     @Test("An interruption drops what the client knew about and keeps what was added since")
@@ -69,8 +72,9 @@ struct SpeechQueueTests {
         queue.add(["One.", "Two.", "Three."], config: config())
         await eventually("the first sentence to start") { voice.said == ["One."] }
         queue.add(["New."], config: config())
-        queue.ended(through: 3, interrupted: true)
+        queue.ended(through: 3, heard: 2)
         #expect(queue.isActive && log.idle == 0)
+        #expect(log.cutOff == ["Two."], "the last sentence they heard")
         voice.held = false
         await eventually("the new sentence") { !log.sent.isEmpty }
         try? await Task.sleep(for: .milliseconds(30))
@@ -88,8 +92,9 @@ struct SpeechQueueTests {
         queue.stop()
         #expect(log.sent == [.stopSpeaking(through: 2)])
         #expect(queue.isActive)
-        queue.ended(through: 2, interrupted: true)
+        queue.ended(through: 2, heard: 0)
         #expect(!queue.isActive && log.idle == 1)
+        #expect(log.cutOff == [nil], "they heard none of it")
         voice.held = false
         try? await Task.sleep(for: .milliseconds(30))
         #expect(log.clips.isEmpty)

@@ -42,17 +42,20 @@ public struct DeviceVoice: Equatable, Sendable {
 /// Plays the speech the core makes, one sentence after another, with instant barge-in and echo-tail gating.
 ///
 /// It is told about sentences before their audio exists, so ctrl already counts as speaking while the first one is made.
+/// While the microphone is hearing something it is held: silent, but keeping everything there is to say.
 @MainActor
 public final class SpeechPlayer: NSObject {
+    /// Whether speech is playing or about to. Never while held.
     public private(set) var isSpeaking: Bool = false
+    public private(set) var isHeld = false
     /// Monotonic uptime timestamp (`ProcessInfo.processInfo.systemUptime`) when speech last ended,
     /// used by Live VAD to ignore brief acoustic speaker tail after speech finishes.
     public private(set) var lastSpeechEndedUptime: Double = 0
     public var onSpeakingStateChanged: ((Bool) -> Void)?
     /// Called when a sentence could not be made or played, so callers can display the text instead of dropping it silently.
     public var onSpeechFailed: ((_ text: String, _ reason: String) -> Void)?
-    /// Called once every sentence up to `through` has been played, or was cut off if `interrupted`.
-    public var onEnded: ((_ through: Int, _ interrupted: Bool) -> Void)?
+    /// Called once nothing up to `through` is left to play. `heard` is the last sentence that played to its end.
+    public var onEnded: ((_ through: Int, _ heard: Int) -> Void)?
     public var deviceVoice: () -> DeviceVoice = { DeviceVoice() }
 
     /// Optional VPIO-coupled playback engine (e.g. `MicStreamer`) so TTS audio routes through the
@@ -63,28 +66,50 @@ public final class SpeechPlayer: NSObject {
 
     /// True ONLY when the active audio is playing through the VPIO-integrated `AVAudioEngine`
     /// (false for Apple `AVSpeechSynthesizer` and standalone `AVAudioPlayer` fallback).
-    public var isPlayingIntegratedVPIO: Bool { playingIntegrated }
+    public var isPlayingIntegratedVPIO: Bool {
+        if case .integrated = current?.output { true } else { false }
+    }
 
     /// True while any sentence is awaited, queued, or actively playing.
-    public var hasPendingSpeech: Bool {
-        !awaited.isEmpty || !audioQueue.isEmpty || audioPlayer != nil || playingIntegrated || !utterances.isEmpty
-    }
+    public var hasPendingSpeech: Bool { !awaited.isEmpty || !ready.isEmpty || current != nil }
 
     /// Current playback RMS amplitude (`0...1`) used as an additional reference for barge-in detection.
     public var currentOutputRMS: Double {
-        playingIntegrated ? integratedPlaybackRMS?() ?? 0 : 0
+        isPlayingIntegratedVPIO ? integratedPlaybackRMS?() ?? 0 : 0
+    }
+
+    private struct Sentence {
+        enum Sound {
+            case clip(wav: Data, rate: Float)
+            case deviceVoice
+        }
+
+        let line: SpokenLine
+        let sound: Sound
+    }
+
+    private enum Output {
+        case integrated
+        case player(AVAudioPlayer)
+        case voice(AVSpeechUtterance)
     }
 
     private let synthesizer = AVSpeechSynthesizer()
-    private var audioPlayer: AVAudioPlayer?
-    private var playingIntegrated: Bool = false
     /// Sentences whose audio has not arrived yet.
     private var awaited: [SpokenLine] = []
-    private var audioQueue: [(wav: Data, rate: Float, text: String)] = []
-    private var utterances: Set<ObjectIdentifier> = []
+    /// Sentences that can be played, in order.
+    private var ready: [Sentence] = []
+    private var current: (sentence: Sentence, output: Output)?
+    /// The sentences of each reply that is not over yet.
+    private var replies: [ClosedRange<Int>] = []
     private var lastID = 0
     private var endedThrough = 0
-    private var generation: UInt64 = 0
+    private var startedThrough = 0
+    private var heard = 0
+    /// The end of the reply that `hold` cut off, or 0.
+    private var cutOffThrough = 0
+    /// Counts sentences played through the mic engine, which can report the end of one that was cut off.
+    private var playbacks: UInt64 = 0
 
     public override init() {
         super.init()
@@ -170,10 +195,11 @@ public final class SpeechPlayer: NSObject {
 
     /// Counts these sentences as being spoken from now on. Their audio follows through `receive`.
     public func expect(_ lines: [SpokenLine]) {
-        guard let last = lines.last else { return }
+        guard let first = lines.first, let last = lines.last else { return }
         awaited += lines
+        replies.append(first.id...last.id)
         lastID = max(lastID, last.id)
-        markSpeakingStarted()
+        startSpeaking()
     }
 
     public func receive(_ audio: SpeechAudio, for id: Int) {
@@ -183,17 +209,16 @@ public final class SpeechPlayer: NSObject {
             CtrlLogger.shared.error("tts", "Audio arrived for sentence \(id), which nobody announced")
             return
         }
-        let text = awaited.remove(at: index).text
+        let line = awaited.remove(at: index)
         switch audio {
         case .clip(let wav, let rate):
-            audioQueue.append((wav, rate, text))
-            if audioPlayer == nil && !playingIntegrated { playNextQueuedAudio() }
+            ready.append(Sentence(line: line, sound: .clip(wav: wav, rate: rate)))
         case .deviceVoice:
-            speakWithDeviceVoice(text)
+            ready.append(Sentence(line: line, sound: .deviceVoice))
         case .failed(let reason):
-            onSpeechFailed?(text, reason)
-            markSpeakingFinishedIfIdle()
+            onSpeechFailed?(line.text, reason)
         }
+        playNext()
     }
 
     /// The core that announced these sentences is gone. Plays what has arrived and returns the text of the rest.
@@ -202,18 +227,57 @@ public final class SpeechPlayer: NSObject {
     public func coreLeft() -> String {
         let unheard = awaited.map(\.text).joined(separator: " ")
         awaited.removeAll()
+        replies.removeAll()
         lastID = 0
         endedThrough = 0
-        markSpeakingFinishedIfIdle()
+        startedThrough = 0
+        heard = 0
+        cutOffThrough = 0
+        finishIfIdle()
         return unheard
     }
 
     /// Continues with the next sentence when an audio device change cut off the one playing through the mic engine.
     public func integratedPlaybackInterrupted() {
-        guard playingIntegrated else { return }
+        guard isPlayingIntegratedVPIO else { return }
         CtrlLogger.shared.warn("tts", "Audio device changed while speaking; the rest of that sentence was not heard")
-        playingIntegrated = false
-        playNextQueuedAudio()
+        current = nil
+        playNext()
+    }
+
+    // MARK: - Making Way
+
+    /// Goes silent while the microphone is hearing something, without forgetting anything.
+    /// Pass `skipEchoCooldown: true` on active voice barge-in so Live VAD captures the interrupting utterance immediately.
+    public func hold(skipEchoCooldown: Bool = false) {
+        guard !isHeld else { return }
+        isHeld = true
+        let next = (current?.sentence.line ?? ready.first?.line ?? awaited.first)?.id
+        if let next, let reply = replies.first(where: { $0.contains(next) }), startedThrough >= reply.lowerBound {
+            cutOffThrough = reply.upperBound
+        }
+        if let sentence = silence() { ready.insert(sentence, at: 0) }
+        stopSpeaking(skipEchoCooldown: skipEchoCooldown)
+    }
+
+    /// Says what was held, starting over with the sentence that was cut off.
+    public func release() {
+        guard isHeld else { return }
+        isHeld = false
+        cutOffThrough = 0
+        startSpeaking()
+        playNext()
+    }
+
+    /// The user really did interrupt, so the rest of the reply that `hold` cut off is not wanted. Replies they have heard
+    /// nothing of stay.
+    public func dropCutOff() {
+        guard cutOffThrough > 0 else { return }
+        let through = cutOffThrough
+        cutOffThrough = 0
+        awaited.removeAll { $0.id <= through }
+        ready.removeAll { $0.line.id <= through }
+        reportEnded(through: through)
     }
 
     /// Goes silent, and refuses sentences up to `id` even if this is the first it hears of them.
@@ -222,88 +286,78 @@ public final class SpeechPlayer: NSObject {
         stop()
     }
 
-    /// Stops all active and queued speech immediately (barge-in on user speech, PTT, Esc, or new turn).
-    /// Pass `skipEchoCooldown: true` on active voice barge-in so Live VAD captures the interrupting utterance immediately.
-    public func stop(skipEchoCooldown: Bool = false) {
-        generation &+= 1
+    /// Stops all active and queued speech for good.
+    public func stop() {
         awaited.removeAll()
-        audioQueue.removeAll()
-        if playingIntegrated {
-            playingIntegrated = false
-            stopIntegratedPlayback?()
-        }
-        if let player = audioPlayer {
-            player.stop()
-            audioPlayer = nil
-        }
-        utterances.removeAll()
-        if synthesizer.isSpeaking || synthesizer.isPaused {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-        if isSpeaking {
-            lastSpeechEndedUptime = skipEchoCooldown ? 0 : ProcessInfo.processInfo.systemUptime
-            isSpeaking = false
-            onSpeakingStateChanged?(false)
-        } else if skipEchoCooldown {
-            lastSpeechEndedUptime = 0
-        }
-        reportEnded(interrupted: true)
+        ready.removeAll()
+        cutOffThrough = 0
+        silence()
+        stopSpeaking(skipEchoCooldown: false)
+        reportEnded(through: lastID)
     }
 
-    private func reportEnded(interrupted: Bool) {
-        guard endedThrough < lastID else { return }
-        endedThrough = lastID
-        onEnded?(lastID, interrupted)
+    /// Cuts off the sentence being played, and returns it.
+    @discardableResult
+    private func silence() -> Sentence? {
+        guard let (sentence, output) = current else { return nil }
+        current = nil
+        switch output {
+        case .integrated: stopIntegratedPlayback?()
+        case .player(let player): player.stop()
+        case .voice: synthesizer.stopSpeaking(at: .immediate)
+        }
+        return sentence
     }
 
     // MARK: - Playback
 
-    private func playNextQueuedAudio() {
-        guard !audioQueue.isEmpty else {
-            audioPlayer = nil
-            playingIntegrated = false
-            markSpeakingFinishedIfIdle()
-            return
-        }
-        let next = audioQueue.removeFirst()
+    private func playNext() {
+        guard !isHeld, current == nil else { return }
+        while current == nil, !ready.isEmpty { play(ready.removeFirst()) }
+        finishIfIdle()
+    }
 
-        // Prefer VPIO-integrated playback when the mic engine is active so macOS hardware AEC cancels speaker echo.
-        if let playIntegrated = playIntegratedWAV {
-            let expectedGen = generation
-            let started = playIntegrated(next.wav, next.rate) { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, self.generation == expectedGen, self.playingIntegrated else { return }
-                    self.playingIntegrated = false
-                    self.playNextQueuedAudio()
-                }
-            }
-            if started {
-                playingIntegrated = true
-                markSpeakingStarted()
-                return
-            }
-        }
-
-        do {
-            let player = try AVAudioPlayer(data: next.wav)
-            player.delegate = self
-            if abs(next.rate - 1.0) > 0.01 {
-                player.enableRate = true
-                player.rate = next.rate
-            }
-            audioPlayer = player
-            markSpeakingStarted()
-            player.play()
-        } catch {
-            CtrlLogger.shared.error("tts", "AVAudioPlayer failed to decode audio: \(error)")
-            onSpeechFailed?(next.text, "Audio playback failed: \(error.localizedDescription)")
-            playNextQueuedAudio()
+    private func play(_ sentence: Sentence) {
+        startedThrough = sentence.line.id
+        switch sentence.sound {
+        case .clip(let wav, let rate): playClip(wav, rate: rate, of: sentence)
+        case .deviceVoice: speakWithDeviceVoice(sentence)
         }
     }
 
-    private func speakWithDeviceVoice(_ text: String) {
+    private func playClip(_ wav: Data, rate: Float, of sentence: Sentence) {
+        // Prefer VPIO-integrated playback when the mic engine is active so macOS hardware AEC cancels speaker echo.
+        playbacks &+= 1
+        let playback = playbacks
+        let started = playIntegratedWAV?(wav, rate) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbacks == playback, self.isPlayingIntegratedVPIO else { return }
+                self.currentEnded()
+            }
+        }
+        if started == true {
+            current = (sentence, .integrated)
+            return
+        }
+
+        do {
+            let player = try AVAudioPlayer(data: wav)
+            player.delegate = self
+            if abs(rate - 1.0) > 0.01 {
+                player.enableRate = true
+                player.rate = rate
+            }
+            current = (sentence, .player(player))
+            player.play()
+        } catch {
+            CtrlLogger.shared.error("tts", "AVAudioPlayer failed to decode audio: \(error)")
+            onSpeechFailed?(sentence.line.text, "Audio playback failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func speakWithDeviceVoice(_ sentence: Sentence) {
         let wanted = deviceVoice()
-        let utterance = AVSpeechUtterance(string: text)
+        let utterance = AVSpeechUtterance(string: sentence.line.text)
         utterance.voice = wanted.identifier.flatMap(AVSpeechSynthesisVoice.init(identifier:))
             ?? Self.bestInstalledAppleVoice(for: wanted.localeIdentifier)
 
@@ -312,30 +366,58 @@ public final class SpeechPlayer: NSObject {
         utterance.rate = min(max(scaled, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
         utterance.postUtteranceDelay = 0.06
 
-        utterances.insert(ObjectIdentifier(utterance))
-        markSpeakingStarted()
+        current = (sentence, .voice(utterance))
         synthesizer.speak(utterance)
     }
 
-    private func deviceVoiceEnded(_ id: ObjectIdentifier) {
-        guard utterances.remove(id) != nil else { return }
-        markSpeakingFinishedIfIdle()
+    /// The current sentence played to its end.
+    private func currentEnded() {
+        if let current { heard = current.sentence.line.id }
+        current = nil
+        playNext()
+    }
+
+    fileprivate func deviceVoiceEnded(_ id: ObjectIdentifier) {
+        guard case .voice(let utterance) = current?.output, ObjectIdentifier(utterance) == id else { return }
+        currentEnded()
+    }
+
+    fileprivate func playerEnded(_ id: ObjectIdentifier) {
+        guard case .player(let player) = current?.output, ObjectIdentifier(player) == id else { return }
+        currentEnded()
     }
 
     // MARK: - Helpers
 
-    private func markSpeakingStarted() {
-        guard !isSpeaking else { return }
+    private func startSpeaking() {
+        guard !isHeld, !isSpeaking, hasPendingSpeech else { return }
         isSpeaking = true
         onSpeakingStateChanged?(true)
     }
 
-    private func markSpeakingFinishedIfIdle() {
-        guard !hasPendingSpeech, isSpeaking else { return }
-        lastSpeechEndedUptime = ProcessInfo.processInfo.systemUptime
-        isSpeaking = false
-        onSpeakingStateChanged?(false)
-        reportEnded(interrupted: false)
+    private func stopSpeaking(skipEchoCooldown: Bool) {
+        if isSpeaking {
+            lastSpeechEndedUptime = skipEchoCooldown ? 0 : ProcessInfo.processInfo.systemUptime
+            isSpeaking = false
+            onSpeakingStateChanged?(false)
+        } else if skipEchoCooldown {
+            lastSpeechEndedUptime = 0
+        }
+    }
+
+    private func finishIfIdle() {
+        guard !hasPendingSpeech else { return }
+        stopSpeaking(skipEchoCooldown: false)
+        // What could not be played was shown instead.
+        if endedThrough < lastID { heard = lastID }
+        reportEnded(through: lastID)
+    }
+
+    private func reportEnded(through id: Int) {
+        guard endedThrough < id else { return }
+        endedThrough = id
+        replies.removeAll { $0.upperBound <= id }
+        onEnded?(id, heard)
     }
 }
 
@@ -353,11 +435,7 @@ extension SpeechPlayer: AVSpeechSynthesizerDelegate {
 
 extension SpeechPlayer: AVAudioPlayerDelegate {
     nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        let finishedID = ObjectIdentifier(player)
-        Task { @MainActor [weak self] in
-            guard let self, let current = self.audioPlayer, ObjectIdentifier(current) == finishedID else { return }
-            self.audioPlayer = nil
-            self.playNextQueuedAudio()
-        }
+        let id = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in self?.playerEnded(id) }
     }
 }

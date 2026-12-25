@@ -73,7 +73,7 @@ final class ConnectCommand {
         link.onUnconfirmed = { messages in
             for message in messages {
                 switch message {
-                case .submit(let text, _): note("The connection dropped, so this may not have arrived: \(text)")
+                case .submit(let text, _, _): note("The connection dropped, so this may not have arrived: \(text)")
                 default: note("The connection dropped, so the core may not have stopped.")
                 }
             }
@@ -149,7 +149,7 @@ final class ConnectCommand {
         note("Accessibility \(state.hasAccessibility ? "granted" : "missing"), Screen Recording \(state.hasScreenRecording ? "granted" : "missing")")
         if state.isTurnRunning { note("Working.") }
         if !state.queuedPreview.isEmpty { note("Waiting: \(state.queuedPreview)") }
-        for label in state.watchLabels { note("Watching: \(label)") }
+        for watch in state.watches { note("\(watch.isWork ? "Running" : "Watching"): \(watch.label). \(watch.detail())") }
     }
 
     private func show(_ message: HostMessage) {
@@ -166,7 +166,7 @@ final class ConnectCommand {
         case .contextAdded(let text): note("Added to the running task: \(text)")
         case .flash(let flash): note(flash.text)
         case .speechAudio(let id, let audio): save(audio, id: id)
-        case .stopSpeaking(let id): connection.send(.speechEnded(through: id, interrupted: true))
+        case .stopSpeaking(let id): connection.send(.speechEnded(through: id, heard: 0))
         default: break
         }
         fflush(stdout)
@@ -204,7 +204,7 @@ final class ConnectCommand {
     private var expected: Int?
 
     private func heard(_ lines: [SpokenLine]?) {
-        if let last = lines?.last { connection.send(.speechEnded(through: last.id, interrupted: audioFolder == nil)) }
+        if let last = lines?.last { connection.send(.speechEnded(through: last.id, heard: last.id)) }
     }
 
     private func save(_ audio: SpeechAudio, id: Int) {
@@ -221,7 +221,7 @@ final class ConnectCommand {
         case .deviceVoice: note("Sentence \(id) uses the client's own voice.")
         case .failed(let reason): note("No speech for sentence \(id): \(reason)")
         }
-        connection.send(.speechEnded(through: id, interrupted: false))
+        connection.send(.speechEnded(through: id, heard: id))
         if id == expected {
             expected = nil
             finish(true)

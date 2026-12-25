@@ -10,7 +10,10 @@ import Foundation
 ///    short commands (<1.5 s) use `base` (800 ms at default), medium utterances (1.5–4 s) ramp smoothly
 ///    to `1.3× base`, and longer multi-clause dictation (4–10+ s) scales smoothly up to `2.25× base` (capped at 2.2 s).
 ///    `DictationTranscriber`'s `isFinal` acts only as a gentle 15% hint on short utterances (<3 s), never chopping long dictation.
-/// 4. Minimum speech duration guard to reject brief desk bumps / coughs.
+///    Nothing is cut off in the middle, however long it gets. After `longUtteranceSeconds` the closing pause goes back
+///    to `base`, so that a radio, which hardly ever pauses, still comes to an end.
+/// 4. Minimum speech duration guard to reject brief desk bumps / coughs, and a limit on how long a sound may go on
+///    without a single word in it.
 public struct LocalEOSDetector: Sendable {
     public enum Phase: Equatable, Sendable {
         case idle
@@ -22,14 +25,17 @@ public struct LocalEOSDetector: Sendable {
         case speechStarted
         /// Utterance finished cleanly after trailing silence.
         case speechEnded(durationSeconds: Double)
-        /// Brief noise spike below `minSpeechDurationSeconds`; discard without dispatching.
+        /// A brief noise spike below `minSpeechDurationSeconds`, or a sound with no words in it; discard without dispatching.
         case falseTriggerDiscarded
     }
 
     public var sensitivity: Double
     public var silenceTimeoutSeconds: Double
     public var minSpeechDurationSeconds: Double
-    public var maxUtteranceSeconds: Double
+    public var longUtteranceSeconds: Double
+    public var wordlessSeconds: Double
+    /// Since when words are being recognized in this utterance, so that a sound without any can be told from speech.
+    public var recognizingSince: Double?
     public var onsetFramesRequired: Int
     /// Set `true` when macOS Voice Processing IO (AEC) is active on the mic input.
     /// VPIO applies an internal ~6.5× voice-stage gain (~0.06–0.12 RMS for close speech vs
@@ -41,6 +47,7 @@ public struct LocalEOSDetector: Sendable {
     public private(set) var noiseFloorRMS: Double = 0.0012
     private var consecutiveAboveCount = 0
     private var lastTranscriptFinal = false
+    private var heardWord = false
     /// Tracks steady/flat RMS during prolonged `.speaking` so constant fan/AC noise adapts the floor up instead of looping forever (H4).
     private var speakingMinRMS: Double = 1.0
     private var speakingMaxRMS: Double = 0.0
@@ -53,13 +60,15 @@ public struct LocalEOSDetector: Sendable {
         sensitivity: Double = 0.5,
         silenceTimeoutMs: Int = 800,
         minSpeechDurationMs: Int = 120,
-        maxUtteranceSeconds: Double = 45.0,
+        longUtteranceSeconds: Double = 45,
+        wordlessSeconds: Double = 15,
         onsetFramesRequired: Int = 2
     ) {
         self.sensitivity = min(max(sensitivity, 0.1), 1.0)
         self.silenceTimeoutSeconds = Double(max(200, silenceTimeoutMs)) / 1000.0
         self.minSpeechDurationSeconds = Double(max(80, minSpeechDurationMs)) / 1000.0
-        self.maxUtteranceSeconds = max(3.0, maxUtteranceSeconds)
+        self.longUtteranceSeconds = longUtteranceSeconds
+        self.wordlessSeconds = wordlessSeconds
         self.onsetFramesRequired = max(1, onsetFramesRequired)
     }
 
@@ -118,6 +127,8 @@ public struct LocalEOSDetector: Sendable {
     }
 
     public mutating func reset() {
+        heardWord = false
+        recognizingSince = nil
         phase = .idle
         consecutiveAboveCount = 0
         lastTranscriptFinal = false
@@ -132,6 +143,8 @@ public struct LocalEOSDetector: Sendable {
     /// `priorSpeechSeconds` accounts for the onset frames already observed by `BargeInDetector` so short
     /// interrupts like "stop" are never falsely discarded by `minSpeechDurationSeconds`.
     public mutating func forceStartSpeaking(at time: Double, priorSpeechSeconds: Double = 0.12) {
+        heardWord = false
+        recognizingSince = nil
         consecutiveAboveCount = 0
         lastTranscriptFinal = false
         speakingMinRMS = 1.0
@@ -142,9 +155,10 @@ public struct LocalEOSDetector: Sendable {
         phase = .speaking(startedAt: onset, lastVoiceAt: time)
     }
 
-    /// Optional hint from `DictationTranscriber` when it marks the latest segment `isFinal`.
-    public mutating func noteTranscriptUpdate(isFinal: Bool) {
+    /// What `DictationTranscriber` made of the speech so far.
+    public mutating func noteTranscriptUpdate(isFinal: Bool, hasWords: Bool = true) {
         lastTranscriptFinal = isFinal
+        if hasWords { heardWord = true }
     }
 
     /// Feed one audio frame's RMS amplitude (`0.0...1.0`) at monotonic timestamp `time` (seconds).
@@ -158,6 +172,8 @@ public struct LocalEOSDetector: Sendable {
                 if consecutiveAboveCount >= onsetFramesRequired {
                     consecutiveAboveCount = 0
                     lastTranscriptFinal = false
+                    heardWord = false
+                    recognizingSince = nil
                     speakingMinRMS = clampedRMS
                     speakingMaxRMS = clampedRMS
                     speakingFlatSince = time
@@ -206,16 +222,16 @@ public struct LocalEOSDetector: Sendable {
             let utteranceDuration = time - startedAt
             let activeSpeechSpan = max(0, lastVoiceAt - startedAt)
             let silenceDuration = time - lastVoiceAt
-            let effectiveSilenceLimit = adaptiveSilenceTimeout(
-                forActiveSpeechSeconds: activeSpeechSpan,
-                transcriptFinal: lastTranscriptFinal
-            )
+            let silenceLimit = utteranceDuration >= longUtteranceSeconds
+                ? adaptiveSilenceTimeout(forActiveSpeechSeconds: 0)
+                : adaptiveSilenceTimeout(forActiveSpeechSeconds: activeSpeechSpan, transcriptFinal: lastTranscriptFinal)
+            let wordless = !heardWord && recognizingSince.map { time - max($0, startedAt) >= wordlessSeconds } ?? false
 
-            if utteranceDuration >= maxUtteranceSeconds || silenceDuration >= effectiveSilenceLimit {
+            if wordless || silenceDuration >= silenceLimit {
                 phase = .idle
                 lastTranscriptFinal = false
                 speakingFlatSince = nil
-                if activeSpeechSpan < minSpeechDurationSeconds {
+                if wordless || activeSpeechSpan < minSpeechDurationSeconds {
                     return .falseTriggerDiscarded
                 }
                 return .speechEnded(durationSeconds: utteranceDuration)

@@ -187,7 +187,10 @@ public struct StoredWatchRecord: Codable, Equatable, Sendable {
     public var onTrigger: String?
     public var createdInUntrustedThread: Bool
     public var createdAt: Double
-    public var expiresAt: Double
+    /// When a timer goes off, or when a watch gives up. A watch without one waits until it happens.
+    public var expiresAt: Double?
+    /// What the watch needs in order to carry on after a restart, as JSON.
+    public var baseline: String?
 
     public init(
         id: String,
@@ -200,7 +203,8 @@ public struct StoredWatchRecord: Codable, Equatable, Sendable {
         onTrigger: String? = nil,
         createdInUntrustedThread: Bool = false,
         createdAt: Double,
-        expiresAt: Double
+        expiresAt: Double?,
+        baseline: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -213,6 +217,7 @@ public struct StoredWatchRecord: Codable, Equatable, Sendable {
         self.createdInUntrustedThread = createdInUntrustedThread
         self.createdAt = createdAt
         self.expiresAt = expiresAt
+        self.baseline = baseline
     }
 }
 
@@ -265,7 +270,7 @@ public final class CtrlStore: @unchecked Sendable {
 
     // MARK: - Schema
 
-    public static let currentSchemaVersion: Int32 = 3
+    public static let currentSchemaVersion: Int32 = 4
 
     private func migrate() throws {
         // Set C-level busy_timeout immediately before any PRAGMA or DDL.
@@ -368,6 +373,10 @@ public final class CtrlStore: @unchecked Sendable {
                     try migrateV2ToV3()
                     versionInTx = 3
                 }
+                if versionInTx < 4 {
+                    try migrateV3ToV4()
+                    versionInTx = 4
+                }
                 try exec("PRAGMA user_version = \(Self.currentSchemaVersion);")
                 try exec("COMMIT;")
             } catch {
@@ -429,6 +438,28 @@ public final class CtrlStore: @unchecked Sendable {
             created_at REAL NOT NULL,
             expires_at REAL NOT NULL
         );
+        """)
+    }
+
+    private func migrateV3ToV4() throws {
+        try exec("""
+        ALTER TABLE watches RENAME TO _watches_v3;
+        CREATE TABLE watches (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            condition TEXT NOT NULL,
+            label TEXT NOT NULL,
+            target TEXT,
+            pattern TEXT,
+            wakeup TEXT NOT NULL,
+            on_trigger TEXT,
+            created_in_untrusted_thread INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            expires_at REAL,
+            baseline TEXT
+        );
+        INSERT INTO watches SELECT *, NULL FROM _watches_v3;
+        DROP TABLE _watches_v3;
         """)
     }
 
@@ -1067,9 +1098,8 @@ public final class CtrlStore: @unchecked Sendable {
     }
 
     /// Loads clean user/assistant dialogue from a past thread, stripping AX table preambles and
-    /// skipping raw tool-call JSON so the assistant can inspect a specific prior conversation.
-    public func loadSessionTranscript(threadID: String, maxMessages: Int = 20) throws -> [SessionTurnSnippet] {
-        let capped = max(1, maxMessages)
+    /// skipping raw tool-call JSON so the assistant can inspect a specific prior conversation. Oldest first.
+    public func loadSessionTranscript(threadID: String) throws -> [SessionTurnSnippet] {
         lock.lock()
         defer { lock.unlock() }
         let stmt = try prepare("""
@@ -1091,10 +1121,7 @@ public final class CtrlStore: @unchecked Sendable {
                 cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             guard !cleaned.isEmpty, cleaned != "OK" else { continue }
-            snippets.append(SessionTurnSnippet(role: role, text: String(cleaned.prefix(800)), createdAt: ts))
-        }
-        if snippets.count > capped {
-            return Array(snippets.suffix(capped))
+            snippets.append(SessionTurnSnippet(role: role, text: cleaned, createdAt: ts))
         }
         return snippets
     }
@@ -1193,12 +1220,7 @@ public final class CtrlStore: @unchecked Sendable {
     }
 
     private static func extractCleanUserRequest(fromStoredTurn raw: String) -> String {
-        if let range = raw.range(of: "\n\nUser: ", options: .backwards) {
-            return String(raw[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if raw.hasPrefix("User: ") {
-            return String(raw.dropFirst("User: ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        if let words = UserWords.words(inMessage: raw) { return words }
         if raw.hasPrefix("[Screenshot ") || raw.hasPrefix("[Auto-screenshot ") {
             return ""
         }
@@ -1320,8 +1342,8 @@ public final class CtrlStore: @unchecked Sendable {
         let stmt = try prepare("""
         INSERT INTO watches (
             id, kind, condition, label, target, pattern, wakeup, on_trigger,
-            created_in_untrusted_thread, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            created_in_untrusted_thread, created_at, expires_at, baseline
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             kind = excluded.kind,
             condition = excluded.condition,
@@ -1332,7 +1354,8 @@ public final class CtrlStore: @unchecked Sendable {
             on_trigger = excluded.on_trigger,
             created_in_untrusted_thread = excluded.created_in_untrusted_thread,
             created_at = excluded.created_at,
-            expires_at = excluded.expires_at
+            expires_at = excluded.expires_at,
+            baseline = excluded.baseline
         """)
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, 1, record.id)
@@ -1345,7 +1368,12 @@ public final class CtrlStore: @unchecked Sendable {
         bindOptionalText(stmt, 8, record.onTrigger)
         sqlite3_bind_int(stmt, 9, record.createdInUntrustedThread ? 1 : 0)
         sqlite3_bind_double(stmt, 10, record.createdAt)
-        sqlite3_bind_double(stmt, 11, record.expiresAt)
+        if let expiresAt = record.expiresAt {
+            sqlite3_bind_double(stmt, 11, expiresAt)
+        } else {
+            sqlite3_bind_null(stmt, 11)
+        }
+        bindOptionalText(stmt, 12, record.baseline)
         try stepDone(stmt)
     }
 
@@ -1363,7 +1391,7 @@ public final class CtrlStore: @unchecked Sendable {
         defer { lock.unlock() }
         let stmt = try prepare("""
         SELECT id, kind, condition, label, target, pattern, wakeup, on_trigger,
-               created_in_untrusted_thread, created_at, expires_at
+               created_in_untrusted_thread, created_at, expires_at, baseline
         FROM watches ORDER BY created_at ASC
         """)
         defer { sqlite3_finalize(stmt) }
@@ -1380,7 +1408,8 @@ public final class CtrlStore: @unchecked Sendable {
                 onTrigger: optionalText(stmt, 7),
                 createdInUntrustedThread: sqlite3_column_int(stmt, 8) != 0,
                 createdAt: sqlite3_column_double(stmt, 9),
-                expiresAt: sqlite3_column_double(stmt, 10)
+                expiresAt: sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 10),
+                baseline: optionalText(stmt, 11)
             ))
         }
         return out

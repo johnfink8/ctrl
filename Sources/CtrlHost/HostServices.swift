@@ -6,12 +6,10 @@ import CtrlLink
 import CtrlSystem
 import Foundation
 
-/// Watches the keyboard and mouse of the machine being controlled, so the agent gives way to its user.
+/// The keyboard and mouse of the machine being controlled.
 public protocol UserPresence: AnyObject, Sendable {
-    var idleForSeconds: Double { get }
-    /// Asked on the main thread for every input event. Input only counts as taking over while this is true.
-    var agentBusy: @Sendable () -> Bool { get set }
-    var onUserTakeover: (@Sendable () -> Void)? { get set }
+    /// How long ago the user last typed, clicked, dragged or scrolled.
+    var idleSeconds: Double { get }
 }
 
 /// What the core needs from the machine it runs on.
@@ -33,9 +31,11 @@ public struct HostServices {
     public var openFile: (URL) -> Void
     public var saveSettings: (HostSettings) throws -> Void
     public var now: () -> Date
-    /// How often a waiting watch follow-up checks whether the user is idle.
+    /// How often a waiting watch follow-up checks whether ctrl is free.
     public var followUpPollSeconds: Double
     public var idleCompactionSeconds: Double
+    /// How long a tool may take before it carries on in the background.
+    public var toolWaitSeconds: Double
 
     public init(
         openStore: @escaping () throws -> CtrlStore,
@@ -56,7 +56,8 @@ public struct HostServices {
         saveSettings: @escaping (HostSettings) throws -> Void,
         now: @escaping () -> Date = { Date() },
         followUpPollSeconds: Double = 0.5,
-        idleCompactionSeconds: Double = 180
+        idleCompactionSeconds: Double = 180,
+        toolWaitSeconds: Double = 1
     ) {
         self.openStore = openStore
         self.skillStore = skillStore
@@ -77,6 +78,7 @@ public struct HostServices {
         self.now = now
         self.followUpPollSeconds = followUpPollSeconds
         self.idleCompactionSeconds = idleCompactionSeconds
+        self.toolWaitSeconds = toolWaitSeconds
     }
 
     /// The real thing: this Mac's apps, files and user.

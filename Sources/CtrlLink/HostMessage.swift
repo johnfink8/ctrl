@@ -68,7 +68,7 @@ public struct HostState: Codable, Equatable, Sendable {
     public var isTurnRunning = false
     /// Requests waiting behind the running task, as one line. Empty when there are none.
     public var queuedPreview = ""
-    public var watchLabels: [String] = []
+    public var watches: [WatchInfo] = []
     public var voiceStatus: String?
     public var hasAccessibility = false
     public var hasScreenRecording = false
@@ -121,10 +121,6 @@ public enum Cancellation: String, Codable, Equatable, Sendable {
     case stopped
     case listeningPaused
     case listeningStopped
-    /// The user took over during a watch follow-up, which runs again once they are idle.
-    case watchPostponed
-    /// The user took over too often, so the follow-up was given up. A `notice` says so.
-    case watchDropped
 }
 
 /// Something the core has to say without being asked.

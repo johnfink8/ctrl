@@ -188,7 +188,7 @@ struct CtrlCLI {
             profileText: sessionProfile,
             ttsEnabled: config.ttsEnabled
         ).systemMessage
-        let opts = ChatRequestOptions(model: modelID, enableThinking: thinking, maxTokens: 64, timeoutSeconds: 20)
+        let opts = ChatRequestOptions(model: modelID, enableThinking: thinking, maxTokens: 64)
 
         print("\n=== Live Prefix KV-Cache Probe (model=\(modelID), enable_thinking=\(thinking)) ===")
         let turn1Messages: [ChatMessage] = [sysMsg, .userText(ThreadSession.warmupPrompt(ttsEnabled: config.ttsEnabled))]
@@ -339,7 +339,7 @@ struct CtrlCLI {
         let skillStore = SkillStore()
         // Finding #9: Leave `watch` out of one-shot `ctrl ask --live` since the CLI exits after one turn
         // with no background event loop; keep it in `--dry-run` so developers can still smoke-test prompts.
-        let cliTools = live ? ToolRegistry.tier1Tools.filter { $0.name != "watch" } : ToolRegistry.tier1Tools
+        let cliTools = live ? ToolRegistry.tier1Tools.filter { $0.name != "watch" && $0.name != "background" } : ToolRegistry.tier1Tools
         let coordinator = try TurnCoordinator(
             inference: client,
             environment: env,
@@ -354,11 +354,8 @@ struct CtrlCLI {
         // Wire Esc Esc killswitch in live mode (listen-only tap when Accessibility/Input Monitoring granted).
         let inputTap = UserInputTap()
         if live {
-            inputTap.agentBusy = { true }
-            inputTap.onDecision = { decision, _ in
-                if decision == .killAll {
-                    Task { await coordinator.cancelCurrentTurn(reason: "Esc Esc kill switch") }
-                }
+            inputTap.onKillSwitch = {
+                Task { await coordinator.cancelCurrentTurn(reason: "Esc Esc kill switch") }
             }
             _ = inputTap.start()
         }

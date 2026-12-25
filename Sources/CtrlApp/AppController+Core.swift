@@ -62,7 +62,7 @@ extension AppController {
     private func recover(_ messages: [ClientMessage]) {
         var requests: [String] = []
         for message in messages {
-            if case .submit(let text, _) = message { requests.append(text) } else { oweStop(message) }
+            if case .submit(let text, _, _) = message { requests.append(text) } else { oweStop(message) }
         }
         if !requests.isEmpty {
             showInPanel(prompt: "The connection dropped, so this may not have arrived", requests.joined(separator: "\n\n"))
@@ -90,9 +90,6 @@ extension AppController {
         remoteCore = nil
         connection.dropped()
         connection = HostConnection { _ in false }
-        // Only a core on this Mac gives way to its keyboard and mouse.
-        inputMonitor.agentBusy = { false }
-        inputMonitor.onUserTakeover = nil
         stopOwed = nil
     }
 

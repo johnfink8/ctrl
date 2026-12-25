@@ -42,6 +42,8 @@ public struct WatchRequest: Codable, Equatable, Sendable {
     public var condition: WatchCondition?
     public var pattern: String?
     public var delaySeconds: Int?
+    /// The moment a timer goes off, instead of `delaySeconds`.
+    public var at: Date?
     public var timeoutSeconds: Int?
     public var idleSeconds: Int?
     public var wakeup: WatchWakeup
@@ -56,6 +58,7 @@ public struct WatchRequest: Codable, Equatable, Sendable {
         condition: WatchCondition? = nil,
         pattern: String? = nil,
         delaySeconds: Int? = nil,
+        at: Date? = nil,
         timeoutSeconds: Int? = nil,
         idleSeconds: Int? = nil,
         wakeup: WatchWakeup = .notify,
@@ -68,6 +71,7 @@ public struct WatchRequest: Codable, Equatable, Sendable {
         self.condition = condition
         self.pattern = pattern
         self.delaySeconds = delaySeconds
+        self.at = at
         self.timeoutSeconds = timeoutSeconds
         self.idleSeconds = idleSeconds
         self.wakeup = wakeup
@@ -88,7 +92,8 @@ public struct WatchSummary: Codable, Equatable, Sendable {
     public var createdInUntrustedThread: Bool
     public var warning: String?
     public var createdAt: Double
-    public var expiresAt: Double
+    /// When a timer goes off, or when a watch gives up. A watch without one waits until it happens.
+    public var expiresAt: Double?
 
     public init(
         id: String,
@@ -102,7 +107,7 @@ public struct WatchSummary: Codable, Equatable, Sendable {
         createdInUntrustedThread: Bool = false,
         warning: String? = nil,
         createdAt: Double = Date().timeIntervalSince1970,
-        expiresAt: Double = Date().timeIntervalSince1970 + 1800
+        expiresAt: Double? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -118,7 +123,7 @@ public struct WatchSummary: Codable, Equatable, Sendable {
         self.expiresAt = expiresAt
     }
 
-    public func toStoredRecord() -> StoredWatchRecord {
+    func toStoredRecord(_ baseline: WatchBaseline) throws -> StoredWatchRecord {
         StoredWatchRecord(
             id: id,
             kind: kind.rawValue,
@@ -130,7 +135,8 @@ public struct WatchSummary: Codable, Equatable, Sendable {
             onTrigger: onTrigger,
             createdInUntrustedThread: createdInUntrustedThread,
             createdAt: createdAt,
-            expiresAt: expiresAt
+            expiresAt: expiresAt,
+            baseline: String(decoding: try JSONEncoder().encode(baseline), as: UTF8.self)
         )
     }
 
@@ -152,6 +158,26 @@ public struct WatchSummary: Codable, Equatable, Sendable {
             createdAt: r.createdAt,
             expiresAt: r.expiresAt
         )
+    }
+}
+
+/// How things stood when a watch was set: what it compares with, also after a restart.
+struct WatchBaseline: Codable, Equatable, Sendable {
+    var file: FileState?
+    /// The names in a folder watched for new files.
+    var entries: [String]?
+    var pid: Int32?
+    var processName: String?
+    /// The app as the agent named it.
+    var app: String?
+    var idleSeconds: Int?
+    var windowTitles: [String]?
+    /// Whether the text a watch waits to see disappear has been there.
+    var sawPattern: Bool?
+
+    struct FileState: Codable, Equatable, Sendable {
+        var size: UInt64
+        var modified: Double
     }
 }
 
@@ -186,24 +212,13 @@ public struct WatchEvent: Equatable, Sendable {
 }
 
 public struct WatchRestoreReport: Equatable, Sendable {
-    public var restoredTimers: [WatchSummary]
-    public var overdueTimerEvents: [WatchEvent]
-    public var droppedNonTimers: [WatchSummary]
-
-    public init(
-        restoredTimers: [WatchSummary] = [],
-        overdueTimerEvents: [WatchEvent] = [],
-        droppedNonTimers: [WatchSummary] = []
-    ) {
-        self.restoredTimers = restoredTimers
-        self.overdueTimerEvents = overdueTimerEvents
-        self.droppedNonTimers = droppedNonTimers
-    }
+    public var restored: [WatchSummary] = []
+    /// What came true, or could no longer be waited for, while ctrl was closed.
+    public var events: [WatchEvent] = []
 }
 
 public enum WatchError: Error, CustomStringConvertible, Equatable, Sendable {
     case invalidArguments(String)
-    case limitReached(max: Int)
     case notFound(String)
     case excludedApp(String)
     case targetNotFound(String)
@@ -211,7 +226,6 @@ public enum WatchError: Error, CustomStringConvertible, Equatable, Sendable {
     public var description: String {
         switch self {
         case .invalidArguments(let msg): return "Invalid watch arguments: \(msg)"
-        case .limitReached(let max): return "Maximum active watches (\(max)) reached. Cancel an existing watch first."
         case .notFound(let id): return "No active watch with id '\(id)'."
         case .excludedApp(let app): return "Refused watch targeting Excluded App '\(app)'."
         case .targetNotFound(let msg): return msg
@@ -222,18 +236,14 @@ public enum WatchError: Error, CustomStringConvertible, Equatable, Sendable {
 /// Pure-Swift, event-driven background monitoring subsystem (zero LLM tokens while waiting).
 ///
 /// Supports:
-/// - `timer`: wall-clock countdown persisted across restarts in SQLite
+/// - `timer`: goes off at a moment on the wall clock
 /// - `file`: kernel `DispatchSourceFileSystemObject` + rename-safe quiescing stat/stream fallback (`exists`, `changed`, `new_file`, `contains`)
 /// - `process`: kernel kqueue `DispatchSourceProcess` `.exit` event (`exits`) with unambiguous exact/substring matching
 /// - `window`: lightweight deterministic AX / CGWindowList check (`title_contains`, `title_changes`, `ax_contains`, `ax_disappears`, `ax_idle`)
+///
+/// Every watch is saved in SQLite and carries on after a restart.
 public actor WatchManager {
-    public static let maxActiveWatches = 16
-    public static let defaultTimeoutSeconds = 1800
-    public static let minTimeoutSeconds = 5
-    public static let maxTimeoutSeconds = 86_400
     public static let defaultIdleSeconds = 6
-    public static let minIdleSeconds = 2
-    public static let maxIdleSeconds = 120
 
     private struct ActiveWatch {
         let summary: WatchSummary
@@ -249,6 +259,8 @@ public actor WatchManager {
         public var axTableHash: String?
         /// Finding #5: Distinguishes an actual Accessibility capture from an unreadable/permission-denied AX read.
         public var axAvailable: Bool
+        /// Whether `axText` is all there is, as opposed to what the app gave in the time and rows allowed.
+        public var complete: Bool
 
         public init(
             appName: String,
@@ -256,7 +268,8 @@ public actor WatchManager {
             windowTitles: [String],
             axText: String,
             axTableHash: String? = nil,
-            axAvailable: Bool = true
+            axAvailable: Bool = true,
+            complete: Bool = true
         ) {
             self.appName = appName
             self.bundleID = bundleID
@@ -264,6 +277,7 @@ public actor WatchManager {
             self.axText = axText
             self.axTableHash = axTableHash
             self.axAvailable = axAvailable
+            self.complete = complete
         }
     }
 
@@ -299,8 +313,7 @@ public actor WatchManager {
         active.values.map(\.summary).sorted { $0.createdAt < $1.createdAt }
     }
 
-    /// Strictly validates watch arguments, numeric bounds (no silent clamping — Finding #9),
-    /// and Excluded Apps without starting any OS resources.
+    /// Validates watch arguments and Excluded Apps without starting any OS resources.
     public static func validateSchema(
         _ req: WatchRequest,
         excludedBundleIDs: [String] = [],
@@ -313,15 +326,11 @@ public actor WatchManager {
         if req.wakeup == .agent, (req.onTrigger?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
             throw WatchError.invalidArguments("wakeup=\"agent\" requires a non-empty on_trigger instruction.")
         }
-        if let timeout = req.timeoutSeconds {
-            guard (Self.minTimeoutSeconds...Self.maxTimeoutSeconds).contains(timeout) else {
-                throw WatchError.invalidArguments("timeout_seconds must be in \(Self.minTimeoutSeconds)...\(Self.maxTimeoutSeconds) (got \(timeout)).")
-            }
+        if let timeout = req.timeoutSeconds, timeout < 1 {
+            throw WatchError.invalidArguments("timeout_seconds must be at least 1 (got \(timeout)). Leave it out to wait for as long as it takes.")
         }
-        if let idle = req.idleSeconds {
-            guard (Self.minIdleSeconds...Self.maxIdleSeconds).contains(idle) else {
-                throw WatchError.invalidArguments("idle_seconds must be in \(Self.minIdleSeconds)...\(Self.maxIdleSeconds) (got \(idle)).")
-            }
+        if let idle = req.idleSeconds, idle < 1 {
+            throw WatchError.invalidArguments("idle_seconds must be at least 1 (got \(idle)).")
         }
 
         switch req.kind {
@@ -329,8 +338,15 @@ public actor WatchManager {
             if let cond = req.condition, cond != .elapsed {
                 throw WatchError.invalidArguments("timer watch condition must be elapsed (or omitted).")
             }
-            guard let delay = req.delaySeconds, delay >= 1, delay <= Self.maxTimeoutSeconds else {
-                throw WatchError.invalidArguments("timer watch requires delay_seconds in 1...\(Self.maxTimeoutSeconds).")
+            switch (req.delaySeconds, req.at) {
+            case (let delay?, nil):
+                guard delay >= 1 else { throw WatchError.invalidArguments("delay_seconds must be at least 1 (got \(delay)).") }
+            case (nil, let at?):
+                guard at > Date() else {
+                    throw WatchError.invalidArguments("\(WatchTime.text(at)) has passed; it is now \(WatchTime.text(Date())).")
+                }
+            default:
+                throw WatchError.invalidArguments("a timer needs either delay_seconds or at.")
             }
             return .elapsed
 
@@ -386,261 +402,225 @@ public actor WatchManager {
         excludedBundleIDs: [String] = [],
         resolvedTargetBundleID: String? = nil
     ) throws -> WatchSummary {
-        guard active.count < Self.maxActiveWatches else {
-            throw WatchError.limitReached(max: Self.maxActiveWatches)
-        }
         let condition = try Self.validateSchema(
             req,
             excludedBundleIDs: excludedBundleIDs,
             resolvedTargetBundleID: resolvedTargetBundleID
         )
-        let label = req.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let id = "w_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
+        func trimmed(_ text: String?) -> String? {
+            let text = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text?.isEmpty == false ? text : nil
+        }
         let now = Date().timeIntervalSince1970
+        var summary = WatchSummary(
+            id: "w_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased(),
+            kind: req.kind,
+            condition: condition,
+            label: trimmed(req.label) ?? "",
+            pattern: req.kind == .file || req.kind == .window ? trimmed(req.pattern) : nil,
+            wakeup: req.wakeup,
+            onTrigger: trimmed(req.onTrigger),
+            createdInUntrustedThread: req.createdInUntrustedThread,
+            createdAt: now,
+            expiresAt: req.timeoutSeconds.map { now + Double($0) }
+        )
+        let target = trimmed(req.target) ?? ""
+        var baseline = WatchBaseline()
 
         switch req.kind {
         case .timer:
-            let delay = req.delaySeconds!
-            let summary = WatchSummary(
-                id: id,
-                kind: .timer,
-                condition: condition,
-                label: label,
-                target: nil,
-                pattern: nil,
-                wakeup: req.wakeup,
-                onTrigger: req.onTrigger?.trimmingCharacters(in: .whitespacesAndNewlines),
-                createdInUntrustedThread: req.createdInUntrustedThread,
-                createdAt: now,
-                expiresAt: now + Double(delay)
-            )
-            startTimerWatch(summary: summary, delaySeconds: delay)
-            persistWatchSafe(summary)
-            return summary
+            summary.expiresAt = req.at?.timeIntervalSince1970 ?? now + Double(req.delaySeconds!)
 
         case .file:
-            let rawTarget = req.target!.trimmingCharacters(in: .whitespacesAndNewlines)
-            let expandedPath = URL(fileURLWithPath: (rawTarget as NSString).expandingTildeInPath).standardizedFileURL.path
-            let pattern = req.pattern?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let path = URL(fileURLWithPath: (target as NSString).expandingTildeInPath).standardizedFileURL.path
+            summary.target = path
             let fm = FileManager.default
             var isDir: ObjCBool = false
-            let existsAtStart = fm.fileExists(atPath: expandedPath, isDirectory: &isDir)
-
-            // Finding #6 & #9: Fail loudly on already-existing `exists`, missing `changed`, and unreadable directories!
-            if condition == .exists && existsAtStart {
-                throw WatchError.invalidArguments("File '\(expandedPath)' already exists; use condition=\"changed\" to watch for modifications.")
+            let exists = fm.fileExists(atPath: path, isDirectory: &isDir)
+            if condition == .exists && exists {
+                throw WatchError.invalidArguments("File '\(path)' already exists; use condition=\"changed\" to watch for modifications.")
             }
-            if condition == .changed && !existsAtStart {
-                throw WatchError.targetNotFound("File '\(expandedPath)' does not exist for changed watch (use condition=\"exists\" for files not yet created).")
+            if condition == .changed && !exists {
+                throw WatchError.targetNotFound("File '\(path)' does not exist for changed watch (use condition=\"exists\" for files not yet created).")
             }
-            var baselineEntries = Set<String>()
             if condition == .newFile {
-                guard existsAtStart && isDir.boolValue else {
-                    throw WatchError.targetNotFound("Directory '\(expandedPath)' does not exist for new_file watch.")
+                guard exists && isDir.boolValue else {
+                    throw WatchError.targetNotFound("Directory '\(path)' does not exist for new_file watch.")
                 }
                 do {
-                    baselineEntries = Set(try fm.contentsOfDirectory(atPath: expandedPath))
+                    baseline.entries = try fm.contentsOfDirectory(atPath: path)
                 } catch {
-                    throw WatchError.targetNotFound("Directory '\(expandedPath)' cannot be listed: \(error.localizedDescription)")
+                    throw WatchError.targetNotFound("Directory '\(path)' cannot be listed: \(error.localizedDescription)")
                 }
             }
-
-            let timeout = req.timeoutSeconds ?? Self.defaultTimeoutSeconds
-            let summary = WatchSummary(
-                id: id,
-                kind: .file,
-                condition: condition,
-                label: label,
-                target: expandedPath,
-                pattern: (pattern?.isEmpty == false) ? pattern : nil,
-                wakeup: req.wakeup,
-                onTrigger: req.onTrigger?.trimmingCharacters(in: .whitespacesAndNewlines),
-                createdInUntrustedThread: req.createdInUntrustedThread,
-                createdAt: now,
-                expiresAt: now + Double(timeout)
-            )
-            let baselineStat = Self.fileStat(atPath: expandedPath)
-            let pollNanos = filePollIntervalNanos
-            let settleNanos = fileSettleIntervalNanos
-
-            let fsSourceBox = DispatchSourceBox()
-            let watchFDPath = existsAtStart ? expandedPath : URL(fileURLWithPath: expandedPath).deletingLastPathComponent().path
-            let fd = Darwin.open(watchFDPath, O_EVTONLY)
-            let signalStream = AsyncStream<Void>.makeStream()
-            if fd >= 0 {
-                let src = DispatchSource.makeFileSystemObjectSource(
-                    fileDescriptor: fd,
-                    eventMask: [.write, .rename, .extend, .attrib, .delete, .link],
-                    queue: DispatchQueue.global(qos: .utility)
-                )
-                src.setEventHandler {
-                    signalStream.continuation.yield(())
-                }
-                src.setCancelHandler {
-                    Darwin.close(fd)
-                }
-                fsSourceBox.store(src)
-                src.resume()
-            }
-
-            let task = Task { [weak self] in
-                if let ev = await Self.runFileWatchLoop(
-                    summary: summary,
-                    path: expandedPath,
-                    condition: condition,
-                    pattern: pattern,
-                    baselineStat: baselineStat,
-                    baselineEntries: baselineEntries,
-                    timeoutSeconds: timeout,
-                    pollNanos: pollNanos,
-                    settleNanos: settleNanos,
-                    fsEvents: signalStream.stream
-                ) {
-                    await self?.emitAndFinish(id: id, event: ev)
-                }
-            }
-            active[id] = ActiveWatch(summary: summary, task: task, cleanup: {
-                signalStream.continuation.finish()
-                fsSourceBox.cancel()
-            })
-            persistWatchSafe(summary)
-            return summary
+            baseline.file = Self.fileState(atPath: path)
 
         case .process:
-            let rawTarget = req.target!.trimmingCharacters(in: .whitespacesAndNewlines)
-            let matched = try Self.resolveProcessTarget(rawTarget)
-            let pid = matched.pid
-            let timeout = req.timeoutSeconds ?? Self.defaultTimeoutSeconds
-            let summary = WatchSummary(
-                id: id,
-                kind: .process,
-                condition: .exits,
-                label: label,
-                target: "\(matched.name) (pid \(pid))",
-                pattern: nil,
-                wakeup: req.wakeup,
-                onTrigger: req.onTrigger?.trimmingCharacters(in: .whitespacesAndNewlines),
-                createdInUntrustedThread: req.createdInUntrustedThread,
-                createdAt: now,
-                expiresAt: now + Double(timeout)
-            )
-
-            let procSourceBox = DispatchSourceBox()
-            let exitStream = AsyncStream<Void>.makeStream()
-            let src = DispatchSource.makeProcessSource(
-                identifier: pid,
-                eventMask: .exit,
-                queue: DispatchQueue.global(qos: .utility)
-            )
-            src.setEventHandler {
-                exitStream.continuation.yield(())
-                exitStream.continuation.finish()
-            }
-            procSourceBox.store(src)
-            src.resume()
-
-            let task = Task { [weak self] in
-                if let ev = await Self.runProcessWatchLoop(
-                    summary: summary,
-                    pid: pid,
-                    timeoutSeconds: timeout,
-                    exitStream: exitStream.stream
-                ) {
-                    await self?.emitAndFinish(id: id, event: ev)
-                }
-            }
-            active[id] = ActiveWatch(summary: summary, task: task, cleanup: {
-                exitStream.continuation.finish()
-                procSourceBox.cancel()
-            })
-            persistWatchSafe(summary)
-            return summary
+            let match = try Self.resolveProcessTarget(target)
+            summary.target = "\(match.name) (pid \(match.pid))"
+            baseline.pid = match.pid
+            baseline.processName = match.name
 
         case .window:
-            let rawTarget = req.target!.trimmingCharacters(in: .whitespacesAndNewlines)
-            let pattern = req.pattern?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let probeFn = windowProbe ?? Self.defaultWindowProbe
-
-            // Finding #9: Reject watches on apps that aren't running instead of hanging 30 minutes.
-            guard let initial = probeFn(rawTarget, excludedBundleIDs) else {
-                throw WatchError.targetNotFound("App '\(rawTarget)' is not currently running.")
+            guard let initial = (windowProbe ?? Self.defaultWindowProbe)(target, excludedBundleIDs) else {
+                throw WatchError.targetNotFound("App '\(target)' is not currently running.")
             }
             if SafetyGate.isExcluded(bundleID: initial.bundleID, appName: initial.appName, excludedBundleIDs: excludedBundleIDs) {
                 throw WatchError.excludedApp(initial.appName)
             }
-            // Finding #5: Fail loudly if AX condition requested when Accessibility UI isn't readable.
-            let needsAX = [.axContains, .axDisappears, .axIdle].contains(condition)
-            if needsAX && !initial.axAvailable {
+            if [.axContains, .axDisappears, .axIdle].contains(condition) && !initial.axAvailable {
                 throw WatchError.invalidArguments("Cannot read Accessibility UI for '\(initial.appName)' (grant Accessibility permission or use title_contains/title_changes).")
             }
-            var warning: String? = nil
-            if condition == .axDisappears, let pat = pattern,
-               !initial.axText.localizedCaseInsensitiveContains(pat) {
-                warning = "'\(pat)' is not currently visible in \(initial.appName); this watch will wait until '\(pat)' appears and then disappears."
-            }
-
-            let timeout = req.timeoutSeconds ?? Self.defaultTimeoutSeconds
-            let idleSec = req.idleSeconds ?? Self.defaultIdleSeconds
-            let summary = WatchSummary(
-                id: id,
-                kind: .window,
-                condition: condition,
-                label: label,
-                target: initial.appName,
-                pattern: (pattern?.isEmpty == false) ? pattern : nil,
-                wakeup: req.wakeup,
-                onTrigger: req.onTrigger?.trimmingCharacters(in: .whitespacesAndNewlines),
-                createdInUntrustedThread: req.createdInUntrustedThread,
-                warning: warning,
-                createdAt: now,
-                expiresAt: now + Double(timeout)
-            )
-            let pollNanos = windowPollIntervalNanos
-
-            let task = Task { [weak self] in
-                if let ev = await Self.runWindowWatchLoop(
-                    summary: summary,
-                    appTarget: rawTarget,
-                    initial: initial,
-                    condition: condition,
-                    pattern: pattern,
-                    idleSeconds: idleSec,
-                    timeoutSeconds: timeout,
-                    pollNanos: pollNanos,
-                    excludedBundleIDs: excludedBundleIDs,
-                    probe: probeFn
-                ) {
-                    await self?.emitAndFinish(id: id, event: ev)
+            summary.target = initial.appName
+            baseline.app = target
+            baseline.windowTitles = initial.windowTitles
+            baseline.idleSeconds = req.idleSeconds ?? Self.defaultIdleSeconds
+            if condition == .axDisappears, let pattern = summary.pattern {
+                let seen = initial.axText.localizedCaseInsensitiveContains(pattern)
+                baseline.sawPattern = seen
+                if !seen {
+                    summary.warning = "'\(pattern)' is not currently visible in \(initial.appName); this watch will wait until '\(pattern)' appears and then disappears."
                 }
             }
-            active[id] = ActiveWatch(summary: summary, task: task, cleanup: {})
-            persistWatchSafe(summary)
-            return summary
+        }
+
+        start(summary, baseline, excludedBundleIDs: excludedBundleIDs)
+        persistWatchSafe(summary, baseline)
+        return summary
+    }
+
+    private func start(_ summary: WatchSummary, _ baseline: WatchBaseline, excludedBundleIDs: [String]) {
+        switch summary.kind {
+        case .timer: startTimer(summary)
+        case .file: startFileWatch(summary, baseline)
+        case .process: startProcessWatch(summary, pid: baseline.pid ?? 0)
+        case .window: startWindowWatch(summary, baseline, excludedBundleIDs: excludedBundleIDs)
         }
     }
 
-    private func startTimerWatch(summary: WatchSummary, delaySeconds: Int) {
-        let id = summary.id
-        let label = summary.label
+    private static func deadline(of summary: WatchSummary) -> Date {
+        summary.expiresAt.map { Date(timeIntervalSince1970: $0) } ?? .distantFuture
+    }
+
+    private static func timedOut(_ summary: WatchSummary) -> WatchEvent {
+        let waited = Int(((summary.expiresAt ?? summary.createdAt) - summary.createdAt).rounded())
+        return WatchEvent(
+            watch: summary, kind: .timedOut,
+            detail: "Gave up waiting after \(formatDuration(waited)): \(summary.label)."
+        )
+    }
+
+    /// Waits by the wall clock, checking it now and then, so that a paused machine or a corrected clock does not make
+    /// it late.
+    private static func sleep(until date: Date) async throws {
+        while case let left = date.timeIntervalSinceNow, left > 0 {
+            try await Task.sleep(for: .seconds(min(left, 30)))
+        }
+    }
+
+    private func startTimer(_ summary: WatchSummary) {
+        let due = Self.deadline(of: summary)
         let task = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(max(1, delaySeconds)) * 1_000_000_000)
-            guard !Task.isCancelled else { return }
+            do { try await Self.sleep(until: due) } catch { return }
+            let length = Int((due.timeIntervalSince1970 - summary.createdAt).rounded())
             await self?.emitAndFinish(
-                id: id,
+                id: summary.id,
                 event: WatchEvent(
-                    watch: summary,
-                    kind: .triggered,
-                    detail: "Timer finished: \(label) (\(Self.formatDuration(delaySeconds))).",
-                    carriesUntrustedContent: summary.createdInUntrustedThread
+                    watch: summary, kind: .triggered,
+                    detail: "Timer finished: \(summary.label) (\(Self.formatDuration(length)))."
                 )
             )
         }
-        active[id] = ActiveWatch(summary: summary, task: task, cleanup: {})
+        active[summary.id] = ActiveWatch(summary: summary, task: task, cleanup: {})
     }
 
-    /// Finding #10: Restores persisted timers from SQLite on launch, returns overdue timers as immediate
-    /// events, and reports non-timer watches that were dropped by quit/restart/crash.
-    public func restorePersistedWatches(now: Double = Date().timeIntervalSince1970) -> WatchRestoreReport {
+    private func startFileWatch(_ summary: WatchSummary, _ baseline: WatchBaseline) {
+        let path = summary.target ?? ""
+        let poll = filePollIntervalNanos
+        let settle = fileSettleIntervalNanos
+        let (signals, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        wake.yield()
+
+        let source = DispatchSourceBox()
+        let exists = FileManager.default.fileExists(atPath: path)
+        let fd = Darwin.open(exists ? path : (path as NSString).deletingLastPathComponent, O_EVTONLY)
+        if fd >= 0 {
+            let events = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .extend, .attrib, .delete, .link],
+                queue: DispatchQueue.global(qos: .utility)
+            )
+            events.setEventHandler { wake.yield() }
+            events.setCancelHandler { Darwin.close(fd) }
+            source.store(events)
+            events.resume()
+        }
+        let ticker = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: poll)
+                wake.yield()
+            }
+        }
+        let task = Task { [weak self] in
+            if let event = await Self.watchFile(summary, path: path, baseline: baseline, settleNanos: settle, signals: signals) {
+                await self?.emitAndFinish(id: summary.id, event: event)
+            }
+        }
+        active[summary.id] = ActiveWatch(summary: summary, task: task, cleanup: {
+            ticker.cancel()
+            wake.finish()
+            source.cancel()
+        })
+    }
+
+    private func startProcessWatch(_ summary: WatchSummary, pid: pid_t) {
+        let source = DispatchSourceBox()
+        let (exits, exited) = AsyncStream<Void>.makeStream()
+        let events = DispatchSource.makeProcessSource(
+            identifier: pid, eventMask: .exit, queue: DispatchQueue.global(qos: .utility)
+        )
+        events.setEventHandler {
+            exited.yield()
+            exited.finish()
+        }
+        source.store(events)
+        events.resume()
+        // It may have ended before the source was there to see it.
+        if Darwin.kill(pid, 0) != 0 && errno == ESRCH {
+            exited.yield()
+            exited.finish()
+        }
+
+        let task = Task { [weak self] in
+            if let event = await Self.watchProcess(summary, pid: pid, exits: exits) {
+                await self?.emitAndFinish(id: summary.id, event: event)
+            }
+        }
+        active[summary.id] = ActiveWatch(summary: summary, task: task, cleanup: {
+            exited.finish()
+            source.cancel()
+        })
+    }
+
+    private func startWindowWatch(_ summary: WatchSummary, _ baseline: WatchBaseline, excludedBundleIDs: [String]) {
+        let poll = windowPollIntervalNanos
+        let probe = windowProbe ?? Self.defaultWindowProbe
+        let task = Task { [weak self] in
+            let event = await Self.watchWindow(
+                summary, baseline: baseline, pollNanos: poll, excludedBundleIDs: excludedBundleIDs, probe: probe,
+                onPatternSeen: { [weak self] in
+                    var baseline = baseline
+                    baseline.sawPattern = true
+                    await self?.saveIfActive(summary, baseline)
+                }
+            )
+            if let event { await self?.emitAndFinish(id: summary.id, event: event) }
+        }
+        active[summary.id] = ActiveWatch(summary: summary, task: task, cleanup: {})
+    }
+
+    /// Carries on with the watches that were active when ctrl last stopped, and reports what happened in between.
+    public func restorePersistedWatches(excludedBundleIDs: [String] = []) -> WatchRestoreReport {
         guard let store else { return WatchRestoreReport() }
         let rows: [StoredWatchRecord]
         do {
@@ -652,31 +632,52 @@ public actor WatchManager {
         var report = WatchRestoreReport()
         for row in rows {
             guard let summary = WatchSummary.fromStoredRecord(row) else {
-                try? store.deleteWatch(id: row.id)
+                CtrlLogger.shared.error("watch", "Dropped saved watch \(row.id) (\(row.label)): unknown kind \(row.kind)/\(row.condition)/\(row.wakeup)")
+                deletePersistedWatchSafe(id: row.id)
                 continue
             }
-            if summary.kind == .timer {
-                let remaining = summary.expiresAt - now
-                if remaining <= 0 {
-                    try? store.deleteWatch(id: summary.id)
-                    let ev = WatchEvent(
-                        watch: summary,
-                        kind: .triggered,
-                        detail: "Timer finished while ctrl was closed: \(summary.label).",
-                        carriesUntrustedContent: summary.createdInUntrustedThread
-                    )
-                    report.overdueTimerEvents.append(ev)
-                } else if active.count < Self.maxActiveWatches {
-                    let secs = max(1, Int(ceil(remaining)))
-                    startTimerWatch(summary: summary, delaySeconds: secs)
-                    report.restoredTimers.append(summary)
-                }
+            let baseline = Self.baseline(of: row)
+            if let event = Self.event(whileClosed: summary, baseline) {
+                deletePersistedWatchSafe(id: summary.id)
+                report.events.append(event)
             } else {
-                try? store.deleteWatch(id: summary.id)
-                report.droppedNonTimers.append(summary)
+                start(summary, baseline ?? WatchBaseline(), excludedBundleIDs: excludedBundleIDs)
+                report.restored.append(summary)
             }
         }
         return report
+    }
+
+    private static func baseline(of row: StoredWatchRecord) -> WatchBaseline? {
+        guard let json = row.baseline else { return nil }
+        do {
+            return try JSONDecoder().decode(WatchBaseline.self, from: Data(json.utf8))
+        } catch {
+            CtrlLogger.shared.error("watch", "Could not read what watch \(row.id) compares with: \(error)")
+            return nil
+        }
+    }
+
+    /// What ended the watch while nobody was looking, or nil if it can go on.
+    private static func event(whileClosed summary: WatchSummary, _ baseline: WatchBaseline?) -> WatchEvent? {
+        if summary.kind == .timer {
+            guard deadline(of: summary) <= Date() else { return nil }
+            return WatchEvent(watch: summary, kind: .triggered, detail: "Timer finished while ctrl was closed: \(summary.label).")
+        }
+        guard let baseline else {
+            return WatchEvent(
+                watch: summary, kind: .failed,
+                detail: "Stopped watching when ctrl restarted: \(summary.label)."
+            )
+        }
+        guard summary.kind == .process, let pid = baseline.pid else { return nil }
+        let running = try? resolveProcessTarget("\(pid)")
+        guard running?.name != baseline.processName else { return nil }
+        return WatchEvent(
+            watch: summary, kind: .triggered,
+            detail: "Process exited while ctrl was closed: \(summary.target ?? "pid \(pid)").",
+            matchedValue: "\(pid)"
+        )
     }
 
     @discardableResult
@@ -722,7 +723,7 @@ public actor WatchManager {
     }
 
     /// Cancels in-memory watch tasks/sources cleanly on app quit WITHOUT removing SQLite rows
-    /// so timers resume and dropped non-timers are reported on next launch (Finding #10).
+    /// so they carry on at the next launch.
     public func stopAllForShutdown() {
         let entries = Array(active.values)
         active.removeAll()
@@ -746,10 +747,14 @@ public actor WatchManager {
         eventHandler?(finalEvent)
     }
 
-    private func persistWatchSafe(_ summary: WatchSummary) {
+    private func saveIfActive(_ summary: WatchSummary, _ baseline: WatchBaseline) {
+        if active[summary.id] != nil { persistWatchSafe(summary, baseline) }
+    }
+
+    private func persistWatchSafe(_ summary: WatchSummary, _ baseline: WatchBaseline) {
         guard let store else { return }
         do {
-            try store.upsertWatch(summary.toStoredRecord())
+            try store.upsertWatch(summary.toStoredRecord(baseline))
         } catch {
             CtrlLogger.shared.error("watch", "Failed to persist watch \(summary.id): \(error)")
         }
@@ -766,20 +771,14 @@ public actor WatchManager {
 
     // MARK: - File Watch Loop
 
-    private struct FileStatSnapshot: Equatable {
-        var exists: Bool
-        var size: UInt64
-        var mtime: TimeInterval
-    }
-
-    private static func fileStat(atPath path: String) -> FileStatSnapshot {
+    /// Nil if there is no such file.
+    private static func fileState(atPath path: String) -> WatchBaseline.FileState? {
         let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved) else {
-            return FileStatSnapshot(exists: false, size: 0, mtime: 0)
-        }
-        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        return FileStatSnapshot(exists: true, size: size, mtime: mtime)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved) else { return nil }
+        return .init(
+            size: (attrs[.size] as? NSNumber)?.uint64Value ?? 0,
+            modified: (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        )
     }
 
     /// Finding #4: Streaming incremental tail scanner for `condition="contains"`.
@@ -833,156 +832,81 @@ public actor WatchManager {
         }
     }
 
-    /// Finding #6: Waits until a matched file's `(size, mtime)` stay steady across two consecutive
-    /// checks and verifies the path still exists (preventing 0-byte reads and transient `.tmp` paths).
-    private static func settleFile(atPath path: String, settleNanos: UInt64, deadline: Date) async -> FileStatSnapshot? {
-        var prev = fileStat(atPath: path)
-        guard prev.exists else { return nil }
+    /// Waits until the file has stopped growing, or for ten seconds or so if it does not. Nil if it is gone by then, as
+    /// temporary files are.
+    private static func settleFile(atPath path: String, settleNanos: UInt64) async -> WatchBaseline.FileState? {
+        guard var last = fileState(atPath: path) else { return nil }
         var stableChecks = 0
         for _ in 0..<40 {
-            guard !Task.isCancelled, Date() < deadline else { return nil }
             try? await Task.sleep(nanoseconds: settleNanos)
-            guard !Task.isCancelled else { return nil }
-            let cur = fileStat(atPath: path)
-            guard cur.exists else { return nil }
-            if cur.size == prev.size && cur.mtime == prev.mtime {
-                stableChecks += 1
-                if stableChecks >= 2 {
-                    return cur
-                }
-            } else {
-                prev = cur
-                stableChecks = 0
-            }
+            guard !Task.isCancelled, let state = fileState(atPath: path) else { return nil }
+            stableChecks = state == last ? stableChecks + 1 : 0
+            if stableChecks >= 2 { return state }
+            last = state
         }
-        return prev.exists ? prev : nil
+        return last
     }
 
-    private static func runFileWatchLoop(
-        summary: WatchSummary,
-        path: String,
-        condition: WatchCondition,
-        pattern: String?,
-        baselineStat: FileStatSnapshot,
-        baselineEntries: Set<String>,
-        timeoutSeconds: Int,
-        pollNanos: UInt64,
-        settleNanos: UInt64,
-        fsEvents: AsyncStream<Void>
+    private static func watchFile(
+        _ summary: WatchSummary, path: String, baseline: WatchBaseline, settleNanos: UInt64, signals: AsyncStream<Void>
     ) async -> WatchEvent? {
-        let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
-        let containsScanner: IncrementalContainsScanner? = (condition == .contains && pattern != nil)
-            ? IncrementalContainsScanner(path: path, pattern: pattern!, initialOffset: baselineStat.exists ? baselineStat.size : 0)
-            : nil
+        let deadline = deadline(of: summary)
+        let pattern = summary.pattern
+        let known = Set(baseline.entries ?? [])
+        let scanner = IncrementalContainsScanner(path: path, pattern: pattern ?? "", initialOffset: baseline.file?.size ?? 0)
+        var missingSince: Date?
 
-        let checkOnce: @Sendable () async -> WatchEvent? = {
-            switch condition {
-            case .exists:
-                let cur = fileStat(atPath: path)
-                if cur.exists {
-                    guard let settled = await settleFile(atPath: path, settleNanos: settleNanos, deadline: deadline) else {
-                        return nil
-                    }
-                    return WatchEvent(
-                        watch: summary,
-                        kind: .triggered,
-                        detail: "File appeared: \(path) (\(settled.size) bytes).",
-                        matchedValue: path,
-                        carriesUntrustedContent: true
-                    )
-                }
-            case .changed:
-                let cur = fileStat(atPath: path)
-                if cur.exists && (cur.mtime != baselineStat.mtime || cur.size != baselineStat.size) {
-                    guard let settled = await settleFile(atPath: path, settleNanos: settleNanos, deadline: deadline) else {
-                        return nil
-                    }
-                    return WatchEvent(
-                        watch: summary,
-                        kind: .triggered,
-                        detail: "File changed: \(path) (\(settled.size) bytes).",
-                        matchedValue: path,
-                        carriesUntrustedContent: true
-                    )
-                }
-            case .newFile:
-                guard let entries = try? FileManager.default.contentsOfDirectory(atPath: path) else { return nil }
-                let added = entries.filter { !baselineEntries.contains($0) && !$0.hasPrefix(".") }.sorted()
-                for name in added {
-                    if let pat = pattern, !pat.isEmpty {
-                        if !matchesSimplePattern(name: name, pattern: pat) { continue }
-                    }
-                    let fullPath = URL(fileURLWithPath: path).appendingPathComponent(name).path
-                    guard let settled = await settleFile(atPath: fullPath, settleNanos: settleNanos, deadline: deadline) else {
-                        // File disappeared (e.g. transient `.tmp` renamed away); keep scanning!
-                        continue
-                    }
-                    return WatchEvent(
-                        watch: summary,
-                        kind: .triggered,
-                        detail: "New file detected: \(fullPath) (\(settled.size) bytes).",
-                        matchedValue: fullPath,
-                        carriesUntrustedContent: true
-                    )
-                }
-            case .contains:
-                guard let pat = pattern, !pat.isEmpty, let scanner = containsScanner else { return nil }
-                if scanner.scanAppendedBytes() {
-                    return WatchEvent(
-                        watch: summary,
-                        kind: .triggered,
-                        detail: "File '\(path)' matched pattern '\(pat)'.",
-                        matchedValue: path,
-                        carriesUntrustedContent: true
-                    )
-                }
-            default:
-                break
-            }
-            return nil
+        func triggered(_ detail: String, _ match: String) -> WatchEvent {
+            WatchEvent(watch: summary, kind: .triggered, detail: detail, matchedValue: match, carriesUntrustedContent: true)
         }
-
-        // Race kernel DispatchSource fs events against a lightweight fallback ticker & deadline.
-        let result: WatchEvent? = await withTaskGroup(of: WatchEvent?.self) { group in
-            group.addTask {
-                for await _ in fsEvents {
-                    guard !Task.isCancelled else { return nil }
-                    if let hit = await checkOnce() {
-                        return hit
+        /// Many programs save a file by replacing it, so one that is missing for a moment is not gone.
+        func isGone() -> Bool {
+            guard !FileManager.default.fileExists(atPath: path) else {
+                missingSince = nil
+                return false
+            }
+            let since = missingSince ?? Date()
+            missingSince = since
+            return Date().timeIntervalSince(since) * 1_000_000_000 >= Double(settleNanos) * 20
+        }
+        func check() async -> WatchEvent? {
+            switch summary.condition {
+            case .exists:
+                guard let file = await settleFile(atPath: path, settleNanos: settleNanos) else { return nil }
+                return triggered("File appeared: \(path) (\(file.size) bytes).", path)
+            case .changed:
+                if isGone() { return triggered("File was deleted: \(path).", path) }
+                guard let now = fileState(atPath: path), now != baseline.file,
+                      let file = await settleFile(atPath: path, settleNanos: settleNanos) else { return nil }
+                return triggered("File changed: \(path) (\(file.size) bytes).", path)
+            case .newFile:
+                if isGone() {
+                    return WatchEvent(watch: summary, kind: .failed, detail: "The watched folder is gone: \(path).")
+                }
+                let entries = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
+                for name in entries.sorted() where !known.contains(name) && !name.hasPrefix(".") {
+                    if let pattern, !matchesSimplePattern(name: name, pattern: pattern) { continue }
+                    let file = (path as NSString).appendingPathComponent(name)
+                    if let settled = await settleFile(atPath: file, settleNanos: settleNanos) {
+                        return triggered("New file detected: \(file) (\(settled.size) bytes).", file)
                     }
                 }
                 return nil
+            case .contains:
+                guard let pattern, scanner.scanAppendedBytes() else { return nil }
+                return triggered("File '\(path)' matched pattern '\(pattern)'.", path)
+            default:
+                return nil
             }
-            group.addTask {
-                while !Task.isCancelled && Date() < deadline {
-                    try? await Task.sleep(nanoseconds: pollNanos)
-                    guard !Task.isCancelled else { return nil }
-                    if let hit = await checkOnce() {
-                        return hit
-                    }
-                }
-                guard !Task.isCancelled else { return nil }
-                return WatchEvent(
-                    watch: summary,
-                    kind: .timedOut,
-                    detail: "Watch timed out after \(formatDuration(timeoutSeconds)): \(summary.label).",
-                    carriesUntrustedContent: false
-                )
-            }
-
-            var resolved: WatchEvent? = nil
-            for await candidate in group {
-                if let candidate {
-                    resolved = candidate
-                    group.cancelAll()
-                    break
-                }
-            }
-            return resolved
         }
 
-        guard !Task.isCancelled else { return nil }
-        return result
+        for await _ in signals {
+            let event = await check()
+            guard !Task.isCancelled else { return nil }
+            if let event { return event }
+            if Date() >= deadline { return timedOut(summary) }
+        }
+        return nil
     }
 
     private static func matchesSimplePattern(name: String, pattern: String) -> Bool {
@@ -1097,54 +1021,26 @@ public actor WatchManager {
         return byPID.map { RunningProcessMatch(pid: $0.key, name: $0.value) }.sorted { $0.pid < $1.pid }
     }
 
-    private static func runProcessWatchLoop(
-        summary: WatchSummary,
-        pid: pid_t,
-        timeoutSeconds: Int,
-        exitStream: AsyncStream<Void>
-    ) async -> WatchEvent? {
-        let result: WatchEventKind = await withTaskGroup(of: WatchEventKind?.self) { group in
+    private static func watchProcess(_ summary: WatchSummary, pid: pid_t, exits: AsyncStream<Void>) async -> WatchEvent? {
+        let deadline = deadline(of: summary)
+        return await withTaskGroup(of: WatchEvent?.self) { group in
             group.addTask {
-                for await _ in exitStream {
-                    return .triggered
-                }
-                if Darwin.kill(pid, 0) != 0 && errno == ESRCH {
-                    return .triggered
+                for await _ in exits {
+                    return WatchEvent(
+                        watch: summary, kind: .triggered,
+                        detail: "Process exited: \(summary.target ?? "pid \(pid)").",
+                        matchedValue: "\(pid)"
+                    )
                 }
                 return nil
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds) * 1_000_000_000)
-                return Task.isCancelled ? nil : .timedOut
+                do { try await sleep(until: deadline) } catch { return nil }
+                return timedOut(summary)
             }
-            var outcome: WatchEventKind = .timedOut
-            for await val in group {
-                if let val {
-                    outcome = val
-                    group.cancelAll()
-                    break
-                }
-            }
-            return outcome
-        }
-
-        guard !Task.isCancelled else { return nil }
-        switch result {
-        case .triggered:
-            return WatchEvent(
-                watch: summary,
-                kind: .triggered,
-                detail: "Process exited: \(summary.target ?? "pid \(pid)").",
-                matchedValue: "\(pid)",
-                carriesUntrustedContent: false
-            )
-        case .timedOut, .failed:
-            return WatchEvent(
-                watch: summary,
-                kind: .timedOut,
-                detail: "Process watch timed out after \(formatDuration(timeoutSeconds)): \(summary.label).",
-                carriesUntrustedContent: false
-            )
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return Task.isCancelled ? nil : first
         }
     }
 
@@ -1169,8 +1065,10 @@ public actor WatchManager {
         var axText = ""
         var axHash: String? = nil
         var axAvailable = false
-        if AXPermission.trusted, let snap = AXSearch.captureTable(of: running, limit: 150) {
+        var complete = false
+        if AXPermission.trusted, let snap = AXSearch.captureTable(of: running, limit: 1000, deadlineSeconds: 2) {
             axAvailable = true
+            complete = !snap.truncated
             axHash = snap.hash
             axText = snap.elements.map { el in
                 [el.title, el.label, el.value, el.dialog].compactMap { $0 }.joined(separator: " ")
@@ -1182,44 +1080,48 @@ public actor WatchManager {
             windowTitles: titles,
             axText: axText,
             axTableHash: axHash,
-            axAvailable: axAvailable
+            axAvailable: axAvailable,
+            complete: complete
         )
     }
 
-    private static func runWindowWatchLoop(
-        summary: WatchSummary,
-        appTarget: String,
-        initial: WindowWatchSnapshot,
-        condition: WatchCondition,
-        pattern: String?,
-        idleSeconds: Int,
-        timeoutSeconds: Int,
+    private static func watchWindow(
+        _ summary: WatchSummary,
+        baseline: WatchBaseline,
         pollNanos: UInt64,
         excludedBundleIDs: [String],
-        probe: @Sendable (_ app: String, _ excludedBundleIDs: [String]) -> WindowWatchSnapshot?
+        probe: @Sendable (_ app: String, _ excludedBundleIDs: [String]) -> WindowWatchSnapshot?,
+        onPatternSeen: @Sendable () async -> Void
     ) async -> WatchEvent? {
-        let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
-        let baselineTitleSet = Set(initial.windowTitles)
-        var lastHash = initial.axAvailable ? initial.axTableHash : nil
-        var stableSince: Date = Date()
-        var sawPattern: Bool = {
-            guard condition == .axDisappears, let pat = pattern, initial.axAvailable else { return false }
-            return initial.axText.localizedCaseInsensitiveContains(pat)
-        }()
+        let deadline = deadline(of: summary)
+        let condition = summary.condition
+        let pattern = summary.pattern
+        let app = summary.target ?? ""
+        let idleSeconds = baseline.idleSeconds ?? defaultIdleSeconds
+        let baselineTitleSet = Set(baseline.windowTitles ?? [])
+        var lastHash: String?
+        var stableSince = Date()
+        var sawPattern = baseline.sawPattern ?? false
         var consecutiveDisappearedChecks = 0
         var consecutiveNilProbes = 0
+        var wait = pollNanos
 
-        while !Task.isCancelled && Date() < deadline {
-            try? await Task.sleep(nanoseconds: pollNanos)
+        while !Task.isCancelled {
+            if Date() >= deadline { return timedOut(summary) }
+            try? await Task.sleep(nanoseconds: wait)
             guard !Task.isCancelled else { return nil }
 
-            guard let snap = probe(appTarget, excludedBundleIDs) else {
+            // Reading a slow app also slows the app down, so it is left alone for most of the time.
+            let started = DispatchTime.now().uptimeNanoseconds
+            let snapshot = probe(baseline.app ?? app, excludedBundleIDs)
+            wait = max(pollNanos, (DispatchTime.now().uptimeNanoseconds &- started) * 4)
+            guard let snap = snapshot else {
                 consecutiveNilProbes += 1
                 if consecutiveNilProbes >= 2 {
                     return WatchEvent(
                         watch: summary,
                         kind: .failed,
-                        detail: "Watched app '\(initial.appName)' is no longer running.",
+                        detail: "Watched app '\(app)' is no longer running.",
                         carriesUntrustedContent: false
                     )
                 }
@@ -1277,11 +1179,12 @@ public actor WatchManager {
                 // after the pattern has actually been seen at least once.
                 guard snap.axAvailable, let pat = pattern else { continue }
                 if snap.axText.localizedCaseInsensitiveContains(pat) {
+                    if !sawPattern { await onPatternSeen() }
                     sawPattern = true
                     consecutiveDisappearedChecks = 0
                 } else if sawPattern {
                     consecutiveDisappearedChecks += 1
-                    if consecutiveDisappearedChecks >= 2 {
+                    if consecutiveDisappearedChecks >= (snap.complete ? 2 : 5) {
                         return WatchEvent(
                             watch: summary,
                             kind: .triggered,
@@ -1310,20 +1213,42 @@ public actor WatchManager {
             }
         }
 
-        guard !Task.isCancelled else { return nil }
-        return WatchEvent(
-            watch: summary,
-            kind: .timedOut,
-            detail: "Window watch timed out after \(formatDuration(timeoutSeconds)): \(summary.label).",
-            carriesUntrustedContent: false
-        )
+        return nil
     }
 
-    private static func formatDuration(_ seconds: Int) -> String {
-        if seconds < 60 { return "\(seconds)s" }
-        let mins = seconds / 60
-        let rem = seconds % 60
-        return rem == 0 ? "\(mins)m" : "\(mins)m \(rem)s"
+    static func formatDuration(_ seconds: Int) -> String {
+        let units = [("d", 86_400), ("h", 3_600), ("m", 60), ("s", 1)]
+        var left = max(0, seconds)
+        var parts: [String] = []
+        for (unit, size) in units where left >= size {
+            parts.append("\(left / size)\(unit)")
+            left %= size
+        }
+        return parts.isEmpty ? "0s" : parts.prefix(2).joined(separator: " ")
+    }
+}
+
+/// Moments as the agent writes and reads them: in this Mac's time zone, to the minute.
+public enum WatchTime {
+    private static let written = Date.ISO8601FormatStyle(timeZone: .current).year().month().day()
+        .dateTimeSeparator(.space).time(includingFractionalSeconds: false)
+
+    public static func text(_ date: Date) -> String { String(date.formatted(written).dropLast(3)) }
+
+    /// Reads "2026-12-25 09:00", with a T, seconds or a time zone if given, or "09:00" for the next time it is nine.
+    public static func date(_ text: String, now: Date = Date()) throws -> Date {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let match = text.wholeMatch(of: #/(\d{1,2}):(\d{2})/#), let hour = Int(match.1), let minute = Int(match.2),
+           let next = Calendar.current.nextDate(after: now, matching: DateComponents(hour: hour, minute: minute, second: 0), matchingPolicy: .nextTime) {
+            return next
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        for format in ["yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mmXXXXX", "yyyy-MM-dd'T'HH:mm:ssXXXXX"] {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: text.replacing(" ", with: "T", maxReplacements: 1)) { return date }
+        }
+        throw WatchError.invalidArguments("at must look like \"\(self.text(now.addingTimeInterval(3600)))\" or \"09:00\" (got \"\(text)\").")
     }
 }
 

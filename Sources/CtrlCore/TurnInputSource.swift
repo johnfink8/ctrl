@@ -6,4 +6,14 @@ public enum TurnInputSource: String, Codable, Equatable, Sendable {
     case commandBar = "typed"
     /// Background `watch(wakeup="agent")` wakeup turn (never eligible for pending skill approval).
     case watch = "background-watch"
+    /// Results of work that was still running when the turn that started it ended.
+    case background = "background"
+
+    /// Whether the turn's text is something the user said or typed, which can count as their consent.
+    public var isUser: Bool {
+        switch self {
+        case .liveVoice, .pushToTalk, .commandBar: true
+        case .watch, .background: false
+        }
+    }
 }

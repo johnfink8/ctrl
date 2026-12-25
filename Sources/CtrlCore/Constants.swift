@@ -2,7 +2,7 @@ import Foundation
 
 public enum Ctrl {
     /// Event tag placed in `kCGEventSourceUserData` on every synthetic CGEvent `ctrl` posts,
-    /// so `UserInputTap` ignores our own input and never mistakes it for user takeover.
+    /// so our own input is never mistaken for the user's.
     public static let eventTag: Int64 = 0x05C7_D1C7
     public static let defaultServerURL = URL(string: "http://localhost:8080/v1")!
     public static let defaultModelID = ""
@@ -278,8 +278,6 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
     public var vadSilenceMs: Int
     /// Bundle IDs where `ctrl` never captures AX/screen or posts input (e.g. password managers).
     public var excludedBundleIDs: [String]
-    public var actionTimeoutSeconds: TimeInterval
-    public var visionTimeoutSeconds: TimeInterval
     public var sttTimeoutSeconds: TimeInterval
     public var maxScreenshotEdge: Int
     public var jpegQuality: Double
@@ -333,8 +331,6 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         vadSensitivity: Double = 0.5,
         vadSilenceMs: Int = 800,
         excludedBundleIDs: [String] = CtrlConfig.defaultExcludedBundleIDs,
-        actionTimeoutSeconds: TimeInterval = 15,
-        visionTimeoutSeconds: TimeInterval = 60,
         sttTimeoutSeconds: TimeInterval = 15,
         maxScreenshotEdge: Int = 1280,
         jpegQuality: Double = 0.78,
@@ -369,8 +365,6 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.vadSensitivity = vadSensitivity
         self.vadSilenceMs = vadSilenceMs
         self.excludedBundleIDs = excludedBundleIDs
-        self.actionTimeoutSeconds = actionTimeoutSeconds
-        self.visionTimeoutSeconds = visionTimeoutSeconds
         self.sttTimeoutSeconds = sttTimeoutSeconds
         self.maxScreenshotEdge = maxScreenshotEdge
         self.jpegQuality = jpegQuality
@@ -392,7 +386,7 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         case usesRemoteCore
         case liveVADEnabled, vadSensitivity, vadSilenceMs
         case excludedBundleIDs
-        case actionTimeoutSeconds, visionTimeoutSeconds, sttTimeoutSeconds
+        case sttTimeoutSeconds
         case maxScreenshotEdge, jpegQuality
         case ttsEnabled, ttsBackend, ttsParadeeVoice, ttsVoiceIdentifier, ttsRate
         case ttsServerURL, ttsServerModel, ttsServerVoice, showAnswerPanelWithTTS
@@ -423,8 +417,6 @@ public struct CtrlConfig: Codable, Equatable, Sendable {
         self.vadSensitivity = try c.decodeIfPresent(Double.self, forKey: .vadSensitivity) ?? d.vadSensitivity
         self.vadSilenceMs = try c.decodeIfPresent(Int.self, forKey: .vadSilenceMs) ?? d.vadSilenceMs
         self.excludedBundleIDs = try c.decodeIfPresent([String].self, forKey: .excludedBundleIDs) ?? d.excludedBundleIDs
-        self.actionTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .actionTimeoutSeconds) ?? d.actionTimeoutSeconds
-        self.visionTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .visionTimeoutSeconds) ?? d.visionTimeoutSeconds
         self.sttTimeoutSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .sttTimeoutSeconds) ?? d.sttTimeoutSeconds
         self.maxScreenshotEdge = try c.decodeIfPresent(Int.self, forKey: .maxScreenshotEdge) ?? d.maxScreenshotEdge
         self.jpegQuality = try c.decodeIfPresent(Double.self, forKey: .jpegQuality) ?? d.jpegQuality

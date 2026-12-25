@@ -12,6 +12,8 @@ public struct DesktopObservation: Sendable {
     public var tableID: String?
     public var elements: [AXElementInfo]
     public var truncated: Bool
+    /// The app was too slow to list everything in the time allowed.
+    public var outOfTime: Bool
     public var appRules: [String]
     /// Slugs of indexed skills matching the frontmost app's bundle ID that have not yet been read (or changed on disk).
     public var matchingSkills: [String]
@@ -21,6 +23,12 @@ public struct DesktopObservation: Sendable {
     public var skillNotices: [String]
     /// Compact summaries of currently active background watches (empty when none).
     public var activeWatches: [String]
+    /// Tool calls still running in the background.
+    public var runningWork: [String]
+    /// `<background_result>` blocks of tool calls that finished since the last turn.
+    public var backgroundResults: [String]
+    /// The turn before this one was cut short, and its request is still in the thread, unanswered.
+    public var followsStoppedRequest: Bool
     /// Finding #1: Structured event detail for `inputSource == .watch` turns, placed in observation
     /// metadata instead of user consent text.
     public var watchEventDetail: String?
@@ -34,11 +42,15 @@ public struct DesktopObservation: Sendable {
         tableID: String? = nil,
         elements: [AXElementInfo] = [],
         truncated: Bool = false,
+        outOfTime: Bool = false,
         appRules: [String] = [],
         matchingSkills: [String] = [],
         pendingSkills: [String] = [],
         skillNotices: [String] = [],
         activeWatches: [String] = [],
+        runningWork: [String] = [],
+        backgroundResults: [String] = [],
+        followsStoppedRequest: Bool = false,
         watchEventDetail: String? = nil,
         timestamp: Date = Date()
     ) {
@@ -49,11 +61,15 @@ public struct DesktopObservation: Sendable {
         self.tableID = tableID
         self.elements = elements
         self.truncated = truncated
+        self.outOfTime = outOfTime
         self.appRules = appRules
         self.matchingSkills = matchingSkills
         self.pendingSkills = pendingSkills
         self.skillNotices = skillNotices
         self.activeWatches = activeWatches
+        self.runningWork = runningWork
+        self.backgroundResults = backgroundResults
+        self.followsStoppedRequest = followsStoppedRequest
         self.watchEventDetail = watchEventDetail
         self.timestamp = timestamp
     }
@@ -63,9 +79,10 @@ public struct DesktopObservation: Sendable {
 ///
 /// Invariants:
 /// 1. Zone 0 + Zone 1 (`systemMessage`) are frozen when the thread starts and NEVER mutated mid-thread.
-/// 2. Zone 2 (`messages`) is strictly append-only — earlier AX tables/diffs stay verbatim until compaction.
-/// 3. Assistant tool-call messages have `content` stripped to `nil` *before* being appended to Zone 2
-///    so pre-tool narration never enters history and never trains in-context imitation.
+/// 2. Zone 2 (`messages`) is strictly append-only — earlier AX tables/diffs stay verbatim until compaction, or until
+///    `makeRoom` empties them.
+/// 3. The model's own messages go back exactly as it wrote them, reasoning included: without it, the model can't tell
+///    why it did what it did, and starts over.
 /// 4. Remembered user rules are sanitized (single-line, stripped headings/newlines) and delimited.
 public struct ThreadSession: Sendable {
     public let id: String
@@ -240,22 +257,100 @@ public struct ThreadSession: Sendable {
 
         // Claude rejects signed thinking once anything before it has changed.
         if let firstChanged {
-            for index in messages.indices where index > firstChanged {
-                if case .assistant(let content, let toolCalls, let thinking) = messages[index], !thinking.isEmpty {
-                    messages[index] = .assistant(content: content, toolCalls: toolCalls)
-                }
-            }
+            dropSignedThinking(after: firstChanged)
         }
         return compactedIDs
     }
 
+    private mutating func dropSignedThinking(after first: Int) {
+        for index in messages.indices where index > first {
+            if case .assistant(let content, let toolCalls, let thinking) = messages[index], thinking.contains(where: \.isSigned) {
+                messages[index] = .assistant(content: content, toolCalls: toolCalls, thinkingBlocks: thinking.filter { !$0.isSigned })
+            }
+        }
+    }
+
+    /// Cuts the conversation to about half its size, oldest messages first: tool results, screenshots, screen contents,
+    /// reasoning and long arguments go, while what was said and done stays. The last few messages stay whole.
+    /// Returns whether anything went.
+    public mutating func makeRoom() -> Bool {
+        let sizes = messages.map(Self.size)
+        var total = sizes.reduce(0, +)
+        let target = total / 2
+        var firstChanged: Int?
+        for index in messages.indices.dropLast(6) where total > target {
+            let emptied = Self.emptied(messages[index])
+            let size = Self.size(emptied)
+            guard size < sizes[index] else { continue }
+            messages[index] = emptied
+            total -= sizes[index] - size
+            firstChanged = firstChanged ?? index
+        }
+        guard let firstChanged else { return false }
+        dropSignedThinking(after: firstChanged)
+        attachedShots.removeAll { shot in
+            guard case .user(let parts) = messages[shot.messageIndex] else { return true }
+            return !parts.contains { if case .imageJPEG = $0 { true } else { false } }
+        }
+        // The next look at the screen lists everything again, since the list it would be compared with may be gone.
+        lastAXAppKey = nil
+        lastAXTableID = nil
+        lastAXElements = []
+        return true
+    }
+
+    /// In characters. A screenshot takes up about as much as this many.
+    private static func size(_ message: ChatMessage) -> Int {
+        switch message {
+        case .system(let text): return text.count
+        case .user(let parts): return parts.reduce(0) { if case .text(let text) = $1 { $0 + text.count } else { $0 + 6_000 } }
+        case .tool(_, _, let content): return content.count
+        case .assistant(let content, let toolCalls, let thinking):
+            let thought = thinking.reduce(0) { if case .thinking(let text, _) = $1 { $0 + text.count } else { $0 } }
+            return (content?.count ?? 0) + thought + toolCalls.reduce(0) { $0 + $1.rawArguments.count }
+        }
+    }
+
+    private static func emptied(_ message: ChatMessage) -> ChatMessage {
+        let gone = "removed to make room"
+        switch message {
+        case .system:
+            return message
+        case .user(let parts):
+            return .user(parts.map { part in
+                guard case .text(let text) = part else { return .text("[Screenshot \(gone); call look_at_screen for a fresh one.]") }
+                let sections = text.components(separatedBy: "\n\n").map { $0.hasPrefix("AX ") ? "[Screen contents \(gone).]" : $0 }
+                return .text(sections.joined(separator: "\n\n"))
+            })
+        case .tool(let callID, let name, let content):
+            // A skill is still being followed, long after it was read.
+            guard name != "skill", content.count > 400 else { return message }
+            return .tool(callID: callID, name: name, content: "\(content.prefix(200))… [the rest was \(gone); call the tool again if you need it]")
+        case .assistant(let content, let toolCalls, _):
+            return .assistant(content: content, toolCalls: toolCalls.map { call in
+                let long = call.arguments.raw.filter { if case .string(let text) = $0.value { text.count > 400 } else { false } }
+                guard !long.isEmpty else { return call }
+                var raw = call.arguments.raw
+                for case (let key, .string(let text)) in long {
+                    raw[key] = .string("\(text.prefix(200))… [the rest was \(gone)]")
+                }
+                guard let data = try? JSONEncoder().encode(JSONValue.object(raw)) else { return call }
+                var short = ToolCall(id: call.id, name: call.name, rawArguments: String(decoding: data, as: UTF8.self), arguments: ToolArguments(raw))
+                short.extraContent = call.extraContent
+                return short
+            })
+        }
+    }
+
+    /// - Parameter now: The time by the clock that `words` were timed with.
     @discardableResult
     public mutating func appendUserTurn(
-        userText: String,
+        _ words: [UserWords],
+        now: Date = Date(),
         observation: DesktopObservation?,
-        screenshot: (shotID: String, jpeg: Data, caption: String)? = nil,
-        inputSource: TurnInputSource = .commandBar
+        screenshot: (shotID: String, jpeg: Data, caption: String)? = nil
     ) -> ChatMessage {
+        let inputSource = words.source
         var sections: [String] = []
 
         if let obs = observation {
@@ -275,6 +370,9 @@ public struct ThreadSession: Sendable {
             }
             if !obs.activeWatches.isEmpty {
                 header += " | Active watches: \(obs.activeWatches.joined(separator: "; "))"
+            }
+            if !obs.runningWork.isEmpty {
+                header += " | Background: \(obs.runningWork.joined(separator: "; "))"
             }
             sections.append(header)
 
@@ -303,7 +401,8 @@ public struct ThreadSession: Sendable {
                         appName: app,
                         bundleID: obs.bundleID,
                         newElements: obs.elements,
-                        truncated: obs.truncated
+                        truncated: obs.truncated,
+                        outOfTime: obs.outOfTime
                     )
                     sections.append(delta)
                 } else {
@@ -312,7 +411,8 @@ public struct ThreadSession: Sendable {
                         appName: app,
                         bundleID: obs.bundleID,
                         elements: obs.elements,
-                        truncated: obs.truncated
+                        truncated: obs.truncated,
+                        outOfTime: obs.outOfTime
                     )
                     sections.append(full)
                 }
@@ -325,7 +425,13 @@ public struct ThreadSession: Sendable {
         if let screenshot {
             sections.append(screenshot.caption)
         }
-        sections.append("User: \(userText)")
+        if observation?.followsStoppedRequest == true {
+            sections.append("System note: The user stopped the request before this one. It is over: do not continue, answer or mention it unless they bring it up again.")
+        }
+        sections += observation?.backgroundResults ?? []
+        if inputSource != .background {
+            sections.append(words.map { $0.line(startingTurnFrom: inputSource, now: now) }.joined(separator: "\n"))
+        }
         let textBody = sections.joined(separator: "\n\n")
         let msg: ChatMessage
         if let screenshot {
@@ -336,6 +442,14 @@ public struct ThreadSession: Sendable {
         }
         messages.append(msg)
         return msg
+    }
+
+    /// Something the user said that needed no answer.
+    public mutating func appendRemark(_ words: [UserWords], now: Date) {
+        let header = "Time: \(Self.formatMinuteTimestamp(now)) | Input: \(words.source.rawValue)"
+        let lines = words.map { $0.line(startingTurnFrom: words.source, now: now) }
+        messages.append(.userText(([header, ""] + lines).joined(separator: "\n")))
+        messages.append(.assistant(content: silentSeedReply, toolCalls: []))
     }
 
     /// Appends a screenshot captured via `look_at_screen` as a multimodal user observation right after
@@ -356,15 +470,14 @@ public struct ThreadSession: Sendable {
         return msg
     }
 
-    /// Strips pre-tool narration (`content: nil`) before appending tool-call assistant messages to Zone 2.
     @discardableResult
     public mutating func appendAssistant(
         content: String?,
         toolCalls: [ToolCall],
         thinkingBlocks: [ThinkingBlock] = []
     ) -> ChatMessage {
-        let sanitizedContent: String? = toolCalls.isEmpty ? content : nil
-        let msg = ChatMessage.assistant(content: sanitizedContent, toolCalls: toolCalls, thinkingBlocks: thinkingBlocks)
+        let said = !toolCalls.isEmpty && content?.isEmpty == true ? nil : content
+        let msg = ChatMessage.assistant(content: said, toolCalls: toolCalls, thinkingBlocks: thinkingBlocks)
         messages.append(msg)
         return msg
     }

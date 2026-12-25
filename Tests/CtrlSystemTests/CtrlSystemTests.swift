@@ -1,5 +1,5 @@
 import CtrlCore
-import CtrlSystem
+@testable import CtrlSystem
 import Foundation
 import Testing
 
@@ -55,6 +55,36 @@ struct CtrlSystemTests {
         #expect(badURL.errorCode == "open_scheme_refused")
     }
 
+    @Test("The questions ctrl asks Apple's apps are valid AppleScript", arguments: ["finder", "safari", "mail", "notes", "calendar", "reminders"])
+    @MainActor
+    func appQueriesCompile(app: String) throws {
+        let source = try #require(AppQuery.readOnlyScript(for: app))
+        let script = try #require(NSAppleScript(source: source))
+        var problem: NSDictionary?
+        let compiles = script.compileAndReturnError(&problem)
+        #expect(compiles, "\(problem ?? [:])")
+    }
+
+    @Test("Files open in the app they belong to or the one asked for, but never in an excluded one")
+    func openFiles() throws {
+        let exec = DesktopExecutor(dryRun: true)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl open \(UUID().uuidString).txt")
+        try "x".write(to: file, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        func open(_ path: String, app: String? = nil, excluded: [String] = []) -> ToolExecutionResult {
+            exec.openFile(path, app: app, excludedBundleIDs: excluded)
+        }
+        #expect(open(file.path).ok)
+        #expect(open(file.path, app: "TextEdit").detail.hasSuffix(".txt in TextEdit.app"))
+        #expect(open(file.path, app: "com.apple.TextEdit").ok)
+        #expect(open(file.path, app: "TextEdit", excluded: ["com.apple.TextEdit"]).errorCode == "safety_denied")
+        #expect(open("/System/Applications/TextEdit.app", excluded: ["com.apple.TextEdit"]).errorCode == "safety_denied")
+        #expect(open("~").detail.contains(FileManager.default.homeDirectoryForCurrentUser.path))
+        #expect(open("/no/such/file").errorCode == "open_not_found")
+        #expect(open("notes.txt").detail == "Give the full path of 'notes.txt'.")
+        #expect(open(file.path, app: "No Such App").errorCode == "open_not_found")
+    }
+
     @Test("MenuBarInspector formats macOS AX menu shortcuts and normalizes breadcrumb paths")
     func menuBarShortcutAndPathFormatting() {
         // Bit 0 = shift, bit 1 = option, bit 2 = ctrl, bit 3 = NO cmd
@@ -69,7 +99,7 @@ struct CtrlSystemTests {
         #expect(MenuBarInspector.splitPath("File → New Window") == ["file", "new window"])
     }
 
-    @Test("BrowserInspector matches browser kinds, filters page text order-independently, and flags sensitive webmail")
+    @Test("BrowserInspector matches browser kinds, matches filters in any word order, and flags sensitive webmail")
     func browserInspectorHelpers() {
         #expect(BrowserInspector.matchBrowserKind(bundle: "com.google.chrome", name: "google chrome") == .chrome)
         #expect(BrowserInspector.matchBrowserKind(bundle: "com.apple.safari", name: "safari") == .safari)
@@ -81,26 +111,6 @@ struct CtrlSystemTests {
         // Order-independent word matching: "changed files" matches "Files changed 12"
         #expect(BrowserInspector.matchesTokenFilter("[Tab] Files changed 12", filter: "changed files"))
         #expect(!BrowserInspector.matchesTokenFilter("[Tab] Conversation 4", filter: "changed files"))
-
-        let page = BrowserInspector.formatPageOutput(
-            appName: "Google Chrome",
-            pageTitle: "PR #62",
-            pageURL: "https://github.com/acme/repo/pull/62",
-            lines: [
-                "[H] Fix parser",
-                "[H] Fix parser",
-                "[Tab*] Conversation 3",
-                "[Tab] Commits 2",
-                "[Tab] Files changed 7",
-                "[Btn] Merge pull request",
-            ],
-            filter: "changed files",
-            maxChars: 2000
-        )
-        #expect(page.contains("PR #62"))
-        #expect(page.contains("[Tab] Files changed 7"))
-        #expect(page.contains("[Tab] Commits 2")) // +/-1 context line
-        #expect(!page.contains("[H] Fix parser"))
 
         #expect(BrowserInspector.isSensitiveWebURL("https://mail.google.com/mail/u/0/#inbox"))
         #expect(BrowserInspector.isSensitiveWebURL("https://app.slack.com/client/T1/C1"))
@@ -155,16 +165,16 @@ struct CtrlSystemTests {
     }
 
     @Test("BrowserInspector.closeTab refuses tab_index <= 0 instead of closing active tab (#16)")
-    func browserCloseTabRefusesNonPositiveIndex() {
-        let zero = BrowserInspector.closeTab(app: "Safari", tabIndex: 0, titleContains: nil, dryRun: true)
+    func browserCloseTabRefusesNonPositiveIndex() async {
+        let zero = await BrowserInspector.closeTab(app: "Safari", tabIndex: 0, titleContains: nil, dryRun: true)
         #expect(!zero.ok)
         #expect(zero.error?.contains(">= 1") == true)
 
-        let neg = BrowserInspector.closeTab(app: "Safari", tabIndex: -2, titleContains: nil, dryRun: true)
+        let neg = await BrowserInspector.closeTab(app: "Safari", tabIndex: -2, titleContains: nil, dryRun: true)
         #expect(!neg.ok)
         #expect(neg.error?.contains(">= 1") == true)
 
-        let active = BrowserInspector.closeTab(app: "Safari", tabIndex: nil, titleContains: nil, dryRun: true)
+        let active = await BrowserInspector.closeTab(app: "Safari", tabIndex: nil, titleContains: nil, dryRun: true)
         #expect(active.ok)
     }
 

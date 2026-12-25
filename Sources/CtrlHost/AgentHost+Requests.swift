@@ -6,18 +6,21 @@ import Foundation
 extension AgentHost {
     // MARK: - Taking Requests
 
-    func submit(_ rawText: String, source: TurnInputSource) {
+    /// - Parameter startedAgo: How many seconds ago the user began to say this.
+    func submit(_ rawText: String, source: TurnInputSource, startedAgo: Double = 0) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
         // "Stop" always works, ahead of every other check.
         if Tier0Matcher.match(text) == .cancel {
+            if stopBackgroundWorkIfQuiet() { return dropWaiting() }
+            let flash = stoppedFlash()
             dropWaiting()
             speech.stop()
             if let coordinator {
                 Task { await coordinator.cancelCurrentTurn(reason: "Tier 0 stop command") }
             }
-            send(.flash(StatusFlash("Stopped", seconds: 1)))
+            send(.flash(flash))
             return
         }
 
@@ -26,76 +29,79 @@ extension AgentHost {
             return
         }
 
-        let arrived = services.now()
-        if state.isTurnRunning && !speech.isActive {
+        let now = services.now()
+        var words = UserWords(text, source: source, said: now)
+        if state.isTurnRunning {
             Task {
-                if await coordinator.injectMidTurnContext(text, source: source, timestamp: arrived) {
+                if await coordinator.hear(words) {
                     send(.contextAdded(text))
                 } else {
-                    // The turn finished just before the text reached it.
-                    waitOrStart(text, source: source, arrived: arrived, coordinator: coordinator)
+                    // The turn finished just before the words reached it.
+                    wait([words])
+                    if !state.isTurnRunning { runWaiting(coordinator) }
                 }
             }
             return
         }
 
-        // Earlier requests still waiting go first, merged with this one.
-        if !isBusy && !waiting.isEmpty {
-            let effectiveSource = source != .liveVoice ? source : waitingSource
-            waiting.enqueue(text, at: arrived)
-            waitingSource = .liveVoice
-            if let merged = takeWaiting() { startTurn(merged, source: effectiveSource, coordinator: coordinator) }
-            return
-        }
-
-        waitOrStart(text, source: source, arrived: arrived, coordinator: coordinator)
+        words.circumstance = circumstance(startedAt: now.addingTimeInterval(-startedAgo))
+        // Whatever is still waiting goes first, merged with this.
+        waiting.append(words)
+        runWaiting(coordinator)
     }
 
-    private var isBusy: Bool { state.isTurnRunning || speech.isActive }
+    /// What the model has to know to understand words said outside a turn.
+    private func circumstance(startedAt began: Date) -> String? {
+        defer { cutOff = nil }
+        if began < lastReply { return "started before your last reply reached them" }
+        if let cutOff { return cutOff }
+        return speech.isActive ? "while your last reply was still being spoken" : nil
+    }
 
-    private func waitOrStart(_ text: String, source: TurnInputSource, arrived: Date, coordinator: TurnCoordinator) {
-        if isBusy {
-            wait(text, source: source, arrived: arrived)
-        } else {
-            startTurn(text, source: source, coordinator: coordinator)
+    /// Keeps words that the running turn came too late for, unless the user has said "stop" since.
+    private func wait(_ words: [UserWords]) {
+        waiting += words.filter { $0.said > stoppedAt }.map { words in
+            var words = words
+            words.circumstance = "while you were still working on the request before"
+            return words
         }
     }
 
-    private func wait(_ text: String, source: TurnInputSource, arrived: Date) {
-        if waiting.isEmpty || source != .liveVoice { waitingSource = source }
-        waiting.enqueue(text, at: arrived)
+    private func runWaiting(_ coordinator: TurnCoordinator) {
+        guard !waiting.isEmpty else { return }
+        let words = waiting
+        waiting.removeAll()
+        startTurn(words, coordinator: coordinator)
     }
 
-    /// Empties the queue into one request, announcing any that waited too long to still be wanted.
-    private func takeWaiting() -> String? {
-        let drained = waiting.drainFresh(now: services.now())
-        if !drained.droppedTexts.isEmpty {
-            let message = "Skipped old queued request(s): \(drained.droppedTexts.joined(separator: "; "))"
-            CtrlLogger.shared.warn("app", message)
-            announce("Skipped old request", message)
-        }
-        return drained.text
+    /// The end of a sentence, which is enough to recognise it by.
+    static func ending(of sentence: String) -> String {
+        let words = sentence.split(separator: " ")
+        return words.count > 10 ? "…" + words.suffix(8).joined(separator: " ") : sentence
     }
 
     /// Runs what is waiting, unless ctrl is busy or the user is talking.
     func runWaitingIfReady() {
-        guard !isBusy, !userIsTalking, let coordinator else { return }
-        if let merged = takeWaiting() {
-            let source = waitingSource
-            waitingSource = .liveVoice
-            startTurn(merged, source: source, coordinator: coordinator)
-            return
-        }
+        guard !state.isTurnRunning, !userIsTalking, let coordinator else { return }
+        guard waiting.isEmpty else { return runWaiting(coordinator) }
+        // Starts the wait over, so that what can run now does not sit out the rest of a pause.
+        cancelFollowUpWait()
         waitToFollowUp()
     }
 
     // MARK: - Stopping
 
+    /// Forgets what the user has said so far. What they say from now on counts, even while the turn is still ending.
+    private func dropWords() {
+        stoppedAt = services.now()
+        waiting.removeAll()
+    }
+
     private func dropWaiting() {
-        waiting.clear()
-        waitingSource = .liveVoice
+        dropWords()
         cancelFollowUpWait()
         followUps.removeAll()
+        Task { await background.holdResults() }
     }
 
     func stopEverythingWaiting() {
@@ -113,8 +119,7 @@ extension AgentHost {
     }
 
     func haltTask(reason: String) {
-        waiting.clear()
-        waitingSource = .liveVoice
+        dropWords()
         cancelFollowUpWait()
         speech.stop()
         if let coordinator {
@@ -122,16 +127,9 @@ extension AgentHost {
         }
     }
 
-    func yieldToUser() async {
-        guard state.isTurnRunning else { return }
-        waiting.clear()
-        await coordinator?.cancelCurrentTurn(reason: "user takeover")
-    }
-
     /// The agent used its `pause` tool on itself.
     func handleSessionControl(_ action: SessionControlAction, reason: String?) {
         CtrlLogger.shared.info("voice", "pause tool executed: \(action.rawValue)\(reason.map { " (\($0))" } ?? "")")
-        waiting.clear()
         if action == .pauseListening { cancelFollowUpWait() }
         speech.stop()
         send(.sessionControl(action))
@@ -139,12 +137,8 @@ extension AgentHost {
 
     // MARK: - Running a Turn
 
-    func startTurn(
-        _ text: String,
-        source: TurnInputSource,
-        followUp: WatchFollowUp? = nil,
-        coordinator: TurnCoordinator
-    ) {
+    func startTurn(_ words: [UserWords], followUp: WatchFollowUp? = nil, coordinator: TurnCoordinator) {
+        let text = words.text
         if let name = excludedAppInFront() {
             if let followUp {
                 followUps.insert(followUp, at: 0)
@@ -157,22 +151,31 @@ extension AgentHost {
 
         cancelIdleCompaction()
         activeTurns += 1
-        speech.stop()
         send(.turnStarted(status: followUp.map { "Watch: \($0.label)" } ?? text))
 
+        let earlierWork = Set(work.map(\.id))
+        workBeforeTurn = earlierWork
         Task {
             let result = await coordinator.runTurn(
-                userText: text,
-                captureAX: true,
-                inputSource: source,
+                words,
+                now: services.now(),
                 taintUntrustedContent: followUp?.taint ?? false,
                 watchEventDetail: followUp.map { "[Background Watch Triggered: \($0.label)] \($0.detail)" },
                 onEvent: { [weak self] event in
                     Task { @MainActor [weak self] in self?.report(event) }
                 }
             )
-            finish(result, prompt: text, followUp: followUp)
-            activeTool = nil
+            let cancelled = finish(result, prompt: text)
+            if cancelled == .stopped {
+                for job in await background.jobs where !job.isFinished && !earlierWork.contains(job.id) {
+                    await background.cancel(job.id)
+                }
+            }
+            await updateWatches()
+            let running = work.filter { !$0.isFinished }
+            lastTurnStartedWork = running.contains { !earlierWork.contains($0.id) }
+            workBeforeTurn = Set(running.map(\.id))
+            if cancelled == .stopped, !running.isEmpty { send(.flash(stoppedFlash())) }
             activeTurns = max(0, activeTurns - 1)
             runWaitingIfReady()
         }
@@ -188,14 +191,10 @@ extension AgentHost {
 
     private func report(_ event: TurnEvent) {
         switch event {
-        case .textDelta:
-            // Replies are structured JSON, checked before any of it is shown or spoken.
-            break
         case .toolStarted(let name, _):
-            activeTool = name
             send(.turnProgress(.acting(Self.status(forTool: name))))
-        case .toolFinished:
-            activeTool = nil
+        case .toolFinished(let name, _, _):
+            if name == "watch" { refreshWatches() }
         case .status(let text):
             send(.turnProgress(.acting(text)))
         case .reasoning(let text):
@@ -203,25 +202,23 @@ extension AgentHost {
         }
     }
 
-    private func finish(_ result: TurnResult, prompt: String, followUp: WatchFollowUp?) {
+    /// Reports how a turn ended, and returns why if it was cancelled.
+    private func finish(_ result: TurnResult, prompt: String) -> Cancellation? {
         apply(.reloadTraces)
         sendSkills()
         sendVocabulary()
         refreshWatches()
         scheduleIdleCompaction()
 
-        for injection in result.unconsumedInjections {
-            wait(injection.text, source: injection.source, arrived: injection.timestamp)
-        }
-        if !result.droppedStaleInjections.isEmpty {
-            announce("Skipped old request", "Skipped an old request: \(result.droppedStaleInjections.joined(separator: "; "))")
-        }
-
+        wait(result.unheardWords)
         switch result.status {
         case .completed:
             if !result.answerText.isEmpty { log(prompt: prompt, reply: result.answerText) }
-            // Never talk over the user. The client shows the answer instead.
             let speaks = canSpeak && !result.speakText.isEmpty
+            if !result.answerText.isEmpty {
+                lastReply = services.now()
+                cutOff = nil
+            }
             send(.turnEnded(.answered(Answer(
                 id: UUID(),
                 prompt: prompt,
@@ -235,27 +232,18 @@ extension AgentHost {
         case .tier0Executed:
             send(.turnEnded(.instant(result.answerText)))
         case .cancelled:
-            speech.stop()
-            send(.turnEnded(.cancelled(cancellation(result, followUp: followUp))))
-        case .failed, .limitReached, .stuckAborted:
-            send(.turnEnded(.failed(result.error ?? "Action failed")))
+            let reason = cancellation(result)
+            send(.turnEnded(.cancelled(reason)))
+            return reason
+        case .failed:
+            let reason = result.error ?? "Something went wrong."
+            send(.turnEnded(.failed(reason)))
+            announce("Couldn't finish", "I couldn't finish that. \(reason)")
         }
+        return nil
     }
 
-    private func cancellation(_ result: TurnResult, followUp: WatchFollowUp?) -> Cancellation {
-        if var followUp, result.error == "user takeover" {
-            followUp.attempts += 1
-            if followUp.attempts < WatchFollowUp.maxAttempts {
-                followUps.insert(followUp, at: 0)
-                return .watchPostponed
-            }
-            announce(
-                "Watch follow-up interrupted",
-                "Watch follow-up '\(followUp.label)' was interrupted \(followUp.attempts) times and was dropped."
-            )
-            return .watchDropped
-        }
-        waiting.clear()
+    private func cancellation(_ result: TurnResult) -> Cancellation {
         if result.error?.contains("pause_listening") == true { return .listeningPaused }
         if result.error?.contains("stop_listening") == true { return .listeningStopped }
         return .stopped
@@ -263,7 +251,7 @@ extension AgentHost {
 
     // MARK: - Speaking and Announcing
 
-    private static func sentences(in text: String) -> [String] {
+    static func sentences(in text: String) -> [String] {
         var buffer = SentenceStreamBuffer()
         let sentences = buffer.append(text) + buffer.flushRemaining()
         return sentences.isEmpty ? [SpeechTextSanitizer.cleanForSpeech(text)] : sentences
@@ -308,7 +296,8 @@ extension AgentHost {
         idleCompaction = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
-            guard !self.state.isTurnRunning, !self.userIsTalking, await coordinator.needsIdleCompaction else { return }
+            // Results still to come belong in the conversation that asked for them.
+            guard !self.state.isTurnRunning, !self.userIsTalking, self.work.isEmpty, await coordinator.needsIdleCompaction else { return }
             do {
                 guard let result = try await coordinator.compactAndReflect() else { return }
                 CtrlLogger.shared.info(
@@ -360,6 +349,7 @@ extension AgentHost {
         case "search_history": return "Searching history…"
         case "skill": return "Using skills…"
         case "watch": return "Setting up watch…"
+        case "background": return "Checking on background work…"
         case "pause": return "Pausing…"
         default: return "Running \(name)…"
         }

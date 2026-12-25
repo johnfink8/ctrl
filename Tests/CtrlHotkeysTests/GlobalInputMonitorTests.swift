@@ -159,17 +159,16 @@ struct MissedReleaseTests {
     }
 }
 
-// MARK: - Taking over
+// MARK: - What the user does
 
-@Suite("What counts as the user taking over")
+@Suite("What the user does while ctrl works")
 @MainActor
-struct TakeoverTests {
+struct UserInputTests {
     private let effects = Recorder<String>()
     private let monitor = GlobalInputMonitor()
 
     init() {
-        monitor.agentBusy = { true }
-        monitor.onUserTakeover = { [effects] in effects.add("takeover") }
+        monitor.onEscape = { [effects] in effects.add("esc") }
         monitor.onKillSwitch = { [effects] in effects.add("kill") }
     }
 
@@ -188,26 +187,21 @@ struct TakeoverTests {
         _ = monitor.handleCGEvent(.keyDown, event)
     }
 
-    @Test("Moving the mouse never stops a running task")
-    func movement() throws {
-        try move(times: 40)
-        #expect(effects.values.isEmpty)
-    }
-
-    @Test("Clicking, scrolling and typing still do")
+    @Test("Typing, clicking and scrolling are noticed, and stop nothing")
     func deliberateInput() throws {
+        try move(times: 40)
+        #expect(monitor.idleSeconds == .infinity)
         let click = try #require(CGEvent(
             mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left
         ))
-        _ = monitor.handleCGEvent(.leftMouseDown, click)
-        #expect(effects.values.count == 1)
+        #expect(!monitor.handleCGEvent(.leftMouseDown, click))
+        #expect(monitor.idleSeconds < 5)
         let scroll = try #require(CGEvent(
             scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 3, wheel2: 0, wheel3: 0
         ))
-        _ = monitor.handleCGEvent(.scrollWheel, scroll)
-        #expect(effects.values.count == 2)
+        #expect(!monitor.handleCGEvent(.scrollWheel, scroll))
         try press(0)
-        #expect(effects.values == ["takeover", "takeover", "takeover"])
+        #expect(effects.values.isEmpty)
     }
 
     @Test("Esc twice stops everything, also with the mouse moving in between")
@@ -215,6 +209,6 @@ struct TakeoverTests {
         try press(53)
         try move(times: 5)
         try press(53)
-        #expect(effects.values == ["takeover", "kill"])
+        #expect(effects.values == ["esc", "esc", "kill"])
     }
 }

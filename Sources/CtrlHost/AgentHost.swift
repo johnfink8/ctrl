@@ -26,6 +26,7 @@ public final class AgentHost {
     var config: CtrlConfig
     let store: CtrlStore?
     let watchManager: WatchManager
+    let background = BackgroundWork()
     let speech: SpeechQueue
     var coordinator: TurnCoordinator?
     private var deliver: ((HostMessage) -> Void)?
@@ -34,23 +35,42 @@ public final class AgentHost {
     private static let missedLimit = 20
 
     // Requests (AgentHost+Requests.swift)
-    /// Requests that arrived while ctrl was busy, merged into one when it is free.
-    var waiting = UtteranceQueue() {
-        didSet { state.queuedPreview = waiting.previewText }
+    /// What the user said that no turn has dealt with yet. It becomes one request as soon as ctrl is free.
+    var waiting: [UserWords] = [] {
+        didSet { state.queuedPreview = waiting.text }
     }
-    /// The strongest source in `waiting`: anything deliberate outranks room audio.
-    var waitingSource: TurnInputSource = .liveVoice
+    /// The user wants nothing done about what they said up to this moment.
+    var stoppedAt = Date.distantPast
+    /// When ctrl last answered.
+    var lastReply = Date.distantPast
+    /// How the user last cut ctrl's speech off, until their next words.
+    var cutOff: String?
     var activeTurns = 0 {
-        didSet { state.isTurnRunning = activeTurns > 0 }
+        didSet {
+            if activeTurns == 0, oldValue > 0 { lastBusy = services.now() }
+            state.isTurnRunning = activeTurns > 0
+        }
     }
-    var activeTool: String?
+    /// When a turn or speech last ended.
+    var lastBusy = Date.distantPast
     var userIsTalking = false
     var idleCompaction: Task<Void, Never>?
 
     // Watches (AgentHost+Watches.swift)
-    var followUps: [WatchFollowUp] = []
+    var followUps: [WatchFollowUp] = [] {
+        didSet { refreshWatches() }
+    }
     var followUpWait: Task<Void, Never>?
     var followUpWaitID = UUID()
+
+    // Background work (AgentHost+Background.swift)
+    /// What is running, and what is finished and still to be handed to the agent.
+    var work: [BackgroundWork.Job] = []
+    /// Work that was there before the latest turn. "Stop" during a turn ends only what the turn itself started.
+    var workBeforeTurn: Set<String> = []
+    /// Whether the last turn left behind work of its own.
+    var lastTurnStartedWork = false
+    var backgroundWatch: Task<Void, Never>?
 
     // Setup (AgentHost+Setup.swift)
     /// Why there is no agent, so a reachable server is not reported as ready to use.
@@ -94,20 +114,21 @@ public final class AgentHost {
         rebuildCoordinator()
 
         speech.send = { [weak self] in self?.send($0) }
-        speech.onIdle = { [weak self] in self?.runWaitingIfReady() }
+        speech.onIdle = { [weak self] in
+            guard let self else { return }
+            lastBusy = self.services.now()
+            runWaitingIfReady()
+        }
+        speech.onCutOff = { [weak self] sentence in
+            self?.cutOff = sentence.map { "after cutting off your speech, which got as far as \"\(Self.ending(of: $0))\"" }
+                ?? "after cutting off your speech before any of it was heard"
+        }
         speech.onStatus = { [weak self] in self?.state.voiceStatus = $0 }
         speech.speechServerKey = { [weak self] config in
             guard let server = config.ttsBaseURL else { return nil }
             return self?.savedKey { try $0.speechKey(.ttsAPIKey, for: server) }
         }
-        services.presence.agentBusy = { [weak self] in
-            guard let self else { return false }
-            // Ordinary mouse and keyboard use should not end a command that never touches the screen.
-            return MainActor.assumeIsolated { self.state.isTurnRunning && self.activeTool != "run_command" }
-        }
-        services.presence.onUserTakeover = { [weak self] in
-            Task { @MainActor [weak self] in await self?.yieldToUser() }
-        }
+        followBackgroundWork()
     }
 
     // MARK: - Client
@@ -135,7 +156,7 @@ public final class AgentHost {
         runWaitingIfReady()
     }
 
-    var canSpeak: Bool { config.ttsEnabled && !userIsTalking && deliver != nil }
+    var canSpeak: Bool { config.ttsEnabled && deliver != nil }
 
     func send(_ message: HostMessage) {
         if let deliver {
@@ -153,15 +174,14 @@ public final class AgentHost {
 
     public func receive(_ message: ClientMessage) {
         switch message {
-        case .submit(let text, let source): submit(text, source: source)
+        case .submit(let text, let source, let startedAgo): submit(text, source: source, startedAgo: startedAgo)
         case .stopTask: stopTask()
         case .haltTask(let reason): haltTask(reason: reason)
-        case .clearQueue: waiting.clear()
         case .capturingVoice(let talking):
             userIsTalking = talking
             if talking { cancelIdleCompaction() }
         case .resumeQueue: runWaitingIfReady()
-        case .speechEnded(let id, let interrupted): speech.ended(through: id, interrupted: interrupted)
+        case .speechEnded(let id, let heard): speech.ended(through: id, heard: heard)
         case .testVoice: testVoice()
         case .changeSettings(let settings): changeSettings(settings)
         case .refreshPermissions: refreshPermissions()
@@ -188,17 +208,25 @@ public final class AgentHost {
         case .killSwitch:
             stopEverythingWaiting()
             Task {
-                let cancelled = await watchManager.cancelWatches(wakeup: .agent)
-                refreshWatches()
+                let cancelled = await watchManager.cancelWatches(wakeup: .agent).count
+                var stopped = await background.cancelAll().count
                 await coordinator?.cancelAllTurns(reason: "Esc Esc kill switch")
-                send(.reply(id: id, .count(cancelled.count)))
+                // Again, for anything the turn moved to the background in between.
+                stopped += await background.cancelAll().count
+                refreshWatches()
+                send(.reply(id: id, .count(cancelled + stopped)))
             }
         case .cancelAllWatches:
             Task {
-                let count = await watchManager.cancelAllWatches()
-                state.watchLabels = []
+                let count = await watchManager.cancelAllWatches() + followUps.count + background.cancelAll().count
                 cancelFollowUpWait()
                 followUps.removeAll()
+                await updateWatches()
+                send(.reply(id: id, .count(count)))
+            }
+        case .cancelWatch(let watchID):
+            Task {
+                let count = await cancelWatch(watchID)
                 send(.reply(id: id, .count(count)))
             }
         }
@@ -206,31 +234,24 @@ public final class AgentHost {
 
     // MARK: - Lifecycle
 
-    /// Loads the voice, brings back saved timers, and connects to the model server.
+    /// Loads the voice, brings back saved watches, and connects to the model server.
     public func start() async {
+        Task.detached(priority: .background) { CommandOutput.removeOld() }
         speech.prepare(for: config)
         await watchManager.setEventHandler { [weak self] event in
             Task { @MainActor [weak self] in self?.handleWatchEvent(event) }
         }
-        let restored = await watchManager.restorePersistedWatches()
+        let restored = await watchManager.restorePersistedWatches(excludedBundleIDs: config.excludedBundleIDs)
         refreshWatches()
-        if !restored.droppedNonTimers.isEmpty {
-            let labels = restored.droppedNonTimers.map(\.label).joined(separator: ", ")
-            announce(
-                "Watches dropped on restart",
-                restored.droppedNonTimers.count == 1
-                    ? "Background watch was dropped when ctrl restarted: \(labels)."
-                    : "\(restored.droppedNonTimers.count) background watches were dropped when ctrl restarted: \(labels)."
-            )
-        }
         await checkServer()
-        for overdue in restored.overdueTimerEvents { handleWatchEvent(overdue) }
+        for event in restored.events { handleWatchEvent(event) }
     }
 
     public func shutdown() {
         stopEverythingWaiting()
-        // Leaves the saved timers in place, so they carry on after a restart.
+        // Leaves the saved watches in place, so they carry on after a restart.
         Task { await watchManager.stopAllForShutdown() }
+        Task { await background.cancelAll() }
         if let store {
             do {
                 _ = try store.indexUnindexedThreads(excludingThreadID: nil)
@@ -254,9 +275,12 @@ public final class AgentHost {
                 store: store,
                 skillStore: services.skillStore,
                 watchManager: watchManager,
+                background: background,
                 config: config,
                 systemPrompt: try services.systemPrompt(),
-                inventory: services.inventory
+                inventory: services.inventory,
+                limits: AgentLimits(toolWaitSeconds: services.toolWaitSeconds),
+                userIdleSeconds: { [presence = services.presence] in presence.idleSeconds }
             )
         } catch {
             state.connection = .error

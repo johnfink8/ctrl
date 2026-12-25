@@ -9,6 +9,8 @@ public struct AXTableSnapshot: Sendable {
     public var pid: pid_t
     public var entries: [ElementEntry<AXNode>]
     public var truncated: Bool
+    /// The app was too slow to list everything in the time allowed.
+    public var outOfTime: Bool
     public var hash: String
     public var captureMs: Double
 
@@ -18,6 +20,7 @@ public struct AXTableSnapshot: Sendable {
         pid: pid_t,
         entries: [ElementEntry<AXNode>],
         truncated: Bool,
+        outOfTime: Bool = false,
         hash: String,
         captureMs: Double
     ) {
@@ -26,6 +29,7 @@ public struct AXTableSnapshot: Sendable {
         self.pid = pid
         self.entries = entries
         self.truncated = truncated
+        self.outOfTime = outOfTime
         self.hash = hash
         self.captureMs = captureMs
     }
@@ -78,7 +82,7 @@ public enum AXSearch {
         wokenPIDs.markWoken(pid)
     }
 
-    /// Snapshot one element for pre-action staleness verification (`ElementCheck.changed`).
+    /// Snapshot one element for the check before acting on it (`ElementCheck.refusal`).
     public static func snapshot(_ n: AXNode) -> ElementSnapshot? {
         let role = n.role
         guard !role.isEmpty, let f = n.frame else { return nil }
@@ -144,7 +148,7 @@ public enum AXSearch {
         let activeMapping = mapping ?? defaultMapping(for: pid)
         let effectiveMaxNodes = activeFilter != nil ? max(maxNodes, 7500) : maxNodes
         let effectiveDeadline = activeFilter != nil ? max(deadlineSeconds, 0.70) : deadlineSeconds
-        var (found, hitBudget, seenNodes) = collect(
+        var (found, hitBudget, outOfTime, seenNodes) = collect(
             pid: pid,
             mapping: activeMapping,
             limit: limit * 3,
@@ -161,7 +165,7 @@ public enum AXSearch {
             for delay in [0.15, 0.25, 0.35] {
                 Thread.sleep(forTimeInterval: delay)
                 _ = appRoot.enableElectronAccessibility()
-                (found, hitBudget, seenNodes) = collect(
+                (found, hitBudget, outOfTime, seenNodes) = collect(
                     pid: pid,
                     mapping: activeMapping,
                     limit: limit * 3,
@@ -251,6 +255,7 @@ public enum AXSearch {
             pid: targetApp.processIdentifier,
             entries: numbered,
             truncated: cut || hitBudget || found.count >= limit * 3,
+            outOfTime: outOfTime,
             hash: hash,
             captureMs: (elapsedMs * 10).rounded() / 10
         )
@@ -309,7 +314,7 @@ public enum AXSearch {
         maxNodes: Int,
         messagingTimeout: Float,
         deadlineSeconds: Double
-    ) -> (elements: [CollectedItem], hitBudget: Bool, seenNodes: Int) {
+    ) -> (elements: [CollectedItem], hitBudget: Bool, outOfTime: Bool, seenNodes: Int) {
         let root = AXNode.application(pid: pid, timeout: messagingTimeout)
         var effectiveMaxNodes = maxNodes
         var deadline = ProcessInfo.processInfo.systemUptime + deadlineSeconds
@@ -470,8 +475,10 @@ public enum AXSearch {
 
         var seen = 0
         var hitBudget = false
+        var outOfTime = false
         while let (n, ancestor, dialog, inherited, isRoot, inWebArea) = stack.popLast() {
-            if seen >= effectiveMaxNodes || ProcessInfo.processInfo.systemUptime >= deadline {
+            outOfTime = ProcessInfo.processInfo.systemUptime >= deadline
+            if seen >= effectiveMaxNodes || outOfTime {
                 hitBudget = true
                 break
             }
@@ -505,9 +512,9 @@ public enum AXSearch {
         }
         if filter != nil {
             let matched = !filterExactOut.isEmpty ? filterExactOut : filterPartialOut
-            return (matched, hitBudget, seen)
+            return (matched, hitBudget, outOfTime, seen)
         }
-        return (textInputsOut + webInteractiveOut + chromeInteractiveOut + webInfoOut + chromeInfoOut, hitBudget, seen)
+        return (textInputsOut + webInteractiveOut + chromeInteractiveOut + webInfoOut + chromeInfoOut, hitBudget, outOfTime, seen)
     }
 
     static func transientRoots(_ root: AXNode, windows: [AXNode]) -> [(node: AXNode, layer: String)] {

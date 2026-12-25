@@ -58,7 +58,7 @@ private final class OtherMachine {
     }
 
     var submitted: [String] {
-        received.compactMap { if case .submit(let text, _) = $0 { text } else { nil } }
+        received.compactMap { if case .submit(let text, _, _) = $0 { text } else { nil } }
     }
 
     var killSwitches: Int {
@@ -328,17 +328,6 @@ struct RemoteCoreTests {
         #expect(app.settings.load().vadSilenceMs == 1234, "this Mac's own settings can still be changed")
     }
 
-    @Test("Using this Mac never stops a task on another machine")
-    func takeover() async throws {
-        let other = await OtherMachine()
-        other.state.isTurnRunning = true
-        let app = try MacApp()
-        await app.pair(with: other)
-        #expect(app.controller.core.isTurnRunning)
-        #expect(!app.controller.inputMonitor.agentBusy())
-        #expect(app.controller.inputMonitor.onUserTakeover == nil)
-    }
-
     @Test("Forgetting the other machine goes back to this Mac, with its own settings and memory")
     func forgetting() async throws {
         let other = await OtherMachine()
@@ -354,7 +343,6 @@ struct RemoteCoreTests {
         #expect(app.controller.config.modelID == "local-model")
         #expect(app.controller.profileText.isEmpty)
         #expect(!app.settings.load().usesRemoteCore)
-        #expect(app.controller.inputMonitor.onUserTakeover != nil)
         other.say(.memory(.profile("too late")))
         try await Task.sleep(for: .milliseconds(50))
         #expect(app.controller.profileText.isEmpty)

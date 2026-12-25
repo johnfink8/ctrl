@@ -139,7 +139,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "browser",
-            description: "Native macOS web browser control: list open tabs (`action=\"tabs\"`), switch tabs (`action=\"switch_tab\"` by `tab_index` or `title_contains`), close a tab (`action=\"close_tab\"`), or read the active web page's headings, tabs, links, buttons, and text directly via Accessibility (`action=\"read_page\"`, optional `filter`). Prefer `read_page` or `get_ax_elements(filter=...)` over blind scrolling on web pages.",
+            description: "Native macOS web browser control: list open tabs (`action=\"tabs\"`), switch tabs (`action=\"switch_tab\"` by `tab_index` or `title_contains`), close a tab (`action=\"close_tab\"`), or read the active web page (`action=\"read_page\"`). `read_page` gives you the whole page as clean text, whatever part of it is on screen: headings with #, links in [brackets], one paragraph per line, without menus, page header, footer and buttons. A long page comes in parts of about 20,000 characters; to read on, call it again with the `offset` it gives you. Read the page rather than guessing at filters. `filter` searches the whole page, menus and buttons included, for the lines that match some words best.",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -162,7 +162,11 @@ public enum ToolRegistry {
                     ],
                     "filter": [
                         "type": "string",
-                        "description": "For read_page: optional keyword filter to jump to matching sections/links/headings.",
+                        "description": "For read_page: words to search the whole page for, instead of reading it.",
+                    ],
+                    "offset": [
+                        "type": "integer",
+                        "description": "For read_page without a filter: where to go on in a long page, from the part before.",
                     ],
                 ],
                 "required": ["action"],
@@ -256,16 +260,20 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "open_app",
-            description: "Launch or bring to front a macOS application (by name or bundle ID, e.g. \"Safari\", \"Terminal\") or open a local folder in Finder (e.g. \"Downloads\", \"~/Documents\").",
+            description: "Launch or bring to front a macOS application (by name or bundle ID, e.g. \"Safari\", \"Terminal\") or open a local folder in Finder (e.g. \"Downloads\", \"~/Documents\"). With `path`, open that file, in `app` or in the app it normally opens in.",
             parameters: [
                 "type": "object",
                 "properties": [
                     "app": [
                         "type": "string",
-                        "description": "Application name, bundle ID, or folder path.",
+                        "description": "Application name, bundle ID, or folder path. Optional with `path`.",
+                    ],
+                    "path": [
+                        "type": "string",
+                        "description": "Full path of a file to open.",
                     ],
                 ],
-                "required": ["app"],
+                "required": [],
             ]
         ),
         ToolDefinition(
@@ -352,7 +360,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "run_command",
-            description: "Execute a quick, lightweight local macOS shell check via `/bin/zsh -c` (e.g. `git status`, checking if a file exists, listing a directory) or a specific command the user explicitly asked to run, returning its exit code, stdout, and stderr. You are a macOS desktop operator — NOT a general-purpose AI coding tool — so do NOT run general-purpose dev/build/test/code-editing commands on your own. Always pass `cwd` when targeting a repo (defaults to an empty scratch dir `/tmp/ctrl-scratch`). NEVER use `run_command` to launch apps (`open -a`), open URLs (`open http...`), or `sleep`-poll waiting for another app or review.",
+            description: "Execute a quick, lightweight local macOS shell check via `/bin/zsh -c` (e.g. `git status`, checking if a file exists, listing a directory) or a specific command the user explicitly asked to run, returning its exit code, stdout, and stderr. A command still running after 1 second moves to the background: you get its id at once, and its result is sent to you when it finishes, so slow commands are fine and need no `timeout` wrapper, `nohup` or `&`. Commands run for as long as they take; use `background` to see what one has printed so far or to stop it. Output longer than about 30,000 characters is shortened in the middle and comes with the path of a file that has all of it. You are a macOS desktop operator — NOT a general-purpose AI coding tool — so do NOT run general-purpose dev/build/test/code-editing commands on your own. Always pass `cwd` when targeting a repo (defaults to an empty scratch dir `/tmp/ctrl-scratch`). NEVER use `run_command` to launch apps (`open -a`), open URLs (`open http...`), or `sleep`-poll waiting for another app or review.",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -366,10 +374,29 @@ public enum ToolRegistry {
                     ],
                     "timeout_seconds": [
                         "type": "integer",
-                        "description": "Optional wall-clock timeout in seconds (1..120, default 30).",
+                        "description": "Stop the command after this many seconds. Omit to let it run until it is done.",
                     ],
                 ],
                 "required": ["command"],
+            ]
+        ),
+        ToolDefinition(
+            name: "background",
+            description: "See and control what is running in the background (`b1`, `b2`, …). `action=\"list\"`: everything running, for how long, and when each command last printed something. `action=\"output\"` with `id`: what a command has printed since you last looked, while it runs on. `action=\"stop\"` with `id`: stop it and get what it had printed. Results come to you by themselves when work finishes, so use this to find out how something is going or why it takes so long, or to end it, not to wait for it.",
+            parameters: [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["list", "output", "stop"],
+                        "description": "What to do.",
+                    ],
+                    "id": [
+                        "type": "string",
+                        "description": "For output and stop: the id of the work, e.g. \"b1\".",
+                    ],
+                ],
+                "required": ["action"],
             ]
         ),
         ToolDefinition(
@@ -451,6 +478,10 @@ public enum ToolRegistry {
                         "type": "string",
                         "description": "For action=\"write_image\": path to a local image file (PNG/JPEG/TIFF/WebP/HEIC) to copy to the clipboard.",
                     ],
+                    "offset": [
+                        "type": "integer",
+                        "description": "For action=\"read\": where to go on in a long text, from the part before.",
+                    ],
                 ],
                 "required": ["action"],
             ]
@@ -486,7 +517,7 @@ public enum ToolRegistry {
                     ],
                     "content": [
                         "type": "string",
-                        "description": "For action=\"write\": full consolidated markdown body of the skill (max 3200 chars).",
+                        "description": "For action=\"write\": full consolidated markdown body of the skill.",
                     ],
                 ],
                 "required": ["action"],
@@ -527,7 +558,11 @@ public enum ToolRegistry {
                     ],
                     "limit": [
                         "type": "integer",
-                        "description": "Maximum sessions or transcript messages to return (default 5 for search/list, 20 for thread_id, max 40).",
+                        "description": "How many sessions (default 5, max 20) or messages of a session (default 40, the newest) to return.",
+                    ],
+                    "offset": [
+                        "type": "integer",
+                        "description": "With thread_id: skip this many of the newest messages, to read older ones.",
                     ],
                 ],
                 "required": [],
@@ -549,7 +584,7 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "watch",
-            description: "Manage lightweight, zero-LLM event-driven background watchers (`action=\"create\"`, `\"list\"`, or `\"cancel\"`). Use whenever the user says \"let me know when X finishes\", \"remind me in N minutes\", or \"when Claude writes the review file, send it to Antigravity\". Supports `kind=\"timer\"` (`delay_seconds`), `kind=\"file\"` (`target` path + `condition=\"exists\"|\"changed\"|\"new_file\"|\"contains\"`, optional `pattern`), `kind=\"process\"` (`target` PID or name, `condition=\"exits\"`), and `kind=\"window\"` (`target` app + `condition=\"title_contains\"|\"title_changes\"|\"ax_contains\"|\"ax_disappears\"|\"ax_idle\"`). Set `wakeup=\"notify\"` (default) to alert the user directly with zero LLM calls, or `wakeup=\"agent\"` with `on_trigger` to wake ctrl to perform a follow-up action when it fires. Never `sleep`-poll in `run_command` — set a `watch` in one turn and return immediately.",
+            description: "Manage lightweight, zero-LLM event-driven background watchers (`action=\"create\"`, `\"list\"`, or `\"cancel\"`). Use whenever the user says \"let me know when X finishes\", \"remind me in N minutes\", or \"when Claude writes the review file, send it to Antigravity\". Supports `kind=\"timer\"` (`delay_seconds`, or `at` for a time of day or a date), `kind=\"file\"` (`target` path + `condition=\"exists\"|\"changed\"|\"new_file\"|\"contains\"`, optional `pattern`), `kind=\"process\"` (`target` PID or name, `condition=\"exits\"`), and `kind=\"window\"` (`target` app + `condition=\"title_contains\"|\"title_changes\"|\"ax_contains\"|\"ax_disappears\"|\"ax_idle\"`). Set `wakeup=\"notify\"` (default) to alert the user directly with zero LLM calls, or `wakeup=\"agent\"` with `on_trigger` to wake ctrl to perform a follow-up action when it fires. Never `sleep`-poll in `run_command` — set a `watch` in one turn and return immediately. A watch waits for as long as it takes, days if need be, and survives a restart of ctrl.",
             parameters: [
                 "type": "object",
                 "properties": [
@@ -582,15 +617,19 @@ public enum ToolRegistry {
                     ],
                     "delay_seconds": [
                         "type": "integer",
-                        "description": "For kind=\"timer\": countdown seconds (1..86400).",
+                        "description": "For kind=\"timer\": countdown in seconds.",
+                    ],
+                    "at": [
+                        "type": "string",
+                        "description": "For kind=\"timer\", instead of delay_seconds: when to go off, in local time, as \"2026-12-25 09:00\" or \"09:00\" (the next time it is nine).",
                     ],
                     "timeout_seconds": [
                         "type": "integer",
-                        "description": "Optional max watch duration in seconds for file/process/window watches (5..86400, default 1800).",
+                        "description": "For file/process/window watches, only if there is a point in giving up: how many seconds to wait at most.",
                     ],
                     "idle_seconds": [
                         "type": "integer",
-                        "description": "For condition=\"ax_idle\": how many seconds the app's UI must stay unchanged before firing (2..120, default 6).",
+                        "description": "For condition=\"ax_idle\": how many seconds the app's UI must stay unchanged before firing (default 6).",
                     ],
                     "wakeup": [
                         "type": "string",

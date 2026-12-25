@@ -105,16 +105,29 @@ public final class DesktopExecutor: @unchecked Sendable {
 
     // MARK: - AX Actions
 
-    /// Press a previously listed AX element after verifying it has not shifted or vanished.
-    public func axPress(entry: ElementEntry<AXNode>) -> ToolExecutionResult {
-        if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
-            return ToolExecutionResult(
-                ok: false,
-                errorCode: "stale_target",
-                detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)",
-                via: "none"
-            )
+    /// The refusal for a control that is no longer what the agent was shown, or nil.
+    public func stale(_ entry: ElementEntry<AXNode>, pressing: Bool = false) -> ToolExecutionResult? {
+        var now = AXSearch.snapshot(entry.ref)
+        if now == nil {
+            // A busy app does not answer in time, which looks the same as a control that is gone.
+            usleep(300_000)
+            now = AXSearch.snapshot(entry.ref)
         }
+        guard let reason = ElementCheck.refusal(entry.snapshot, now, pressing: pressing) else { return nil }
+        var data: [String: String] = [:]
+        if let app = NSRunningApplication(processIdentifier: entry.snapshot.pid)?.localizedName { data["app"] = app }
+        return ToolExecutionResult(
+            ok: false,
+            errorCode: "stale_target",
+            detail: "Did not use #\(entry.info.n ?? 0) '\(entry.info.displayName)': \(reason).",
+            via: "none",
+            data: data
+        )
+    }
+
+    /// Press a previously listed AX element if it is still what it was.
+    public func axPress(entry: ElementEntry<AXNode>) -> ToolExecutionResult {
+        if let stale = stale(entry, pressing: true) { return stale }
         if dryRun {
             return ToolExecutionResult(
                 ok: true,
@@ -151,11 +164,11 @@ public final class DesktopExecutor: @unchecked Sendable {
                 // macOS frequently returns kAXErrorCannotComplete when a button press legitimately
                 // opens a modal sheet/dialog or navigates away. NEVER fall through to a second
                 // coordinate click (which would double-press the button or click the new dialog).
-                let postCheck = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref))
+                let since = ElementCheck.refusal(entry.snapshot, AXSearch.snapshot(entry.ref), pressing: true)
                 return ToolExecutionResult(
                     ok: true,
-                    detail: postCheck != nil
-                        ? "Pressed #\(entry.info.n ?? 0) '\(entry.info.displayName)' (UI changed: \(postCheck!))"
+                    detail: since != nil
+                        ? "Pressed #\(entry.info.n ?? 0) '\(entry.info.displayName)' (since then, \(since!))"
                         : "Pressed #\(entry.info.n ?? 0) '\(entry.info.displayName)' (macOS reported cannotComplete; did not double-click)",
                     via: "ax-press-unconfirmed",
                     data: entry.ref.summary
@@ -207,14 +220,7 @@ public final class DesktopExecutor: @unchecked Sendable {
                 via: "none"
             )
         }
-        if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
-            return ToolExecutionResult(
-                ok: false,
-                errorCode: "stale_target",
-                detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)",
-                via: "none"
-            )
-        }
+        if let stale = stale(entry) { return stale }
         let normalizedMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if normalizedMode == "insert_at_cursor" || normalizedMode == "insert" {
             let res = axInsertText(entry: entry, text: text, afterText: nil, beforeText: nil, line: nil, atLineEnd: false)
@@ -256,7 +262,7 @@ public final class DesktopExecutor: @unchecked Sendable {
             // - replace: select-all + delete ONLY if the field currently has text (or AXValue is unreadable),
             //            so we never splice mid-sentence AND never fire stray Cmd+A on an empty field;
             // - append:  jump caret to the end (Cmd+Down) so text lands at the end, never mid-sentence.
-            guard let center = entry.snapshot.center else {
+            guard let center = AXSearch.snapshot(entry.ref)?.center ?? entry.snapshot.center else {
                 return ToolExecutionResult(
                     ok: false,
                     errorCode: "ax_set_value_failed",
@@ -391,7 +397,7 @@ public final class DesktopExecutor: @unchecked Sendable {
                     return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user before pressing Return", via: "cancelled")
                 }
                 do {
-                    if via == "ax-set-value", let center = entry.snapshot.center {
+                    if via == "ax-set-value", let center = AXSearch.snapshot(entry.ref)?.center ?? entry.snapshot.center {
                         if let blocked = ensureWindowUnobstructed(at: center, targetPID: entry.snapshot.pid) {
                             return blocked
                         }
@@ -686,9 +692,7 @@ public final class DesktopExecutor: @unchecked Sendable {
         if entry.ref.isSecure {
             return ToolExecutionResult(ok: false, errorCode: "secure_field_refused", detail: "Refused to read password/secure text field.", via: "none")
         }
-        if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
-            return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)", via: "none")
-        }
+        if let stale = stale(entry) { return stale }
         let readRes = Self.readFieldTextDetailed(node: entry.ref)
         guard let full = readRes.text else {
             return ToolExecutionResult(ok: false, errorCode: "ax_text_unreadable", detail: "Element #\(entry.info.n ?? 0) does not expose readable AX text.", via: "none")
@@ -740,9 +744,7 @@ public final class DesktopExecutor: @unchecked Sendable {
         if entry.ref.isSecure {
             return ToolExecutionResult(ok: false, errorCode: "secure_field_refused", detail: "Refused to select inside password/secure text field.", via: "none")
         }
-        if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
-            return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)", via: "none")
-        }
+        if let stale = stale(entry) { return stale }
         let targetRange: NSRange
         if let loc = location, matchText == nil, line == nil {
             let len = length ?? 0
@@ -855,9 +857,7 @@ public final class DesktopExecutor: @unchecked Sendable {
         if entry.ref.isSecure {
             return ToolExecutionResult(ok: false, errorCode: "secure_field_refused", detail: "Refused to write to password/secure text field.", via: "none")
         }
-        if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
-            return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)", via: "none")
-        }
+        if let stale = stale(entry) { return stale }
 
         let beforeFull = Self.readFieldText(node: entry.ref)
         let insertOffset: Int
@@ -1033,9 +1033,7 @@ public final class DesktopExecutor: @unchecked Sendable {
         if entry.ref.isSecure {
             return ToolExecutionResult(ok: false, errorCode: "secure_field_refused", detail: "Refused to edit password/secure text field.", via: "none")
         }
-        if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
-            return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)", via: "none")
-        }
+        if let stale = stale(entry) { return stale }
         guard let selRange = entry.ref.selectedTextRange else {
             return ToolExecutionResult(ok: false, errorCode: "no_selection", detail: "Element #\(entry.info.n ?? 0) does not expose a current text selection. Call ax_text(action=\"select\") first.", via: "none")
         }
@@ -1138,9 +1136,7 @@ public final class DesktopExecutor: @unchecked Sendable {
         if entry.ref.isSecure {
             return ToolExecutionResult(ok: false, errorCode: "secure_field_refused", detail: "Refused to copy from password/secure text field.", via: "none")
         }
-        if let reason = ElementCheck.changed(entry.snapshot, AXSearch.snapshot(entry.ref)) {
-            return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Element #\(entry.info.n ?? 0) is stale: \(reason)", via: "none")
-        }
+        if let stale = stale(entry) { return stale }
         let copied: String
         let scope: String
         if !entireField, let sel = entry.ref.selectedText, !sel.isEmpty {
@@ -1164,13 +1160,16 @@ public final class DesktopExecutor: @unchecked Sendable {
                 return ToolExecutionResult(ok: false, errorCode: "clipboard_write_failed", detail: "Read \(copied.count) chars from #\(entry.info.n ?? 0) but failed to write clipboard.", via: "ax-copy")
             }
         }
+        let part = TextPart(of: copied)
         return ToolExecutionResult(
             ok: true,
             detail: dryRun
                 ? "Dry-run: would copy \(copied.count) chars (\(scope)) from #\(entry.info.n ?? 0)"
                 : "Copied \(copied.count) chars (\(scope)) from #\(entry.info.n ?? 0)\(toClipboard ? " to clipboard" : "")",
             via: dryRun ? "dry-run" : "ax-element-copy",
-            data: ["text": String(copied.prefix(8000)), "length": "\(copied.count)", "scope": scope]
+            data: ["text": part.text, "length": "\(copied.count)", "scope": scope].merging(part.note.map { _ in
+                ["note": "Only the first \(part.text.count) of \(copied.count) characters are shown here. ax_text(action=\"read\") gives the rest in parts."]
+            } ?? [:]) { $1 }
         )
     }
 
@@ -1543,6 +1542,51 @@ public final class DesktopExecutor: @unchecked Sendable {
         return launchTarget(target, activate: activate)
     }
 
+    /// Opens a file or folder in `app`, or in the app macOS opens it with.
+    public func openFile(_ rawPath: String, app: String?, excludedBundleIDs: [String]) -> ToolExecutionResult {
+        let path = ((rawPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath as NSString).standardizingPath
+        guard path.hasPrefix("/") else {
+            return ToolExecutionResult(ok: false, errorCode: "open_not_found", detail: "Give the full path of '\(rawPath)'.", via: "none")
+        }
+        let file = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: path) else {
+            return ToolExecutionResult(ok: false, errorCode: "open_not_found", detail: "There is no \(path)", via: "none")
+        }
+        let opener: URL
+        if let app {
+            guard let found = Self.application(app) else {
+                return ToolExecutionResult(ok: false, errorCode: "open_not_found", detail: "Could not find app '\(app)'", via: "none")
+            }
+            opener = found
+        } else if path.lowercased().hasSuffix(".app") {
+            opener = file
+        } else {
+            guard let usual = NSWorkspace.shared.urlForApplication(toOpen: file) else {
+                return ToolExecutionResult(ok: false, errorCode: "open_failed", detail: "No app is set to open \(path). Name one with app.", via: "none")
+            }
+            opener = usual
+        }
+        let name = opener.deletingPathExtension().lastPathComponent
+        if SafetyGate.isExcluded(bundleID: Bundle(url: opener)?.bundleIdentifier, appName: name, excludedBundleIDs: excludedBundleIDs) {
+            return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "\(path) would open in \(name), which is in Excluded Apps.", via: "none")
+        }
+        let target: OpenTarget = opener == file ? .app(path: path) : .file(path: path, app: opener.path)
+        if dryRun {
+            return ToolExecutionResult(ok: true, detail: "Dry-run: would open \(target)", via: "dry-run")
+        }
+        return launchTarget(target, activate: true)
+    }
+
+    private static func application(_ name: String) -> URL? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let listed = OpenTarget.resolve(
+            name, home: home, isFolder: { _ in false },
+            list: { (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? [] }
+        )
+        if case .app(let path)? = listed ?? ApplicationNames.installed(name) { return URL(fileURLWithPath: path) }
+        return Apps.find(name)?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: name)
+    }
+
     public func openURL(_ rawURL: String, activate: Bool = true) -> ToolExecutionResult {
         let url: URL
         do {
@@ -1728,6 +1772,21 @@ public final class DesktopExecutor: @unchecked Sendable {
         }
     }
 
+    /// macOS reports back once the app has started, which can take a while the first time.
+    private func waitForOpening(_ target: OpenTarget, _ done: DispatchSemaphore) -> ToolExecutionResult? {
+        let deadline = Date().addingTimeInterval(30)
+        while done.wait(timeout: .now() + 0.05) == .timedOut {
+            if isCancelled {
+                return ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Cancelled by user while opening \(target)", via: "cancelled")
+            }
+            if Date() > deadline {
+                let detail = "\(target) has not finished opening after 30 seconds. macOS may be asking the user something."
+                return ToolExecutionResult(ok: false, errorCode: "open_timeout", detail: detail, via: "nsworkspace")
+            }
+        }
+        return nil
+    }
+
     private func launchTarget(_ target: OpenTarget, activate: Bool) -> ToolExecutionResult {
         let ws = NSWorkspace.shared
         let cfg = NSWorkspace.OpenConfiguration()
@@ -1742,18 +1801,21 @@ public final class DesktopExecutor: @unchecked Sendable {
                 box.error = e
                 done.signal()
             }
-        case .app(let path):
+        case .app(let path), .file(_, let path):
             let appURL = URL(fileURLWithPath: path)
             let expectedBundleID = Bundle(url: appURL)?.bundleIdentifier?.lowercased()
             let wasAlreadyFront = expectedBundleID != nil &&
                 NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() == expectedBundleID
-            ws.openApplication(at: appURL, configuration: cfg) { _, e in
+            let finished: @Sendable (NSRunningApplication?, (any Error)?) -> Void = { _, e in
                 box.error = e
                 done.signal()
             }
-            if done.wait(timeout: .now() + 5) == .timedOut {
-                return ToolExecutionResult(ok: false, errorCode: "open_timeout", detail: "Timed out opening \(target)", via: "nsworkspace")
+            if case .file(let file, _) = target {
+                ws.open([URL(fileURLWithPath: file)], withApplicationAt: appURL, configuration: cfg, completionHandler: finished)
+            } else {
+                ws.openApplication(at: appURL, configuration: cfg, completionHandler: finished)
             }
+            if let unfinished = waitForOpening(target, done) { return unfinished }
             if let err = box.error {
                 return ToolExecutionResult(ok: false, errorCode: "open_failed", detail: err.localizedDescription, via: "nsworkspace")
             }
@@ -1777,9 +1839,7 @@ public final class DesktopExecutor: @unchecked Sendable {
                 done.signal()
             }
         }
-        if done.wait(timeout: .now() + 5) == .timedOut {
-            return ToolExecutionResult(ok: false, errorCode: "open_timeout", detail: "Timed out opening \(target)", via: "nsworkspace")
-        }
+        if let unfinished = waitForOpening(target, done) { return unfinished }
         if let err = box.error {
             return ToolExecutionResult(ok: false, errorCode: "open_failed", detail: err.localizedDescription, via: "nsworkspace")
         }

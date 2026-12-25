@@ -528,22 +528,12 @@ public enum SafetyGate {
                     }
                 }
 
-                // 7. `open -a` / `open -b` / `open http...` bypasses
-                if verbLower == "open" {
-                    let usesAppFlag = argsLower.contains("-a") || argsLower.contains("-b")
-                    let opensURL = argsLower.contains(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") || $0.hasPrefix("mailto:") })
-                    if usesAppFlag {
-                        return .hardDeny(
-                            risk: .excludedApp,
-                            reason: "Use the `open_app` tool to launch or focus macOS apps instead of `run_command(\"open -a/-b ...\")`."
-                        )
-                    }
-                    if opensURL {
-                        return .hardDeny(
-                            risk: .urlExfiltration,
-                            reason: "Use the `open_url` tool to open web/mailto links instead of `run_command(\"open ...\")`."
-                        )
-                    }
+                // 7. `open http...` bypasses the checks on `open_url`
+                if verbLower == "open", argsLower.contains(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") || $0.hasPrefix("mailto:") }) {
+                    return .hardDeny(
+                        risk: .urlExfiltration,
+                        reason: "Use the `open_url` tool to open web/mailto links instead of `run_command(\"open ...\")`."
+                    )
                 }
 
                 prevPipedSegment = cmdText
@@ -1026,20 +1016,12 @@ public enum SafetyGate {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return .allow }
 
         let normalizedTarget = normalizeURLForComparison(url.absoluteString)
-        let decodedURL = (rawURL.removingPercentEncoding ?? rawURL).lowercased()
 
         // #9: Allow opening the exact URL currently on the clipboard (e.g. "open the link I just copied").
         if let clip = recentClipboardText?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
             if let clipURL = try? OpenTarget.linkURL(clip),
                normalizeURLForComparison(clipURL.absoluteString) == normalizedTarget {
                 return .allow
-            }
-            // Still refuse embedding clipboard text/tokens inside a DIFFERENT URL (path, query, or fragment).
-            if containsClipboardLeak(urlLower: decodedURL, rawURL: rawURL, clipboard: clip) {
-                return .hardDeny(
-                    risk: .urlExfiltration,
-                    reason: "Refused URL containing recently read clipboard data: \(url.absoluteString.prefix(140))"
-                )
             }
         }
 

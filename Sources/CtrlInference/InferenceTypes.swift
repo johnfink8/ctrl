@@ -7,6 +7,8 @@ public struct ModelInfo: Codable, Equatable, Sendable {
     public var id: String
     public var status: String?
     public var nCtx: Int?
+    /// The most the model can write in one reply, for servers that say so.
+    public var maxOutput: Int?
     public var inputModalities: [String]
     public var outputModalities: [String]
     public var thinkingOff: Bool?
@@ -15,6 +17,7 @@ public struct ModelInfo: Codable, Equatable, Sendable {
         id: String,
         status: String? = nil,
         nCtx: Int? = nil,
+        maxOutput: Int? = nil,
         inputModalities: [String] = [],
         outputModalities: [String] = [],
         thinkingOff: Bool? = nil
@@ -22,6 +25,7 @@ public struct ModelInfo: Codable, Equatable, Sendable {
         self.id = id
         self.status = status
         self.nCtx = nCtx
+        self.maxOutput = maxOutput
         self.inputModalities = inputModalities
         self.outputModalities = outputModalities
         self.thinkingOff = thinkingOff
@@ -37,6 +41,8 @@ public struct ModelInfo: Codable, Equatable, Sendable {
         case meta
         case architecture
         case nCtx = "n_ctx"
+        case maxInput = "max_input_tokens"
+        case maxOutput = "max_tokens"
         case inputModalities = "input_modalities"
         case outputModalities = "output_modalities"
         case thinkingOff = "thinking_off"
@@ -68,7 +74,8 @@ public struct ModelInfo: Codable, Equatable, Sendable {
         }
         let meta = try? c.decodeIfPresent(MetaObject.self, forKey: .meta)
         let arch = try? c.decodeIfPresent(ArchitectureObject.self, forKey: .architecture)
-        nCtx = (try? c.decodeIfPresent(Int.self, forKey: .nCtx)) ?? meta?.n_ctx
+        nCtx = (try? c.decodeIfPresent(Int.self, forKey: .nCtx)) ?? meta?.n_ctx ?? (try? c.decodeIfPresent(Int.self, forKey: .maxInput))
+        maxOutput = try? c.decodeIfPresent(Int.self, forKey: .maxOutput)
         thinkingOff = (try? c.decodeIfPresent(Bool.self, forKey: .thinkingOff)) ?? meta?.thinking_off
         inputModalities = (try? c.decodeIfPresent([String].self, forKey: .inputModalities))
             ?? arch?.input_modalities ?? []
@@ -81,6 +88,7 @@ public struct ModelInfo: Codable, Equatable, Sendable {
         try c.encode(id, forKey: .id)
         try c.encodeIfPresent(status, forKey: .status)
         try c.encodeIfPresent(nCtx, forKey: .nCtx)
+        try c.encodeIfPresent(maxOutput, forKey: .maxOutput)
         try c.encode(inputModalities, forKey: .inputModalities)
         try c.encode(outputModalities, forKey: .outputModalities)
         try c.encodeIfPresent(thinkingOff, forKey: .thinkingOff)
@@ -146,11 +154,16 @@ public struct ToolCall: Equatable, Sendable {
     }
 }
 
-/// Signed reasoning block returned by Anthropic extended thinking and echoed back
-/// across multi-turn tool-use exchanges so thinking verification succeeds.
+/// What the model thought before a reply. It goes back with the conversation, so that the model knows why it did what
+/// it did. Claude signs its thinking, and checks the signature; other models leave `signature` empty.
 public enum ThinkingBlock: Equatable, Sendable {
     case thinking(text: String, signature: String)
     case redacted(data: String)
+
+    public var isSigned: Bool {
+        if case .thinking(_, let signature) = self { return !signature.isEmpty }
+        return true
+    }
 }
 
 public enum ChatMessage: Equatable, Sendable {
@@ -195,22 +208,24 @@ public struct ChatRequestOptions: Equatable, Sendable {
     public var model: String
     /// Always explicitly sent as `chat_template_kwargs.enable_thinking`.
     public var enableThinking: Bool
+    /// The most to write. `nil` leaves that to the model.
     public var maxTokens: Int?
     public var temperature: Double?
-    public var timeoutSeconds: TimeInterval
+    /// How long the server may send nothing at all before it counts as gone. A reply can take any time it needs.
+    public var silenceLimitSeconds: TimeInterval
 
     public init(
         model: String = Ctrl.defaultModelID,
         enableThinking: Bool = false,
         maxTokens: Int? = nil,
         temperature: Double? = nil,
-        timeoutSeconds: TimeInterval = 15
+        silenceLimitSeconds: TimeInterval = 120
     ) {
         self.model = model
         self.enableThinking = enableThinking
         self.maxTokens = maxTokens
         self.temperature = temperature
-        self.timeoutSeconds = timeoutSeconds
+        self.silenceLimitSeconds = silenceLimitSeconds
     }
 }
 
@@ -313,6 +328,7 @@ public enum InferenceError: Error, LocalizedError, Equatable, CustomStringConver
     case missingModel
     case httpStatus(Int, String)
     case serverError(String)
+    /// The connection closed before the reply was complete.
     case truncatedStream(String)
     case invalidResponse(String)
     case invalidToolArguments(tool: String, raw: String, detail: String)
@@ -328,12 +344,28 @@ public enum InferenceError: Error, LocalizedError, Equatable, CustomStringConver
         case .missingModel: return "no model configured — select or enter a model ID in Settings → Server (or pass --model)"
         case .httpStatus(let code, let body): return "HTTP \(code): \(body.prefix(300))"
         case .serverError(let detail): return "inference engine error: \(detail)"
-        case .truncatedStream(let detail): return "truncated inference stream: \(detail)"
+        case .truncatedStream(let detail): return "the model's reply was cut off: \(detail)"
         case .invalidResponse(let detail): return "invalid server response: \(detail)"
         case .invalidToolArguments(let tool, let raw, let detail):
             return "invalid JSON arguments for tool '\(tool)' (\(detail)): \(raw.prefix(200))"
         case .transport(let detail): return "inference transport error: \(detail)"
         case .refused(let reason): return "the model declined this request: \(reason)"
         }
+    }
+
+    /// Whether asking again can work. The other errors come from the request or the settings, and would come back.
+    public var mayPass: Bool {
+        switch self {
+        case .truncatedStream, .invalidResponse, .serverError, .transport: return true
+        case .httpStatus(let code, _): return [408, 409, 425, 429].contains(code) || code >= 500
+        case .invalidURL, .missingModel, .invalidToolArguments, .refused: return false
+        }
+    }
+
+    /// Whether the conversation has outgrown what the model can read.
+    public var isTooLong: Bool {
+        guard case .httpStatus(let code, let body) = self, code == 400 || code == 413 else { return false }
+        let text = body.lowercased()
+        return code == 413 || text.contains("context") || text.contains("too long") || text.contains("too large")
     }
 }

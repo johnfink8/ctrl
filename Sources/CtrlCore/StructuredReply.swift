@@ -33,7 +33,7 @@ public struct StructuredReply: Codable, Equatable, Sendable {
     /// - Must be a single raw JSON object with no markdown fences or surrounding text.
     /// - When `ttsEnabled == true`: MUST contain both `"speak"` and `"print"` string fields (and no other keys).
     /// - When `ttsEnabled == false`: MUST contain ONLY `"print"` as a string field; ANY `"speak"` key is refused.
-    public static func parse(_ raw: String, ttsEnabled: Bool) throws -> StructuredReply {
+    public static func parse(_ raw: String, ttsEnabled: Bool) throws(StructuredReplyError) -> StructuredReply {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw StructuredReplyError.notJSONObject("empty response")
@@ -90,6 +90,39 @@ public struct StructuredReply: Codable, Equatable, Sendable {
         let printValue = p.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return StructuredReply(speak: speakValue, print: printValue)
+    }
+
+    /// What a reply in the wrong format says: the two texts if they are there, or else all of it. `nil` if it says
+    /// nothing, or if it is JSON that cannot be read and `evenIfBroken` is not set.
+    public init?(asWritten raw: String, ttsEnabled: Bool, evenIfBroken: Bool) {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```"), let firstLine = text.firstIndex(of: "\n") {
+            text = text[firstLine...].replacingOccurrences(of: "```", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.isEmpty else { return nil }
+        func object(_ json: Substring) -> [String: Any]? {
+            (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+        }
+        var fields = object(text[...])
+        if fields == nil, let open = text.firstIndex(of: "{"), let close = text.lastIndex(of: "}"), open < close,
+           let inside = object(text[open...close]), inside["speak"] != nil || inside["print"] != nil {
+            fields = inside
+        }
+        guard let fields else {
+            let broken = text.contains(#/"(speak|print)"\s*:/#)
+            guard evenIfBroken || !broken else { return nil }
+            self.init(speak: ttsEnabled ? text : "", print: text)
+            return
+        }
+        let speak = fields["speak"] as? String
+        let print = fields["print"] as? String
+        if speak == nil && print == nil {
+            let texts = fields.sorted { $0.key < $1.key }.compactMap { $0.value as? String }
+            let whole = texts.isEmpty ? text : texts.joined(separator: "\n\n")
+            self.init(speak: ttsEnabled ? whole : "", print: whole)
+        } else {
+            self.init(speak: ttsEnabled ? speak ?? "" : "", print: ttsEnabled ? print ?? "" : [print, speak].compactMap { $0 }.first { !$0.isEmpty } ?? "")
+        }
     }
 }
 

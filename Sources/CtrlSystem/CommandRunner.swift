@@ -1,6 +1,7 @@
 import CtrlCore
 import Darwin
 import Foundation
+import os
 
 public struct CommandRunResult: Codable, Equatable, Sendable {
     public var ok: Bool
@@ -53,15 +54,10 @@ public struct CommandRunResult: Codable, Equatable, Sendable {
 ///   `~/Library/Preferences/com.ctrl.app.plist`) so shell commands can never plant skills or tamper with settings
 /// - Default empty scratch working directory (`/tmp/ctrl-scratch`) instead of `$HOME` to prevent accidental `rm -rf *` wipes
 /// - Enriched PATH (so GUI-launched `Ctrl.app` finds `/opt/homebrew/bin`, `~/.local/bin`, etc.)
-/// - Bounded head+tail stdout/stderr capture with binary-output suppression (never deadlocks pipes or balloons JSON)
-/// - Process-group (`killpg`) timeout + non-blocking Swift Task cancellation handling backgrounded children cleanly
+/// - Output kept in files (`CommandOutput`), readable while the command runs
+/// - No time limit unless one is asked for, and non-blocking Swift Task cancellation of the whole process group (`killpg`)
 /// - Signal crash reporting (`terminationReason == .uncaughtSignal`)
 public enum CommandRunner {
-    public static let defaultTimeoutSeconds = 30
-    public static let minTimeoutSeconds = 1
-    public static let maxTimeoutSeconds = 120
-    public static let headBytesCap = 8_000
-    public static let tailBytesCap = 4_000
     /// Grace period to wait for stdout/stderr EOF after the shell itself exits cleanly
     /// (prevents `foo &` background children from blocking the turn indefinitely).
     public static let postExitPipeGraceMs = 350
@@ -81,7 +77,8 @@ public enum CommandRunner {
     public static func run(
         command rawCommand: String,
         cwd rawCwd: String? = nil,
-        timeoutSeconds rawTimeout: Int = defaultTimeoutSeconds,
+        timeoutSeconds: Int? = nil,
+        output givenOutput: CommandOutput? = nil,
         dryRun: Bool = false,
         extraProtectedSubpaths: [String] = []
     ) async -> CommandRunResult {
@@ -120,8 +117,6 @@ public enum CommandRunner {
             resolvedCwd = scratch.path
         }
 
-        let timeout = min(max(rawTimeout, minTimeoutSeconds), maxTimeoutSeconds)
-
         if dryRun {
             return CommandRunResult(
                 ok: true,
@@ -156,19 +151,30 @@ public enum CommandRunner {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        let outBuf = BoundedStreamCollector(headCap: headBytesCap, tailCap: tailBytesCap)
-        let errBuf = BoundedStreamCollector(headCap: headBytesCap, tailCap: tailBytesCap)
+        let output: CommandOutput
+        do {
+            output = try givenOutput ?? CommandOutput()
+        } catch {
+            return CommandRunResult(
+                ok: false,
+                exitCode: -1,
+                durationMs: elapsedMs(since: startNanos),
+                cwd: resolvedCwd,
+                error: "Did not run it: there is no place for its output in \(CommandOutput.folder.path) (\(error.localizedDescription))."
+            )
+        }
+        defer { output.finish() }
         let state = ProcessRunState(process: proc)
 
         let ioGroup = DispatchGroup()
         ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            Self.drainHandle(outPipe.fileHandleForReading, into: outBuf)
+            Self.drainHandle(outPipe.fileHandleForReading, into: output.out)
             ioGroup.leave()
         }
         ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            Self.drainHandle(errPipe.fileHandleForReading, into: errBuf)
+            Self.drainHandle(errPipe.fileHandleForReading, into: output.err)
             ioGroup.leave()
         }
 
@@ -198,15 +204,19 @@ public enum CommandRunner {
         let ownPGID = getpgrp()
         let isolatedPGID: pid_t? = (rawPGID > 0 && rawPGID != ownPGID) ? rawPGID : nil
         state.recordStarted(pid: childPID, isolatedPGID: isolatedPGID)
+        track(state, isRunning: true)
+        defer { track(state, isRunning: false) }
 
         // Close parent's write ends immediately so EOF arrives cleanly when child(ren) exit.
         try? outPipe.fileHandleForWriting.close()
         try? errPipe.fileHandleForWriting.close()
 
-        let timeoutTask = Task.detached {
-            try? await Task.sleep(nanoseconds: UInt64(timeout) * 1_000_000_000)
-            guard !Task.isCancelled else { return }
-            state.markTimedOutAndTerminate()
+        let timeoutTask = timeoutSeconds.map { seconds in
+            Task.detached {
+                try? await Task.sleep(for: .seconds(max(1, seconds)))
+                guard !Task.isCancelled else { return }
+                state.markTimedOutAndTerminate()
+            }
         }
 
         await withTaskCancellationHandler {
@@ -225,11 +235,11 @@ public enum CommandRunner {
             state.markCancelledAndTerminate()
         }
 
-        timeoutTask.cancel()
+        timeoutTask?.cancel()
         state.markRunFinished()
 
-        let outRes = outBuf.render()
-        let errRes = errBuf.render()
+        let outRes = output.out.result()
+        let errRes = output.err.result()
         let timedOut = state.wasTimedOut
         let cancelled = state.wasCancelled
         let bgRunning = state.hasBackgroundProcessesRunning
@@ -241,7 +251,7 @@ public enum CommandRunner {
         if cancelled {
             errorMsg = "Command cancelled."
         } else if timedOut {
-            errorMsg = "Command timed out after \(timeout)s."
+            errorMsg = "Stopped at its limit of \(timeoutSeconds ?? 0)s."
         } else if let sig = crashedSignal {
             errorMsg = "Command terminated by signal \(sig)."
         } else if exitCode != 0 {
@@ -358,13 +368,30 @@ public enum CommandRunner {
         return env
     }
 
-    private static func drainHandle(_ handle: FileHandle, into collector: BoundedStreamCollector) {
+    private static func drainHandle(_ handle: FileHandle, into collector: CommandOutput.Stream) {
         while true {
             let chunk = handle.availableData
             if chunk.isEmpty { break }
             collector.append(chunk)
         }
         try? handle.close()
+    }
+
+    private static let running = OSAllocatedUnfairLock<[ObjectIdentifier: ProcessRunState]>(initialState: [:])
+
+    fileprivate static func track(_ state: ProcessRunState, isRunning: Bool) {
+        running.withLock { $0[ObjectIdentifier(state)] = isRunning ? state : nil }
+    }
+
+    /// Ends every command that is still running and waits until it is gone, for at most half a second.
+    /// For quitting: commands have their own process groups and would otherwise carry on without ctrl.
+    public static func stopAllBeforeQuitting() {
+        let states = running.withLock { Array($0.values) }
+        guard !states.isEmpty else { return }
+        CtrlLogger.shared.info("command", "Stopping \(states.count) running command(s) before quitting")
+        for state in states { state.markCancelledAndTerminate() }
+        let deadline = Date().addingTimeInterval(0.5)
+        while Date() < deadline, states.contains(where: \.isAlive) { usleep(10_000) }
     }
 
     /// Non-blocking termination of the child process group (via `killpg`) plus any descendants via `proc_listchildpids`.
@@ -468,6 +495,13 @@ private final class ProcessRunState: @unchecked Sendable {
         self.rootPID = pid
         self.isolatedPGID = isolatedPGID
         lock.unlock()
+    }
+
+    var isAlive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let isolatedPGID, Darwin.killpg(isolatedPGID, 0) == 0 { return true }
+        return rootPID > 0 && Darwin.kill(rootPID, 0) == 0
     }
 
     func attachContinuation(_ cont: CheckedContinuation<Void, Never>, ioGroup: DispatchGroup) {
@@ -593,86 +627,5 @@ private final class ProcessRunState: @unchecked Sendable {
         continuation = nil
         lock.unlock()
         cont.resume()
-    }
-}
-
-/// Bounded head + tail byte collector with binary-output suppression so giant or binary stdout/stderr
-/// streams never blow memory, deadlock pipes, or balloon JSON output (#9).
-private final class BoundedStreamCollector: @unchecked Sendable {
-    private let lock = NSLock()
-    private let headCap: Int
-    private let tailCap: Int
-    private var head = Data()
-    private var tail = Data()
-    private var totalBytes = 0
-
-    init(headCap: Int, tailCap: Int) {
-        self.headCap = headCap
-        self.tailCap = tailCap
-    }
-
-    func append(_ chunk: Data) {
-        guard !chunk.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        totalBytes += chunk.count
-        if head.count < headCap {
-            let need = headCap - head.count
-            if chunk.count <= need {
-                head.append(chunk)
-                return
-            }
-            head.append(chunk.prefix(need))
-            let overflow = chunk.dropFirst(need)
-            appendTail(overflow)
-        } else {
-            appendTail(chunk)
-        }
-    }
-
-    private func appendTail(_ slice: Data.SubSequence) {
-        if slice.count >= tailCap {
-            tail = Data(slice.suffix(tailCap))
-        } else {
-            tail.append(contentsOf: slice)
-            if tail.count > tailCap {
-                tail.removeFirst(tail.count - tailCap)
-            }
-        }
-    }
-
-    func render() -> (text: String, truncated: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard totalBytes > 0 else { return ("", false) }
-
-        if Self.looksBinary(head) || Self.looksBinary(tail) {
-            return ("[Binary output suppressed: \(totalBytes) bytes]", true)
-        }
-
-        if totalBytes <= headCap + tailCap {
-            var combined = head
-            combined.append(tail)
-            return (String(decoding: combined, as: UTF8.self), false)
-        }
-        let omitted = max(0, totalBytes - head.count - tail.count)
-        let headStr = String(decoding: head, as: UTF8.self)
-        let tailStr = String(decoding: tail, as: UTF8.self)
-        return ("\(headStr)\n...[truncated \(omitted) bytes]...\n\(tailStr)", true)
-    }
-
-    /// Detects NUL bytes or high ratio (>20%) of non-printable control bytes so binary output
-    /// never expands 6x into `\u0000` JSON escapes.
-    private static func looksBinary(_ data: Data) -> Bool {
-        guard !data.isEmpty else { return false }
-        let sample = data.prefix(4096)
-        var controlCount = 0
-        for b in sample {
-            if b == 0 { return true }
-            if b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D && b != 0x1B {
-                controlCount += 1
-            }
-        }
-        return Double(controlCount) / Double(sample.count) > 0.20
     }
 }

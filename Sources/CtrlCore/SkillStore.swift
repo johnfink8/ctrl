@@ -46,18 +46,6 @@ public struct SkillDocument: Codable, Equatable, Sendable {
     }
 }
 
-public struct SkillReadResult: Equatable, Sendable {
-    public var document: SkillDocument
-    public var truncated: Bool
-    public var originalBodyLength: Int
-
-    public init(document: SkillDocument, truncated: Bool, originalBodyLength: Int) {
-        self.document = document
-        self.truncated = truncated
-        self.originalBodyLength = originalBodyLength
-    }
-}
-
 public struct PendingSkillDocument: Codable, Equatable, Sendable {
     public var document: SkillDocument
     public var reason: String
@@ -79,7 +67,7 @@ public struct SkillScanResult: Equatable, Sendable {
 }
 
 public struct Zone1SkillContext: Equatable, Sendable {
-    /// Full bodies of `category == .preference` skills inlined directly into Zone 1 (within `maxInlinePreferencesChars`).
+    /// Full bodies of `category == .preference` skills inlined directly into Zone 1 .
     public var inlinePreferences: [SkillDocument]
     /// Lightweight index entries for `app` and `workflow` skills (plus any overflow preference skills).
     public var indexedSkills: [SkillMetadata]
@@ -115,7 +103,7 @@ public enum SkillError: Error, CustomStringConvertible, Equatable, Sendable {
     case invalidDescription(String)
     case invalidBundleID(String)
     case emptyBody
-    case bodyTooLong(length: Int, max: Int)
+    case replacedUnseen(String)
     case notFound(String)
     case pendingNotFound(String)
     case malformedFrontmatter(path: String, reason: String)
@@ -133,8 +121,8 @@ public enum SkillError: Error, CustomStringConvertible, Equatable, Sendable {
             return "Invalid bundle_id: \(detail)"
         case .emptyBody:
             return "Skill content cannot be empty."
-        case .bodyTooLong(let length, let max):
-            return "Skill content is too long (\(length) chars; max \(max)). Consolidate and trim before saving."
+        case .replacedUnseen(let name):
+            return "Refused to replace skill '\(name)', whose current text was not shown."
         case .notFound(let name):
             return "Skill '\(name)' not found."
         case .pendingNotFound(let name):
@@ -155,18 +143,15 @@ public enum SkillError: Error, CustomStringConvertible, Equatable, Sendable {
 ///
 /// Design invariants:
 /// - Human-editable `.md` files with simple YAML frontmatter (`name`, `description`, `category`, optional `bundle_ids`, `updated`).
-/// - `category: preference` skills inline their bodies in frozen Zone 1 (within `maxInlinePreferencesChars`);
+/// - `category: preference` skills inline their bodies in frozen Zone 1;
 ///   `app` and `workflow` skills stay lightweight index-only in Zone 1 and load on demand via `skill(read)`.
 /// - Skills authored after reading untrusted screen/app text stage in `.pending/<slug>.md` until the user approves them.
 /// - Every overwrite or delete snapshots the previous file into `.history/<slug>/<timestamp>.md` (keeping 10 backups per slug).
 /// - Symlinks on the root directory, category subdirectories, and individual skill files are resolved cleanly.
-/// - Malformed, oversized, or unreadable files/directories are NEVER silently swallowed — `listIndex()` surfaces them in `diagnostics`.
+/// - Malformed or unreadable files/directories are NEVER silently swallowed — `listIndex()` surfaces them in `diagnostics`.
 public final class SkillStore: Sendable {
     public static let maxNameLength = 64
     public static let maxDescriptionLength = 160
-    public static let maxBodyLength = 3_200
-    public static let maxReadLength = 4_000
-    public static let maxInlinePreferencesChars = 4_000
     public static let maxBackupsPerSkill = 10
 
     public static var defaultRootDirectory: URL {
@@ -373,8 +358,8 @@ public final class SkillStore: Sendable {
     // MARK: - Discovery & Reading
 
     /// Scans `~/.ctrl/skills/` (resolving symlinks on root and category subfolders, skipping hidden directories
-    /// like `.history/` and `.pending/`). Surfaces unreadable dirs, malformed files, duplicate slugs, and
-    /// oversized (>3,200 char) bodies in `diagnostics`.
+    /// like `.history/` and `.pending/`). Surfaces unreadable dirs, malformed files and
+    /// duplicate slugs in `diagnostics`.
     public func listIndex() -> SkillScanResult {
         let fm = FileManager.default
         let resolvedRoot = resolvedRootDirectory
@@ -408,9 +393,6 @@ public final class SkillStore: Sendable {
                     diagnostics.append("Duplicate skill name '\(key)' at \(url.path) (keeping \(existing.filePath)).")
                     continue
                 }
-                if doc.body.count > Self.maxBodyLength {
-                    diagnostics.append("Skill '\(key)' body is \(doc.body.count) chars (max \(Self.maxBodyLength)); reads will be capped at \(Self.maxReadLength) chars until trimmed.")
-                }
                 byName[key] = doc.metadata
             } catch {
                 diagnostics.append("\(error)")
@@ -421,7 +403,7 @@ public final class SkillStore: Sendable {
         return SkillScanResult(skills: sorted, diagnostics: diagnostics)
     }
 
-    /// Loads Zone 1 context: inlines `category: preference` skill bodies (up to `maxInlinePreferencesChars`)
+    /// Loads Zone 1 context: inlines `category: preference` skill bodies
     /// so general user preferences are ALWAYS followed, while keeping `app` and `workflow` skills lightweight
     /// index-only for on-demand `skill(read)`.
     public func loadZone1Context() -> Zone1SkillContext {
@@ -429,22 +411,11 @@ public final class SkillStore: Sendable {
         var diagnostics = scan.diagnostics
         var inlinePrefs: [SkillDocument] = []
         var indexed: [SkillMetadata] = []
-        var usedPrefChars = 0
 
         for meta in scan.skills {
             if meta.category == .preference {
                 do {
-                    let doc = try parseFile(at: URL(fileURLWithPath: meta.filePath))
-                    let cappedBody = doc.body.count > Self.maxReadLength
-                        ? String(doc.body.prefix(Self.maxReadLength))
-                        : doc.body
-                    if usedPrefChars + cappedBody.count <= Self.maxInlinePreferencesChars {
-                        usedPrefChars += cappedBody.count
-                        inlinePrefs.append(SkillDocument(metadata: doc.metadata, body: cappedBody))
-                    } else {
-                        indexed.append(meta)
-                        diagnostics.append("Preference skill '\(meta.name)' exceeded Zone 1 inline preference budget (\(Self.maxInlinePreferencesChars) chars) and fell back to on-demand index; trim preference skills to keep all preferences always active.")
-                    }
+                    inlinePrefs.append(try parseFile(at: URL(fileURLWithPath: meta.filePath)))
                 } catch {
                     diagnostics.append("\(error)")
                 }
@@ -461,7 +432,7 @@ public final class SkillStore: Sendable {
         )
     }
 
-    /// Reads the full parsed skill document for `name` (uncapped, for internal callers/tests).
+    /// Reads the full parsed skill document for `name`.
     public func readSkill(name rawName: String) throws -> SkillDocument {
         let slug = try Self.validateSlug(rawName)
         let scan = listIndex()
@@ -469,20 +440,6 @@ public final class SkillStore: Sendable {
             throw SkillError.notFound(slug)
         }
         return try parseFile(at: URL(fileURLWithPath: meta.filePath))
-    }
-
-    /// Reads a skill for LLM tool consumption with a hard `maxReadLength` cap so oversized hand-edited
-    /// files can never blow the model's context window.
-    public func readSkillBounded(name rawName: String, maxChars: Int = SkillStore.maxReadLength) throws -> SkillReadResult {
-        let doc = try readSkill(name: rawName)
-        let cap = max(256, maxChars)
-        if doc.body.count <= cap {
-            return SkillReadResult(document: doc, truncated: false, originalBodyLength: doc.body.count)
-        }
-        let clipped = String(doc.body.prefix(cap))
-            + "\n\n[Truncated at \(cap) of \(doc.body.count) chars. Trim this file below \(Self.maxBodyLength) chars so it loads completely.]"
-        let boundedDoc = SkillDocument(metadata: doc.metadata, body: clipped)
-        return SkillReadResult(document: boundedDoc, truncated: true, originalBodyLength: doc.body.count)
     }
 
     /// Returns indexed skills whose `bundleIDs` match the given macOS bundle identifier.
@@ -568,9 +525,6 @@ public final class SkillStore: Sendable {
 
         let body = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else { throw SkillError.emptyBody }
-        guard body.count <= Self.maxBodyLength else {
-            throw SkillError.bodyTooLong(length: body.count, max: Self.maxBodyLength)
-        }
 
         let category: SkillCategory = explicitCategory
             ?? existingMeta?.category
@@ -661,9 +615,6 @@ public final class SkillStore: Sendable {
 
             let mergedBundles = try Self.parseAndValidateBundleIDs(existing.metadata.bundleIDs + normalizedBundles)
             let updatedBody = Self.insertBulletsUnderLearnedNotes(fresh, into: existing.body)
-            guard updatedBody.count <= Self.maxBodyLength else {
-                throw SkillError.bodyTooLong(length: updatedBody.count, max: Self.maxBodyLength)
-            }
             return try writeSkill(
                 name: slug,
                 description: existing.metadata.description,
@@ -759,9 +710,6 @@ public final class SkillStore: Sendable {
 
         let body = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else { throw SkillError.emptyBody }
-        guard body.count <= Self.maxBodyLength else {
-            throw SkillError.bodyTooLong(length: body.count, max: Self.maxBodyLength)
-        }
 
         let category: SkillCategory = explicitCategory
             ?? existingMeta?.category
@@ -883,7 +831,6 @@ public final class SkillStore: Sendable {
     }
 
     /// One-time resilient migration from legacy SQLite `app_rules` rows into markdown skills under `rootDirectory`.
-    /// - Splits oversized (>3,200 char) rule sets cleanly across chunked files (`user-preferences`, `user-preferences-2`, ...).
     /// - Migrates each app group independently so one failing group never blocks others.
     /// - Deletes each SQLite row ONLY AFTER its markdown skill file has been atomically written.
     @discardableResult
@@ -952,64 +899,20 @@ public final class SkillStore: Sendable {
         store: CtrlStore,
         excludedBundleIDs: [String]
     ) -> SkillMigrationResult {
-        // Chunk records so every skill file stays comfortably under maxBodyLength (leave headroom for headings + existing body).
-        let chunkLimit = Self.maxBodyLength - 300
-        var chunks: [[AppRuleRecord]] = []
-        var current: [AppRuleRecord] = []
-        var currentChars = 0
-
-        for rec in records {
-            let noteLen = Self.sanitizeBodyNote(rec.ruleText).count + 4
-            if !current.isEmpty && currentChars + noteLen > chunkLimit {
-                chunks.append(current)
-                current = []
-                currentChars = 0
-            }
-            current.append(rec)
-            currentChars += noteLen
+        do {
+            _ = try mergeCompactionNotes(
+                name: baseSlug,
+                description: baseDescription,
+                category: category,
+                bundleIDs: bundleIDs,
+                notes: records.map(\.ruleText),
+                excludedBundleIDs: excludedBundleIDs
+            )
+            for record in records { try store.deleteAppRule(id: record.id) }
+            return SkillMigrationResult(migratedCount: records.count)
+        } catch {
+            return SkillMigrationResult(failures: ["Failed to migrate \(records.count) legacy rule(s) for '\(baseSlug)': \(error)"])
         }
-        if !current.isEmpty { chunks.append(current) }
-
-        var migratedCount = 0
-        var failures: [String] = []
-        var suffixIndex = 1
-
-        for chunk in chunks {
-            var placed = false
-            var lastError: String?
-            // Try baseSlug first (or baseSlug-2, baseSlug-3, ... if existing file is full/unparseable).
-            for attempt in 0..<20 {
-                let candidateSlug = (suffixIndex == 1 && attempt == 0) ? baseSlug : "\(baseSlug)-\(suffixIndex + attempt)"
-                let desc = (candidateSlug == baseSlug) ? baseDescription : "\(baseDescription) (part \(suffixIndex + attempt))"
-                do {
-                    _ = try mergeCompactionNotes(
-                        name: candidateSlug,
-                        description: desc,
-                        category: category,
-                        bundleIDs: bundleIDs,
-                        notes: chunk.map(\.ruleText),
-                        excludedBundleIDs: excludedBundleIDs
-                    )
-                    for rec in chunk {
-                        try store.deleteAppRule(id: rec.id)
-                        migratedCount += 1
-                    }
-                    suffixIndex += attempt + 1
-                    placed = true
-                    break
-                } catch SkillError.bodyTooLong {
-                    lastError = "Skill '\(candidateSlug)' was full."
-                    continue
-                } catch {
-                    lastError = "\(error)"
-                    break
-                }
-            }
-            if !placed {
-                failures.append("Failed to migrate \(chunk.count) legacy rule(s) for '\(baseSlug)': \(lastError ?? "unknown error")")
-            }
-        }
-        return SkillMigrationResult(migratedCount: migratedCount, failures: failures)
     }
 
     public static func slugForBundleID(_ bundleID: String) -> String {

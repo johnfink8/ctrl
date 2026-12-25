@@ -1,5 +1,6 @@
 import CtrlCore
 import Foundation
+import Synchronization
 
 /// Pure-Swift native Anthropic Messages API (`2023-06-01`) HTTP/2 + SSE client.
 ///
@@ -19,10 +20,13 @@ public final class AnthropicClient: InferenceClient, @unchecked Sendable {
     public static let minThinkingBudgetTokens = 1024
     /// Thinking counts toward `max_tokens`, so a smaller limit can end a reply before its first word.
     public static let thinkingMaxTokensFloor = 16_000
+    /// What to allow when the server doesn't say how much a model can write. Every current Claude model takes it.
+    static let unknownMaxOutput = 32_000
 
     public let baseURL: URL
     public let apiKey: String?
     public let session: URLSession
+    private let maxOutputs = Mutex<[String: Int]>([:])
 
     public init(
         baseURL: URL = AnthropicClient.defaultBaseURL,
@@ -46,7 +50,9 @@ public final class AnthropicClient: InferenceClient, @unchecked Sendable {
         applyAnthropicHeaders(to: &req)
 
         let probeCfg = (session.configuration.copy() as? URLSessionConfiguration)
-            ?? OpenAIClient.makeSessionConfiguration(for: baseURL, resourceTimeoutSeconds: timeoutSeconds)
+            ?? OpenAIClient.makeSessionConfiguration(for: baseURL)
+        // macOS may first have to ask the user whether this app can reach the local network.
+        probeCfg.waitsForConnectivity = true
         probeCfg.timeoutIntervalForResource = max(1, timeoutSeconds)
         let probeSession = URLSession(configuration: probeCfg)
         defer { probeSession.finishTasksAndInvalidate() }
@@ -70,6 +76,29 @@ public final class AnthropicClient: InferenceClient, @unchecked Sendable {
         }
     }
 
+    /// Claude's API insists on a limit for each reply, so this is the most the model can write.
+    private func maxOutput(of model: String) async throws -> Int {
+        if let known = maxOutputs.withLock({ $0[model] }) { return known }
+        var req = URLRequest(url: endpoint("models/\(model)"), timeoutInterval: 10)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        applyAnthropicHeaders(to: &req)
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch {
+            throw InferenceError.transport(error.localizedDescription)
+        }
+        var limit = Self.unknownMaxOutput
+        do {
+            try validateHTTP(response, body: data)
+            limit = (try? JSONDecoder().decode(ModelInfo.self, from: data))?.maxOutput ?? limit
+        } catch InferenceError.httpStatus(let code, _) where code == 404 || code == 405 {
+            // Servers that only imitate the API often leave out this request.
+        }
+        maxOutputs.withLock { $0[model] = limit }
+        return limit
+    }
+
     // MARK: - Streaming Messages
 
     public func streamChat(
@@ -81,6 +110,10 @@ public final class AnthropicClient: InferenceClient, @unchecked Sendable {
             let task = Task {
                 do {
                     try await self.runStream(messages: messages, tools: tools, options: options, continuation: continuation)
+                } catch let error as URLError where error.code == .networkConnectionLost {
+                    continuation.finish(throwing: InferenceError.truncatedStream(error.localizedDescription))
+                } catch let error as URLError where error.code != .cancelled {
+                    continuation.finish(throwing: InferenceError.transport(error.localizedDescription))
                 } catch {
                     continuation.finish(throwing: error)
                 }
@@ -170,7 +203,7 @@ public final class AnthropicClient: InferenceClient, @unchecked Sendable {
         }
 
         // 3. Compute `max_tokens` (mandatory for Anthropic) and extended `thinking` configuration.
-        let requestedMax = max(1, options.maxTokens ?? 4096)
+        let requestedMax = max(1, options.maxTokens ?? unknownMaxOutput)
         var maxTokens = requestedMax
         var root: [String: JSONValue] = [
             "model": .string(model),
@@ -306,6 +339,7 @@ public final class AnthropicClient: InferenceClient, @unchecked Sendable {
             for tb in thinkingBlocks {
                 switch tb {
                 case .thinking(let text, let signature):
+                    guard tb.isSigned else { continue }
                     blocks.append(.object([
                         "type": .string("thinking"),
                         "thinking": .string(text),
@@ -371,8 +405,10 @@ public final class AnthropicClient: InferenceClient, @unchecked Sendable {
         options: ChatRequestOptions,
         continuation: AsyncThrowingStream<ChatStreamEvent, Error>.Continuation
     ) async throws {
+        var options = options
+        if options.maxTokens == nil { options.maxTokens = try await maxOutput(of: options.model) }
         let body = try Self.encodeMessagesBody(messages: messages, tools: tools, options: options, stream: true)
-        var req = URLRequest(url: endpoint("messages"), timeoutInterval: options.timeoutSeconds)
+        var req = URLRequest(url: endpoint("messages"), timeoutInterval: options.silenceLimitSeconds)
         req.httpMethod = "POST"
         req.httpBody = body
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -380,11 +416,6 @@ public final class AnthropicClient: InferenceClient, @unchecked Sendable {
         applyAnthropicHeaders(to: &req)
 
         let tStart = DispatchTime.now().uptimeNanoseconds
-        let streamDeadlineNanos: UInt64 = {
-            let secs = max(1.0, options.timeoutSeconds)
-            return tStart &+ UInt64(secs * 1_000_000_000)
-        }()
-
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
             (bytes, response) = try await session.bytes(for: req)
@@ -558,9 +589,6 @@ public final class AnthropicClient: InferenceClient, @unchecked Sendable {
         lineBuf.reserveCapacity(4096)
         for try await byte in bytes {
             try Task.checkCancellation()
-            if DispatchTime.now().uptimeNanoseconds > streamDeadlineNanos {
-                throw InferenceError.transport("The request timed out after \(Int(options.timeoutSeconds))s.")
-            }
             lineBuf.append(byte)
             if byte == 0x0A {
                 let events = parser.feed(lineBuf)
@@ -579,9 +607,11 @@ public final class AnthropicClient: InferenceClient, @unchecked Sendable {
                 }
             }
         }
+        // Whatever follows the last blank line may be half an event. Dropping it hides nothing: the check below
+        // reports a reply that is incomplete without it.
         for ev in parser.finish() {
             if case .data(let payload) = ev {
-                try handleSSEPayload(payload)
+                do { try handleSSEPayload(payload) } catch InferenceError.invalidResponse {}
             }
         }
 

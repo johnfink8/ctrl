@@ -25,7 +25,7 @@ struct SpeechPlayerTests {
             return true
         }
         player.onSpeechFailed = { [log] text, _ in log.failed.append(text) }
-        player.onEnded = { [log] id, interrupted in log.ended.append("\(id) \(interrupted ? "cut off" : "heard")") }
+        player.onEnded = { [log] id, heard in log.ended.append(heard == id ? "\(id) heard" : "\(id) cut off after \(heard)") }
         player.onSpeakingStateChanged = { [log] in log.speaking.append($0) }
     }
 
@@ -84,7 +84,7 @@ struct SpeechPlayerTests {
         player.stop()
         player.stop()
         #expect(!player.isSpeaking && !player.hasPendingSpeech)
-        #expect(log.ended == ["3 cut off"])
+        #expect(log.ended == ["3 cut off after 0"])
         await finishClip()
         player.receive(clip(2), for: 2)
         player.receive(clip(3), for: 3)
@@ -98,11 +98,79 @@ struct SpeechPlayerTests {
     @Test("Sentences can be refused before they were ever announced here")
     func refusing() {
         player.stop(through: 4)
-        #expect(log.ended == ["4 cut off"])
+        #expect(log.ended == ["4 cut off after 0"])
         player.receive(clip(4), for: 4)
         #expect(log.played.isEmpty && !player.isSpeaking)
         player.stop(through: 4)
         #expect(log.ended.count == 1)
+    }
+
+    @Test("A reply that arrives while the microphone hears something waits, and plays when that is over, whatever it was")
+    func heldFromTheStart() async {
+        player.hold()
+        player.expect(lines(1...2))
+        player.receive(clip(1), for: 1)
+        #expect(!player.isSpeaking && player.hasPendingSpeech)
+        #expect(log.played.isEmpty && log.speaking.isEmpty)
+        player.dropCutOff()
+        player.release()
+        #expect(player.isSpeaking)
+        player.receive(clip(2), for: 2)
+        await finishClip()
+        await finishClip()
+        #expect(log.played == ["Sentence 1. 1.5", "Sentence 2. 1.5"])
+        #expect(log.ended == ["2 heard"])
+    }
+
+    @Test("A noise only interrupts a sentence, which then starts over")
+    func noise() async {
+        player.expect(lines(1...2))
+        player.receive(clip(1), for: 1)
+        player.receive(clip(2), for: 2)
+        await finishClip()
+        let old = log.finishClip
+        player.hold(skipEchoCooldown: true)
+        #expect(!player.isSpeaking && !player.isWithinEchoGuard())
+        #expect(log.ended.isEmpty)
+        player.release()
+        #expect(log.played == ["Sentence 1. 1.5", "Sentence 2. 1.5", "Sentence 2. 1.5"])
+        old?()
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(5))
+        #expect(player.isSpeaking, "the end of the cut-off playback is not the end of the new one")
+        await finishClip()
+        #expect(log.ended == ["2 heard"])
+        #expect(log.speaking == [true, false, true, false])
+    }
+
+    @Test("When the user really interrupts, the rest of that reply is dropped, and one they have not heard yet is kept")
+    func interruption() async {
+        player.expect(lines(1...3))
+        player.receive(clip(1), for: 1)
+        player.receive(clip(2), for: 2)
+        await finishClip()
+        player.expect(lines(4...4))
+        player.hold()
+        player.dropCutOff()
+        #expect(log.ended == ["3 cut off after 1"])
+        player.receive(clip(3), for: 3)
+        player.receive(clip(4), for: 4)
+        player.release()
+        await finishClip()
+        #expect(log.played == ["Sentence 1. 1.5", "Sentence 2. 1.5", "Sentence 4. 1.5"])
+        #expect(log.ended == ["3 cut off after 1", "4 heard"])
+    }
+
+    @Test("Stopping while held leaves nothing to say afterwards")
+    func stopWhileHeld() {
+        player.expect(lines(1...2))
+        player.receive(clip(1), for: 1)
+        player.hold()
+        player.stop()
+        player.release()
+        #expect(!player.isSpeaking && !player.hasPendingSpeech)
+        #expect(log.played.count == 1)
+        #expect(log.ended == ["2 cut off after 0"])
     }
 
     @Test("A device change that cuts off one sentence moves on to the next")

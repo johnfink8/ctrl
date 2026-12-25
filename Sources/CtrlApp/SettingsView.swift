@@ -381,28 +381,6 @@ private struct ServerSettingsPane: View {
                     }
                 }
             }
-
-            Section("Timeouts") {
-                Stepper(
-                    "Action TTFT Timeout: \(Int(controller.config.actionTimeoutSeconds)) s",
-                    value: Binding(
-                        get: { Int(controller.config.actionTimeoutSeconds) },
-                        set: { v in controller.applyConfig { $0.actionTimeoutSeconds = TimeInterval(v) } }
-                    ),
-                    in: 5...60,
-                    step: 5
-                )
-                Stepper(
-                    "Vision / Escalation Timeout: \(Int(controller.config.visionTimeoutSeconds)) s",
-                    value: Binding(
-                        get: { Int(controller.config.visionTimeoutSeconds) },
-                        set: { v in controller.applyConfig { $0.visionTimeoutSeconds = TimeInterval(v) } }
-                    ),
-                    in: 15...180,
-                    step: 15
-                )
-            }
-            .disabled(!controller.isCoreConnected)
         }
         .formStyle(.grouped)
         .onAppear {

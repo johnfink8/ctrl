@@ -41,40 +41,64 @@ struct RequestTests {
         #expect(lab.answered == ["first", "second"])
     }
 
-    @Test("Requests made while ctrl is talking wait, are merged, and run when it has finished")
-    func waitsForSpeech() async throws {
+    @Test("A request made while ctrl is talking starts at once, lets it talk on, and its answer is spoken after that")
+    func duringSpeech() async throws {
         let lab = try HostLab { $0.ttsEnabled = true }
         lab.playsSpeech = false
         lab.model.reply(speak: "Here you go.", print: "")
         lab.type("first")
         await eventually("the first answer") { lab.answers.count == 1 && !lab.state.isTurnRunning }
 
+        lab.model.reply(speak: "Notes is open.", print: "")
         lab.type("open Notes")
-        lab.type("and Safari")
-        #expect(lab.state.queuedPreview == "open Notes and Safari")
-        #expect(lab.started == ["first"])
-
-        let last = try #require(lab.answers.first?.speech?.last)
-        lab.send(.speechEnded(through: last.id, interrupted: false))
-        #expect(lab.state.queuedPreview == "")
-        await eventually("the merged request") { lab.answers.count == 2 }
-        #expect(lab.answered == ["first", "open Notes and Safari"])
+        #expect(lab.started == ["first", "open Notes"])
+        await eventually("both to be spoken") { lab.voice.said == ["Here you go.", "Notes is open."] }
+        #expect(lab.host.speech.isActive)
+        #expect(!lab.received.contains { if case .stopSpeaking = $0 { true } else { false } })
+        #expect(lab.model.requests.last?.contains("User (while your last reply was still being spoken): open Notes") == true)
     }
 
-    @Test("A waiting request that has gone stale is skipped, and ctrl says so")
-    func skipsStaleRequests() async throws {
+    @Test("Words that reach ctrl too late for one turn start the next, with when they were said")
+    func lateWords() async throws {
+        let lab = try HostLab()
+        lab.model.held = true
+        lab.type("first")
+        await eventually("the model to be asked") { lab.model.requests.count == 1 }
+        lab.type("second")
+        await eventually("the addition") { lab.received.contains(.contextAdded("second")) }
+        lab.clock.date += 90
+        lab.model.held = false
+        await eventually("both answers") { lab.answers.count == 2 }
+        let request = try #require(lab.model.requests.last)
+        #expect(request.contains("User (90s ago, while you were still working on the request before): second"))
+    }
+
+    @Test("The model learns that the user started talking before its reply reached them, and how much of it they heard")
+    func circumstances() async throws {
         let lab = try HostLab { $0.ttsEnabled = true }
         lab.playsSpeech = false
-        lab.model.reply(speak: "Here you go.", print: "")
+        let long = "The meeting with Dana has moved to four on Thursday, in the small room."
+        lab.model.reply(speak: "\(long) Two. Three.", print: "")
         lab.type("first")
         await eventually("the first answer") { lab.answers.count == 1 && !lab.state.isTurnRunning }
-        lab.type("open Notes")
+        let lines = try #require(lab.answers.first?.speech)
 
-        lab.clock.date += 120
-        lab.send(.speechEnded(through: 1, interrupted: false))
-        #expect(lab.state.queuedPreview == "")
-        #expect(lab.notices.map(\.title) == ["Skipped old request"])
-        #expect(lab.started == ["first"])
+        lab.send(.speechEnded(through: lines[2].id, heard: lines[0].id))
+        lab.clock.date += 5
+        lab.send(.submit(text: "which room", source: .pushToTalk, startedAgo: 2))
+        await lab.settle()
+        let question = try #require(lab.model.requests.last)
+        #expect(question.contains("User (after cutting off your speech, which got as far as "))
+        #expect(question.contains("…to four on Thursday, in the small room.") && question.contains("): which room"))
+
+        lab.model.reply(speak: "The one by the stairs.", print: "")
+        lab.type("where is that")
+        await eventually("the answer") { lab.answers.count == 3 && !lab.state.isTurnRunning }
+        lab.clock.date += 1
+        lab.send(.submit(text: "or the big one", source: .pushToTalk, startedAgo: 4))
+        await lab.settle()
+        let remark = try #require(lab.model.requests.last)
+        #expect(remark.contains("User (started before your last reply reached them): or the big one"))
     }
 
     @Test("Saying stop ends the task and forgets what was waiting")
@@ -120,34 +144,36 @@ struct RequestTests {
 
         #expect(await lab.request(.killSwitch) == .count(1))
         await eventually("the turn to end") { !lab.state.isTurnRunning }
-        await eventually("the watch list to update") { lab.state.watchLabels == ["tea"] }
+        await eventually("the watch list to update") { lab.state.watches.map(\.label) == ["tea"] }
         lab.model.held = false
         try await Task.sleep(for: .milliseconds(80))
         #expect(lab.started == ["first"])
 
         #expect(await lab.request(.cancelAllWatches) == .count(1))
-        #expect(lab.state.watchLabels.isEmpty)
+        #expect(lab.state.watches.isEmpty)
     }
 
-    @Test("The user taking over ends the task, but ordinary typing does not end a running command")
-    func takeover() async throws {
+    @Test("What the user says after stop counts, even while the task is still ending, and what they said before it does not")
+    func wordsAfterStop() async throws {
         let lab = try HostLab()
-        #expect(!lab.presence.agentBusy())
         lab.model.held = true
         lab.type("first")
-        #expect(lab.presence.agentBusy())
-        lab.host.activeTool = "run_command"
-        #expect(!lab.presence.agentBusy())
-        lab.host.activeTool = "pointer"
-        #expect(lab.presence.agentBusy())
-
         await eventually("the model to be asked") { lab.model.requests.count == 1 }
-        lab.presence.onUserTakeover?()
-        await eventually("the turn to end") { !lab.state.isTurnRunning }
-        #expect(lab.outcomes == [.cancelled(.stopped)])
+        lab.type("and this too")
+        await eventually("the addition") { lab.received.contains(.contextAdded("and this too")) }
+        lab.clock.date += 1
+        lab.type("stop")
+        lab.clock.date += 1
+        lab.type("open Notes")
+        await eventually("the turn to end") { lab.outcomes.count == 1 }
+        lab.model.held = false
+        await eventually("the answer") { lab.answers.count == 1 }
+        await lab.settle()
+        #expect(lab.outcomes.first == .cancelled(.stopped))
+        #expect(lab.answered == ["open Notes"])
     }
 
-    @Test("Nothing waiting starts while the user is talking, and an answer then is shown instead of spoken")
+    @Test("Nothing waiting starts while the user is talking, but an answer is sent with its speech all the same")
     func userIsTalking() async throws {
         let lab = try HostLab { $0.ttsEnabled = true }
         lab.model.held = true
@@ -160,9 +186,7 @@ struct RequestTests {
         lab.model.held = false
         await eventually("the first answer") { lab.answers.count == 1 && !lab.state.isTurnRunning }
 
-        #expect(lab.answers[0].speech == nil)
-        #expect(lab.answers[0].speakText == "Here you go.")
-        #expect(lab.voice.said.isEmpty)
+        #expect(lab.answers[0].speech?.map(\.text) == ["Here you go."])
         #expect(lab.state.queuedPreview == "second")
 
         // Letting go of the key is not enough: their words may still be on the way.
@@ -171,23 +195,6 @@ struct RequestTests {
         lab.send(.resumeQueue)
         #expect(lab.started == ["first", "second"])
         await lab.settle()
-    }
-
-    @Test("Interrupting ctrl's speech by voice drops what was waiting and what was left to say")
-    func bargeIn() async throws {
-        let lab = try HostLab { $0.ttsEnabled = true }
-        lab.playsSpeech = false
-        lab.model.reply(speak: "One. Two. Three.", print: "")
-        lab.type("first")
-        await eventually("the first answer") { lab.answers.count == 1 && !lab.state.isTurnRunning }
-        lab.type("second")
-        let last = try #require(lab.answers.first?.speech?.last)
-
-        lab.send(.clearQueue)
-        lab.send(.speechEnded(through: last.id, interrupted: true))
-        #expect(lab.state.queuedPreview == "")
-        #expect(lab.started == ["first"])
-        #expect(!lab.host.speech.isActive)
     }
 
     @Test("Pausing or muting by voice stops the task but keeps a watch follow-up for later")
@@ -218,23 +225,27 @@ struct RequestTests {
         #expect(lab.flashes.last == "Stopped")
     }
 
-    @Test("When the agent pauses, stops listening or interrupts itself, the client is told and nothing waiting is left")
+    @Test("When the agent pauses, stops listening or interrupts itself, the client is told, and nothing the user said is lost")
     func sessionControl() async throws {
         let lab = try HostLab { $0.ttsEnabled = true }
         lab.playsSpeech = false
-        lab.model.reply(speak: "Here you go.", print: "")
+        lab.model.held = true
         lab.type("first")
+        lab.send(.capturingVoice(true))
+        lab.type("second")
+        await eventually("the addition") { lab.received.contains(.contextAdded("second")) }
+        lab.model.held = false
         await eventually("the first answer") { lab.answers.count == 1 && !lab.state.isTurnRunning }
         for action in [SessionControlAction.pauseListening, .interrupt, .stopListening] {
             lab.host.speech.add(["Something."], config: lab.host.config)
-            lab.type("second")
-            #expect(lab.state.queuedPreview == "second")
             lab.host.handleSessionControl(action, reason: nil)
             #expect(lab.received.contains(.sessionControl(action)))
-            #expect(lab.state.queuedPreview == "")
             #expect(!lab.host.speech.isActive)
+            #expect(lab.state.queuedPreview == "second")
         }
-        #expect(lab.started == ["first"])
+        lab.send(.capturingVoice(false))
+        lab.send(.resumeQueue)
+        await eventually("the second") { lab.answered == ["first", "second"] }
     }
 }
 

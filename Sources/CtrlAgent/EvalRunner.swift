@@ -36,6 +36,13 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
     public var nextJPEG: Data = Data([0xFF, 0xD8, 0xFF, 0xD9])
     public var nextPointInspection: PointInspection? = nil
     private var shotCounter = 0
+    /// While set, commands run until they are cancelled.
+    private var holdsCommands = false
+    /// How long opening an app takes.
+    private var actionSeconds = 0.0
+
+    public func holdCommands(_ hold: Bool) { holdsCommands = hold }
+    public func setActionSeconds(_ seconds: Double) { actionSeconds = seconds }
 
     public init(initial: ScreenState, dryRun: Bool = false) {
         self.currentScreen = initial
@@ -146,7 +153,8 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
         return ToolExecutionResult(ok: true, detail: "Typed \(text.count) chars", via: "fixture")
     }
 
-    public func openApp(_ name: String) -> ToolExecutionResult {
+    public func openApp(_ name: String) async -> ToolExecutionResult {
+        if actionSeconds > 0 { try? await Task.sleep(for: .seconds(actionSeconds)) }
         executedActions.append("open_app:\(name)")
         return ToolExecutionResult(ok: true, detail: "Opened \(name)", via: "fixture")
     }
@@ -161,8 +169,17 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
         return AppQueryResult(ok: true, app: app, output: "Active tab: Docs — https://example.com/docs")
     }
 
-    public func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int) async -> CommandRunResult {
+    public func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int?, output: CommandOutput?) async -> CommandRunResult {
         executedActions.append("run_command:\(command)")
+        output?.add("Started \(command)\n")
+        while holdsCommands {
+            do {
+                try await Task.sleep(for: .milliseconds(2))
+            } catch {
+                executedActions.append("stopped:\(command)")
+                return CommandRunResult(ok: false, exitCode: 15, cancelled: true, error: "Command cancelled.")
+            }
+        }
         return CommandRunResult(ok: true, exitCode: 0, stdout: "ok", cwd: cwd ?? NSHomeDirectory())
     }
 

@@ -27,19 +27,13 @@ public struct ElementSnapshot: Equatable, Sendable {
 }
 
 public enum ElementCheck {
-    /// Frames may differ by this much (points) from rounding alone.
-    public static let tolerance = 1.0
-
-    /// Returns `nil` when `now` still matches `then`; otherwise returns the mismatch reason (`stale_target`).
-    public static func changed(_ then: ElementSnapshot, _ now: ElementSnapshot?) -> String? {
-        guard let now else { return "element gone" }
-        if now.pid != then.pid { return "element in another process" }
-        if now.role != then.role { return "role changed" }
-        if now.name != then.name { return "label changed" }
-        guard now.frame.count == 4, then.frame.count == 4 else { return "frame unknown" }
-        for i in 0..<4 where abs(now.frame[i] - then.frame[i]) > tolerance {
-            return "frame changed"
-        }
+    /// Why the control must not be used, or nil. One that has only moved is still the same control. One with a new
+    /// label is too, but pressing it may now do something else.
+    public static func refusal(_ then: ElementSnapshot, _ now: ElementSnapshot?, pressing: Bool) -> String? {
+        guard let now else { return "it is gone" }
+        if now.pid != then.pid { return "it belongs to another process now" }
+        if now.role != then.role { return "it is now a \(now.role), not a \(then.role)" }
+        if pressing, now.name != then.name { return "its label has changed" }
         return nil
     }
 }
@@ -130,11 +124,14 @@ public enum ElementOrdering {
         appName: String,
         bundleID: String?,
         elements: [AXElementInfo],
-        truncated: Bool
+        truncated: Bool,
+        outOfTime: Bool = false
     ) -> String {
         var lines: [String] = []
         let bundlePart = bundleID.map { " (\($0))" } ?? ""
-        let truncPart = truncated ? " [truncated]" : ""
+        let truncPart = outOfTime
+            ? " [incomplete: the app is slow to answer and time ran out; get_ax_elements with a filter finds the rest]"
+            : truncated ? " [truncated]" : ""
         lines.append("AX \(tableID) \(appName)\(bundlePart) (\(elements.count))\(truncPart):")
         for el in elements {
             lines.append(formatElementRow(el))
@@ -151,7 +148,8 @@ public enum ElementOrdering {
         appName: String,
         bundleID: String?,
         newElements: [AXElementInfo],
-        truncated: Bool
+        truncated: Bool,
+        outOfTime: Bool = false
     ) -> String {
         let prevRows = previousElements.map(formatElementRow)
         let newRows = newElements.map(formatElementRow)
@@ -193,7 +191,8 @@ public enum ElementOrdering {
                 appName: appName,
                 bundleID: bundleID,
                 elements: newElements,
-                truncated: truncated
+                truncated: truncated,
+                outOfTime: outOfTime
             )
         }
 

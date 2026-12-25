@@ -205,6 +205,7 @@ extension AgentHost {
                 return
             }
             let model = config.modelID
+            await coordinator.setContextWindow(models.first { $0.id == model }?.nCtx)
             let warm = try await coordinator.warmUpThread()
             guard check == serverCheck else { return }
             let ttft = warm.ttftMs.map { String(format: "%.0fms", $0) } ?? "ready"
@@ -229,7 +230,7 @@ extension AgentHost {
 
     func startNewThread() async {
         cancelIdleCompaction()
-        waiting.clear()
+        waiting.removeAll()
         guard let coordinator else { return }
         let check = beginServerCheck("Warming up \(config.modelID)…")
         do {

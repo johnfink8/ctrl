@@ -33,6 +33,19 @@ public struct AXNode: CustomStringConvertible, @unchecked Sendable {
         return err == .success ? value : nil
     }
 
+    /// Several attributes in one round trip to the app. Those it does not have are nil.
+    func attrs(_ names: [String]) -> [CFTypeRef?] {
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &values) == .success,
+              let found = values as? [CFTypeRef], found.count == names.count
+        else { return names.map { _ in nil } }
+        return found.map { value in
+            guard CFGetTypeID(value) == AXValueGetTypeID() else { return value }
+            // How a missing attribute is reported.
+            return AXValueGetType(value as! AXValue) == .axError ? nil : value
+        }
+    }
+
     public func string(_ name: String) -> String? {
         guard let v = attr(name) else { return nil }
         if let s = v as? String { return s }

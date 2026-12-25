@@ -1,6 +1,7 @@
 import AppKit
 import CtrlCore
 import CtrlLink
+import CtrlSystem
 import SwiftUI
 
 /// ctrl without a voice or a face: a menu bar item on the machine being controlled, reached from a client elsewhere.
@@ -35,6 +36,7 @@ final class CoreAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         core.shutdown()
+        CommandRunner.stopAllBeforeQuitting()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {

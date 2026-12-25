@@ -69,78 +69,31 @@ public struct PushToTalkStateMachine: Sendable {
         state = .idle
     }
 
-    /// Result of processing one input event alongside event-tap handling hints:
-    /// - `swallow`: true when a custom PTT combo's keyDown (including auto-repeats) or keyUp should be consumed.
-    /// - `exemptFromUserTakeover`: true when the event is purely engaging/holding/releasing the configured PTT trigger
-    ///   (so pressing `⌃` to add a follow-up doesn't cancel a running turn; real chords/clicks still trigger takeover).
+    /// What an input event leads to, and whether the event tap should keep it from other apps: the keys of a custom combo,
+    /// including auto-repeats, must not type into them.
     public struct HandlingOutcome: Equatable, Sendable {
         public var effect: Effect
         public var swallow: Bool
-        public var exemptFromUserTakeover: Bool
 
-        public init(effect: Effect, swallow: Bool = false, exemptFromUserTakeover: Bool = false) {
+        public init(effect: Effect, swallow: Bool = false) {
             self.effect = effect
             self.swallow = swallow
-            self.exemptFromUserTakeover = exemptFromUserTakeover
         }
     }
 
     public mutating func handleWithHints(_ event: InputEvent) -> HandlingOutcome {
-        let wasListening: Bool
-        if case .listening = state { wasListening = true } else { wasListening = false }
-        let wasArming: Bool
-        if case .arming = state { wasArming = true } else { wasArming = false }
-
+        let wasListening = if case .listening = state { true } else { false }
         let effect = handle(event)
-
-        switch trigger {
-        case .controlKey, .leftControl, .rightControl, .rightOption, .fnKey:
-            // Exempt pure bare-modifier PTT press/hold/release from user takeover,
-            // while real chords (`Ctrl+C`, `Ctrl+Cmd`, `Ctrl+Click`) still count as user takeover!
-            var exempt = false
-            if case .flagsChanged(let rawFlags, let keyCode, _) = event {
-                let mods = rawFlags & Self.allModifiersMask
-                let otherModsDown = (mods & ~targetModifierFlag) != 0
-                if !otherModsDown && matchesPhysicalKeyCode(keyCode) {
-                    if effect == .beginPreCapture || effect == .startListening || effect == .finishListening ||
-                        (effect == .cancelPreCapture && (wasArming || wasListening)) ||
-                        ((wasArming || wasListening) && effect == .none) {
-                        exempt = true
-                    }
-                }
-            }
-            return HandlingOutcome(effect: effect, swallow: false, exemptFromUserTakeover: exempt)
-
-        case .customCombo(let combo):
-            var swallow = false
-            var exempt = false
-            if let keys = Keys.parseCombo(combo) {
-                let requiredMods = Keys.flags(for: keys.filter(Keys.isModifier))
-                let mainCode = keys.first(where: { !Keys.isModifier($0) }).flatMap { Keys.codes[$0] }
-                switch event {
-                case .keyDown(let code, _, _):
-                    if let mainCode, code == mainCode, (effect == .startListening || wasListening) {
-                        swallow = true
-                        exempt = true
-                    }
-                case .keyUp(let code, _, _):
-                    if let mainCode, code == mainCode, (effect == .finishListening || wasListening) {
-                        swallow = true
-                        exempt = true
-                    }
-                case .flagsChanged(let rawFlags, _, _):
-                    let mods = rawFlags & Self.allModifiersMask
-                    let extraMods = mods & ~requiredMods
-                    // Pressing/releasing ONLY the required modifier(s) of the custom PTT combo shouldn't cancel a running turn.
-                    if extraMods == 0 && (mods != 0 || wasListening || effect == .finishListening) {
-                        exempt = true
-                    }
-                case .mouseDown, .tick:
-                    break
-                }
-            }
-            return HandlingOutcome(effect: effect, swallow: swallow, exemptFromUserTakeover: exempt)
+        guard case .customCombo(let combo) = trigger, let keys = Keys.parseCombo(combo),
+              let mainCode = keys.first(where: { !Keys.isModifier($0) }).flatMap({ Keys.codes[$0] }) else {
+            return HandlingOutcome(effect: effect)
         }
+        let swallow = switch event {
+        case .keyDown(let code, _, _): code == mainCode && (effect == .startListening || wasListening)
+        case .keyUp(let code, _, _): code == mainCode && (effect == .finishListening || wasListening)
+        case .flagsChanged, .mouseDown, .tick: false
+        }
+        return HandlingOutcome(effect: effect, swallow: swallow)
     }
 
     public mutating func handle(_ event: InputEvent) -> Effect {
@@ -200,6 +153,12 @@ public struct PushToTalkStateMachine: Sendable {
         }
     }
 
+    /// Another key or a click soon after the trigger makes a shortcut, such as a slow `Ctrl+C` or `Ctrl+Click`.
+    /// Later on, the user is talking and doing something else besides.
+    private func isSlowChord(since: Double, now: Double) -> Bool { now - since < Self.slowChordSeconds }
+
+    private static let slowChordSeconds = 0.5
+
     private mutating func handleBareModifier(_ event: InputEvent) -> Effect {
         let targetFlag = targetModifierFlag
         switch event {
@@ -233,13 +192,12 @@ public struct PushToTalkStateMachine: Sendable {
                 }
                 return .none
 
-            case .listening:
+            case .listening(let since):
                 if !targetDown {
                     state = .idle
                     return .finishListening
                 }
-                if otherModsDown {
-                    // H7: Slow modifier chord (e.g. hold Control > 180ms then add Cmd/Shift) -> cancel voice!
+                if otherModsDown, isSlowChord(since: since, now: t) {
                     state = .abortedChord
                     return .cancelPreCapture
                 }
@@ -252,10 +210,12 @@ public struct PushToTalkStateMachine: Sendable {
                 return .none
             }
 
-        case .keyDown(_, _, _), .mouseDown(_):
+        case .keyDown(_, _, let t), .mouseDown(let t):
             switch state {
-            case .arming, .listening:
-                // H7: Classic or slow chord (`Ctrl+C`, `Ctrl+R`, `Ctrl+Click`) -> abort without dispatching voice!
+            case .arming:
+                state = .abortedChord
+                return .cancelPreCapture
+            case .listening(let since) where isSlowChord(since: since, now: t):
                 state = .abortedChord
                 return .cancelPreCapture
             default:

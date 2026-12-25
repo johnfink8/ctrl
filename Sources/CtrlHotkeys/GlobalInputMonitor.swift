@@ -22,7 +22,7 @@ struct KeyStateReader: Sendable {
 /// Global input monitor combining:
 /// 1. `PushToTalkStateMachine` (bare `⌃ Control` hold with chord-safe abort on `Ctrl+C`/`Ctrl+Click`, or custom hotkey),
 /// 2. Command Bar global shortcut (default `option+space`, configurable),
-/// 3. `InputArbiter` (`Esc Esc` killswitch, and user takeover by click, scroll or key while the agent is acting).
+/// 3. `InputWatcher` (`Esc Esc` killswitch, and when the user last did something).
 ///
 /// Its `CGEventTap` runs on the main run loop and macOS waits for it on every key and mouse event, so nothing may block the
 /// main thread for long. It ignores `Ctrl.eventTag` events.
@@ -34,28 +34,20 @@ public final class GlobalInputMonitor: @unchecked Sendable {
     public var onCommandBarToggle: (@Sendable () -> Void)?
     public var onEscape: (@Sendable () -> Void)?
     public var onKillSwitch: (@Sendable () -> Void)?
-    public var onUserTakeover: (@Sendable () -> Void)?
-    public var agentBusy: @Sendable () -> Bool = { false }
 
     public private(set) var error: String?
     public private(set) var isRunning = false
 
-    /// Finding #3: Seconds elapsed since the last observed user keyboard/mouse/scroll input.
-    /// Combines `InputArbiter.idleFor(now:)` with macOS `CGEventSource.secondsSinceLastEventType`
-    /// so we never treat an actively typing/mousing user as idle even right after launch.
-    public var idleForSeconds: Double {
-        lock.lock()
-        let arbiterIdle = arbiter.idleFor(now: clock.now())
-        lock.unlock()
-        let anyEvent = CGEventType(rawValue: ~0) ?? .keyDown
-        let cgIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
-        return min(arbiterIdle, cgIdle)
+    /// How long ago the user last typed, clicked, dragged or scrolled.
+    public var idleSeconds: Double {
+        let now = clock.now()
+        return lock.withLock { watcher.idleSeconds(now: now) }
     }
 
     private let lock = NSLock()
     private let clock: SessionClock
     private var ptt: PushToTalkStateMachine
-    private var arbiter = InputArbiter()
+    private var watcher = InputWatcher()
     private var commandBarCombo: (keyCode: UInt16, requiredFlags: UInt64)?
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -220,9 +212,7 @@ public final class GlobalInputMonitor: @unchecked Sendable {
             }
         }
 
-        // 2. Feed PushToTalkStateMachine BEFORE InputArbiter so pressing the configured PTT trigger
-        // (e.g. holding ⌃ to queue a follow-up) doesn't cancel a running turn as user takeover,
-        // while real chords (`Ctrl+C`, `Ctrl+Click`) still interrupt cleanly.
+        // 2. Push-to-Talk.
         let pttEvent: PushToTalkStateMachine.InputEvent?
         switch type {
         case .flagsChanged:
@@ -255,25 +245,10 @@ public final class GlobalInputMonitor: @unchecked Sendable {
             lock.unlock()
         }
 
-        // 3. Feed UserInputTap / InputArbiter (Esc Esc killswitch + deliberate user takeover).
-        if let observed = UserInputTap.observe(type, event, time: now) {
-            if observed.kind == .keyDown, observed.keyCode == Keys.escapeKeyCode {
-                onEscape?()
-            }
-            if !pttOutcome.exemptFromUserTakeover {
-                let busy = agentBusy()
-                lock.lock()
-                let decision = arbiter.observe(observed, agentBusy: busy)
-                lock.unlock()
-                switch decision {
-                case .killAll:
-                    onKillSwitch?()
-                case .interrupt:
-                    onUserTakeover?()
-                case .ignore:
-                    break
-                }
-            }
+        // 3. Esc, and anything else that is not meant for ctrl.
+        if !pttOutcome.swallow, let observed = UserInputTap.observe(type, event, time: now) {
+            if observed.kind == .keyDown, observed.keyCode == Keys.escapeKeyCode { onEscape?() }
+            if lock.withLock({ watcher.observe(observed) }) { onKillSwitch?() }
         }
 
         dispatchEffect(pttOutcome.effect)

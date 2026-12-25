@@ -60,13 +60,10 @@ struct ClientAwayTests {
         lab.model.reply(speak: "First. Second.", print: "")
         lab.type("one")
         await eventually("the first answer") { lab.answers.count == 1 }
-        lab.type("two")
-        #expect(!lab.state.queuedPreview.isEmpty, "it waits until ctrl is done talking")
+        #expect(lab.host.speech.isActive)
 
         lab.host.detach()
-        await lab.settle()
-        lab.reattach()
-        #expect(lab.answered == ["two"])
+        #expect(!lab.host.speech.isActive)
     }
 
     @Test("Losing the client while the user is talking does not hold requests back for ever")

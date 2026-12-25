@@ -24,26 +24,23 @@ struct WatchTests {
         #expect(log.contains("tea finished."))
     }
 
-    @Test("A reminder during the user's own words is shown but not spoken")
+    @Test("A reminder during the user's own words is sent with its speech, which the client plays once they have finished")
     func reminderWhileTalking() throws {
         let lab = try HostLab { $0.ttsEnabled = true }
         lab.send(.capturingVoice(true))
         lab.host.handleWatchEvent(.sample("tea", wakeup: .notify))
         #expect(lab.notices.count == 1)
-        #expect(lab.notices.first?.speech == nil)
+        #expect(lab.notices.first?.speech?.count == 1)
     }
 
-    @Test("A follow-up waits until the user is idle, quiet and out of excluded apps")
+    @Test("A follow-up waits until nobody is talking and no excluded app is in front, but not for the user to be idle")
     func followUpWaits() async throws {
         let lab = try HostLab()
-        lab.presence.idleForSeconds = 0.5
+        lab.presence.idleSeconds = 0
         lab.send(.capturingVoice(true))
         lab.bringToFront("Passwords", "com.apple.Passwords")
         lab.host.handleWatchEvent(.sample("build", wakeup: .agent))
 
-        try await Task.sleep(for: .milliseconds(60))
-        #expect(lab.started.isEmpty)
-        lab.presence.idleForSeconds = 5
         try await Task.sleep(for: .milliseconds(60))
         #expect(lab.started.isEmpty)
         lab.send(.capturingVoice(false))
@@ -56,29 +53,47 @@ struct WatchTests {
         #expect(lab.model.requests.first?.contains("[Background Watch Triggered: build] build finished.") == true)
     }
 
-    @Test("A follow-up the user interrupts by taking over is tried again, five times at most")
-    func followUpRetries() async throws {
+    @Test("The client sees what each watch waits for, what comes next, and when it has happened, and can cancel one")
+    func watchList() async throws {
         let lab = try HostLab()
-        lab.model.held = true
+        lab.send(.capturingVoice(true))
+        _ = try await lab.host.watchManager.createWatch(.init(kind: .timer, label: "tea", delaySeconds: 600))
+        let folder = lab.folder.path
+        _ = try await lab.host.watchManager.createWatch(
+            .init(kind: .file, label: "export", target: folder, condition: .newFile, wakeup: .agent, onTrigger: "open it")
+        )
         lab.host.handleWatchEvent(.sample("build", wakeup: .agent))
-        for attempt in 1...5 {
-            await eventually("attempt \(attempt)") { lab.model.requests.count == attempt }
-            lab.presence.onUserTakeover?()
-            await eventually("attempt \(attempt) to end") { lab.outcomes.count == attempt }
-        }
-        #expect(lab.outcomes == Array(repeating: .cancelled(.watchPostponed), count: 4) + [.cancelled(.watchDropped)])
-        #expect(lab.notices.map(\.title) == ["Watch follow-up interrupted"])
-        lab.model.held = false
+        await eventually("three watches") { lab.state.watches.count == 3 }
+
+        let (tea, export, build) = (lab.state.watches[0], lab.state.watches[1], lab.state.watches[2])
+        guard case .timer(let due) = tea.status else { return #expect(Bool(false), "\(tea.status)") }
+        #expect(abs(due.timeIntervalSinceNow - 600) < 5)
+        #expect(tea.nextStep == nil)
+        guard case .waiting(let what, nil) = export.status else { return #expect(Bool(false), "\(export.status)") }
+        #expect(what == "a new file in \(lab.folder.lastPathComponent)")
+        #expect(export.nextStep == "open it")
+        #expect(build.status == .happened)
+        #expect(build.nextStep == "check the build")
+
+        #expect(await lab.request(.cancelWatch(id: export.id)) == .count(1))
+        #expect(lab.state.watches.map(\.label) == ["tea", "build"])
+        #expect(await lab.request(.cancelWatch(id: build.id)) == .count(1))
+        #expect(await lab.request(.cancelWatch(id: build.id)) == .count(0))
+        lab.send(.capturingVoice(false))
         try await Task.sleep(for: .milliseconds(60))
-        #expect(lab.started.count == 5)
+        #expect(lab.started.isEmpty)
+        #expect(await lab.request(.cancelAllWatches) == .count(1))
     }
 
-    @Test("Only eight follow-ups can wait")
-    func followUpLimit() throws {
+    @Test("Every follow-up gets its turn, however many there are")
+    func manyFollowUps() async throws {
         let lab = try HostLab()
-        lab.presence.idleForSeconds = 0
-        for i in 1...9 { lab.host.handleWatchEvent(.sample("job \(i)", wakeup: .agent)) }
-        #expect(lab.notices.map(\.text) == ["Watch follow-up dropped (too many pending follow-ups): job 9."])
+        lab.send(.capturingVoice(true))
+        for i in 1...12 { lab.host.handleWatchEvent(.sample("job \(i)", wakeup: .agent)) }
+        lab.send(.capturingVoice(false))
+        await eventually("all of them") { lab.answers.count == 12 }
+        #expect(lab.started == (1...12).map { "Watch: job \($0)" })
+        #expect(lab.notices.isEmpty)
     }
 
     @Test("A watch that times out or fails is announced even if it was meant for the agent")
@@ -274,8 +289,6 @@ struct SettingsOwnershipTests {
         source.thinkingParameterStyle = .standard
         source.coordinateSpace = .pixels
         source.excludedBundleIDs = ["a"]
-        source.actionTimeoutSeconds = 1
-        source.visionTimeoutSeconds = 2
         source.maxScreenshotEdge = 3
         source.jpegQuality = 0.4
         source.ttsEnabled = false

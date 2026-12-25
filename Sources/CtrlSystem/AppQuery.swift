@@ -19,7 +19,10 @@ public struct AppQueryResult: Equatable, Sendable {
 /// Finder, and first-party macOS apps (Mail, Notes, Calendar, Reminders).
 /// Never executes arbitrary model-supplied AppleScript — only fixed, predefined read-only queries.
 public enum AppQuery {
-    public static func query(app rawApp: String, timeoutSeconds: TimeInterval = 4.0) -> AppQueryResult {
+    /// Longer lists end with how many are left out.
+    private static let listLimit = 100
+
+    public static func query(app rawApp: String) async -> AppQueryResult {
         let key = resolveAppKey(rawApp)
         guard let script = readOnlyScript(for: key) else {
             return AppQueryResult(
@@ -29,7 +32,10 @@ public enum AppQuery {
                 error: "query_app supports read-only inspection for Safari, Chrome, Arc, Brave, Finder, Mail, Notes, Calendar, and Reminders (got '\(rawApp)'). Use get_ax_elements or list_menu_items for other apps."
             )
         }
-        return runOSAScript(script, appName: key, timeoutSeconds: timeoutSeconds)
+        switch await AppleScript.run(script) {
+        case .success(let output): return AppQueryResult(ok: true, app: key, output: output)
+        case .failure(let failure): return AppQueryResult(ok: false, app: key, output: "", error: failure.message)
+        }
     }
 
     static func resolveAppKey(_ raw: String) -> String {
@@ -58,7 +64,7 @@ public enum AppQuery {
         return nil
     }
 
-    private static func readOnlyScript(for key: String) -> String? {
+    static func readOnlyScript(for key: String) -> String? {
         switch key {
         case "safari":
             return """
@@ -71,9 +77,11 @@ public enum AppQuery {
                 set tabIdx to 0
                 repeat with t in tabs of front window
                     set tabIdx to tabIdx + 1
-                    if tabIdx > 25 then exit repeat
+                    if tabIdx > \(listLimit) then exit repeat
                     set end of outLines to ("  [" & tabIdx & "] " & (name of t) & " — " & (URL of t))
                 end repeat
+                set total to count of tabs of front window
+                if total > \(listLimit) then set end of outLines to "  … and " & (total - \(listLimit)) & " more tabs"
                 set AppleScript's text item delimiters to linefeed
                 return outLines as text
             end tell
@@ -100,11 +108,12 @@ public enum AppQuery {
                 set idx to 0
                 repeat with itemRef in selItems
                     set idx to idx + 1
-                    if idx > 25 then exit repeat
+                    if idx > \(listLimit) then exit repeat
                     try
                         set end of outLines to "  - " & (POSIX path of (itemRef as alias))
                     end try
                 end repeat
+                if (count of selItems) > \(listLimit) then set end of outLines to "  … and " & ((count of selItems) - \(listLimit)) & " more"
                 set AppleScript's text item delimiters to linefeed
                 return outLines as text
             end tell
@@ -118,7 +127,8 @@ public enum AppQuery {
                 set end of outLines to "Inbox unread: " & unreadTotal
                 set msgs to messages of inbox
                 set cap to count of msgs
-                if cap > 10 then set cap to 10
+                if cap > 25 then set cap to 25
+                set end of outLines to "Newest messages (" & cap & " of " & (count of msgs) & "):"
                 repeat with i from 1 to cap
                     set m to item i of msgs
                     set rFlag to "[read]"
@@ -136,7 +146,7 @@ public enum AppQuery {
                 set outLines to {}
                 set allNotes to notes
                 set cap to count of allNotes
-                if cap > 15 then set cap to 15
+                if cap > 50 then set cap to 50
                 set end of outLines to "Recent Notes (" & cap & " of " & (count of allNotes) & "):"
                 repeat with i from 1 to cap
                     set n to item i of allNotes
@@ -164,13 +174,14 @@ public enum AppQuery {
                         set evs to (every event of c whose start date >= startDay and start date < endDay)
                         repeat with e in evs
                             set found to found + 1
-                            if found > 20 then exit repeat
+                            if found > \(listLimit) then exit repeat
                             set end of outLines to ("  - [" & (name of c) & "] " & (summary of e) & " (" & ((start date of e) as string) & ")")
                         end repeat
                     end try
-                    if found > 20 then exit repeat
+                    if found > \(listLimit) then exit repeat
                 end repeat
                 if found is 0 then set end of outLines to "  (no events today or tomorrow)"
+                if found > \(listLimit) then set end of outLines to "  … and more events than are listed here"
                 set AppleScript's text item delimiters to linefeed
                 return outLines as text
             end tell
@@ -186,7 +197,7 @@ public enum AppQuery {
                         set rems to (every reminder of lst whose completed is false)
                         repeat with r in rems
                             set found to found + 1
-                            if found > 25 then exit repeat
+                            if found > \(listLimit) then exit repeat
                             set dueStr to ""
                             try
                                 set d to due date of r
@@ -195,9 +206,10 @@ public enum AppQuery {
                             set end of outLines to ("  - [" & (name of lst) & "] " & (name of r) & dueStr)
                         end repeat
                     end try
-                    if found > 25 then exit repeat
+                    if found > \(listLimit) then exit repeat
                 end repeat
                 if found is 0 then set end of outLines to "  (none)"
+                if found > \(listLimit) then set end of outLines to "  … and more reminders than are listed here"
                 set AppleScript's text item delimiters to linefeed
                 return outLines as text
             end tell
@@ -218,52 +230,14 @@ public enum AppQuery {
             set tabIdx to 0
             repeat with t in tabs of front window
                 set tabIdx to tabIdx + 1
-                if tabIdx > 25 then exit repeat
+                if tabIdx > \(listLimit) then exit repeat
                 set end of outLines to ("  [" & tabIdx & "] " & (title of t) & " — " & (URL of t))
             end repeat
+            set total to count of tabs of front window
+            if total > \(listLimit) then set end of outLines to "  … and " & (total - \(listLimit)) & " more tabs"
             set AppleScript's text item delimiters to linefeed
             return outLines as text
         end tell
         """
-    }
-
-    private static func runOSAScript(_ source: String, appName: String, timeoutSeconds: TimeInterval) -> AppQueryResult {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", source]
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        do {
-            try proc.run()
-        } catch {
-            return AppQueryResult(ok: false, app: appName, output: "", error: "Failed to run osascript: \(error.localizedDescription)")
-        }
-
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while proc.isRunning && Date() < deadline {
-            usleep(10_000)
-        }
-        if proc.isRunning {
-            proc.terminate()
-            return AppQueryResult(ok: false, app: appName, output: "", error: "query_app('\(appName)') timed out after \(timeoutSeconds)s")
-        }
-
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        let stdout = String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        let stderr = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard proc.terminationStatus == 0 else {
-            return AppQueryResult(
-                ok: false,
-                app: appName,
-                output: "",
-                error: stderr.isEmpty ? "osascript exited \(proc.terminationStatus)" : stderr
-            )
-        }
-        return AppQueryResult(ok: true, app: appName, output: stdout)
     }
 }
