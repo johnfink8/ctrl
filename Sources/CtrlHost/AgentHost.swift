@@ -23,7 +23,7 @@ public final class AgentHost {
 
     let services: HostServices
     /// Only the core's own settings in here are meaningful. The client's keep their defaults.
-    var config: CtrlConfig
+    var config: HostSettings
     let store: CtrlStore?
     let watchManager: WatchManager
     let background = BackgroundWork()
@@ -86,9 +86,7 @@ public final class AgentHost {
 
     public init(settings: HostSettings, services: HostServices) {
         self.services = services
-        var config = CtrlConfig()
-        config.host = settings
-        self.config = config
+        config = settings
         speech = SpeechQueue(engines: services.engines)
 
         var openedStore: CtrlStore?
@@ -136,7 +134,7 @@ public final class AgentHost {
     /// Connects a client and sends it everything it shows.
     public func attach(_ deliver: @escaping (HostMessage) -> Void) {
         self.deliver = deliver
-        send(.settings(config.host))
+        send(.settings(config))
         send(.state(state))
         send(.memory(.inventory(services.inventory.formattedPromptBlock())))
         sentVocabulary = nil

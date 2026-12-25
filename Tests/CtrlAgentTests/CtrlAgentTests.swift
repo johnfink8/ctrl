@@ -155,13 +155,10 @@ struct CtrlAgentTests {
         #expect(try verify.rankedHotwords(limit: 20).count == 8)
     }
 
-    @Test("CtrlConfigStore defaults Push-to-Talk to bare Control key with zero plist side effects")
+    @Test("Push-to-Talk defaults to the bare Control key, and changes are saved")
     func configStoreDefaults() throws {
-        let store = CtrlConfigStore(backing: InMemoryConfigBacking())
-        let initial = store.load()
-        #expect(initial.pushToTalkTrigger == .controlKey)
-        #expect(initial.coordinateSpace == .norm1000)
-        #expect(initial.thinkingMode == .on)
+        let store = ClientSettingsStore(backing: InMemoryConfigBacking())
+        #expect(store.load().pushToTalkTrigger == .controlKey)
 
         try store.update { $0.pushToTalkTrigger = .rightControl; $0.liveVADEnabled = true }
         let reloaded = store.load()
@@ -505,7 +502,7 @@ struct CtrlAgentTests {
         ))
         let coord = try TurnCoordinator(
             inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
-            config: CtrlConfig(), systemPrompt: "System."
+            config: HostSettings(), systemPrompt: "System."
         )
 
         let res = await coord.runTurn(userText: "Read 1Password", captureAX: true)
@@ -996,7 +993,7 @@ struct CtrlAgentTests {
         let onMock = ScriptedInferenceBackend([
             ChatResponse(content: "{\"speak\":\"Here are the two steps.\",\"print\":\"1. Build\\n2. Launch\"}", finishReason: "stop"),
         ])
-        var onConfig = CtrlConfig()
+        var onConfig = HostSettings()
         onConfig.ttsEnabled = true
         let coordOn = try TurnCoordinator(
             inference: onMock, environment: env, store: try CtrlStore(path: ":memory:"),
@@ -1035,7 +1032,7 @@ struct CtrlAgentTests {
         let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
             appName: "Finder", bundleID: "com.apple.finder", elements: []
         ))
-        var cfg = CtrlConfig()
+        var cfg = HostSettings()
         cfg.ttsEnabled = false
         let coord = try TurnCoordinator(
             inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
@@ -1061,7 +1058,7 @@ struct CtrlAgentTests {
             let mock = ScriptedInferenceBackend(replies.map { ChatResponse(content: $0, finishReason: "stop") })
             let coord = try TurnCoordinator(
                 inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
-                config: CtrlConfig(ttsEnabled: true), systemPrompt: "System."
+                config: HostSettings(), systemPrompt: "System."
             )
             let res = await coord.runTurn(userText: "Check status", captureAX: false)
             #expect(res.status == status)
@@ -2360,7 +2357,7 @@ struct CtrlAgentTests {
         let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
             appName: "Finder", bundleID: "com.apple.finder", elements: []
         ))
-        var cfg = CtrlConfig()
+        var cfg = HostSettings()
         cfg.excludedBundleIDs = ["com.1password.1password"]
         let coord = try TurnCoordinator(
             inference: mock,
@@ -3309,14 +3306,14 @@ struct CtrlAgentTests {
         defer { try? FileManager.default.removeItem(at: tmpCfgDir) }
         let protectedURL = tmpCfgDir.appendingPathComponent("excluded-apps.json")
         let memBacking = InMemoryConfigBacking()
-        let cfgStore = CtrlConfigStore(backing: memBacking, protectedExcludedAppsURL: protectedURL)
-        var initialCfg = CtrlConfig()
+        let cfgStore = HostSettingsStore(backing: memBacking, protectedExcludedAppsURL: protectedURL)
+        var initialCfg = HostSettings()
         initialCfg.excludedBundleIDs = ["com.1password.1password", "com.apple.keychainaccess"]
         try cfgStore.save(initialCfg)
         // Simulate external `defaults write com.ctrl.app` clearing excludedBundleIDs in backing:
         var tampered = initialCfg
         tampered.excludedBundleIDs = []
-        memBacking.writeData(try JSONEncoder().encode(tampered), forKey: "ctrl.config.v1")
+        memBacking.writeData(try JSONEncoder().encode(tampered), forKey: HostSettings.storageKey)
         let reloadedCfg = cfgStore.load()
         #expect(reloadedCfg.excludedBundleIDs == ["com.1password.1password", "com.apple.keychainaccess"])
     }

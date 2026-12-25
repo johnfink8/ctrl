@@ -1637,7 +1637,7 @@ public actor TurnCoordinator {
     /// How long ago the user last typed, clicked or scrolled on this machine.
     private let userIdleSeconds: @Sendable () -> Double
 
-    public private(set) var config: CtrlConfig
+    public private(set) var config: HostSettings
     public private(set) var thread: ThreadSession
     private let systemPrompt: String
     private let compactionPrompt: String?
@@ -1688,7 +1688,7 @@ public actor TurnCoordinator {
         skillStore: SkillStore = SkillStore(),
         watchManager: WatchManager = WatchManager(),
         background: BackgroundWork? = nil,
-        config: CtrlConfig = CtrlConfig(),
+        config: HostSettings = HostSettings(),
         systemPrompt: String,
         compactionPrompt: String? = nil,
         inventory: SystemInventory? = nil,
@@ -1743,7 +1743,7 @@ public actor TurnCoordinator {
         contextWindow = tokens
     }
 
-    public func updateConfig(_ newConfig: CtrlConfig) {
+    public func updateConfig(_ newConfig: HostSettings) {
         self.config = newConfig
     }
 

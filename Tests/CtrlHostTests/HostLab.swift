@@ -108,7 +108,7 @@ final class FakeVoice: SpeechEngine, @unchecked Sendable {
 
     func prepare() async throws {}
     func unload() async {}
-    func synthesize(_ text: String, config: CtrlConfig) async throws -> Data {
+    func synthesize(_ text: String, config: HostSettings) async throws -> Data {
         lock.withLock { _said.append(text) }
         // Like the real voice, keeps going when its caller is cancelled.
         while held { await Task.detached { try? await Task.sleep(for: .milliseconds(2)) }.value }
@@ -145,7 +145,7 @@ final class HostLab {
     init(_ change: (inout HostSettings) -> Void = { _ in }) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-host-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var settings = CtrlConfig().host
+        var settings = HostSettings()
         settings.serverBaseURL = URL(string: "http://localhost:8080/v1")!
         settings.modelID = "test-model"
         settings.ttsEnabled = false

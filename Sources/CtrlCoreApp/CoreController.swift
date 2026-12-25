@@ -11,21 +11,21 @@ import SystemConfiguration
 
 /// Where everything the core remembers is kept.
 struct CoreStorage {
-    var settings: CtrlConfigStore
+    var settings: HostSettingsStore
     var secrets: any SecretStore
     var vault: any LinkVault
     /// Nil for the usual places in this user's home folder.
     var folder: URL?
 
     static var home: CoreStorage {
-        CoreStorage(settings: CtrlConfigStore(), secrets: KeychainSecretStore(), vault: KeychainLinkVault())
+        CoreStorage(settings: HostSettingsStore(), secrets: KeychainSecretStore(), vault: KeychainLinkVault())
     }
 
     /// Everything in one folder, so a core under development leaves the real one alone. API keys are not kept.
     static func folder(_ folder: URL) throws -> CoreStorage {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return CoreStorage(
-            settings: CtrlConfigStore(backing: FileConfigBacking(folder: folder)),
+            settings: HostSettingsStore(backing: FileConfigBacking(folder: folder)),
             secrets: InMemorySecretStore(),
             vault: FileLinkVault(folder: folder.appendingPathComponent("link")),
             folder: folder
@@ -81,14 +81,14 @@ final class CoreController {
             presence: desktop.presence,
             secretStore: CachingSecretStore(storage.secrets),
             engines: [.paradee: ParadeeEngine()],
-            saveSettings: { settings in try storage.settings.update { $0.host = settings } }
+            saveSettings: { try storage.settings.save($0) }
         )
         if let folder = storage.folder {
             services.openStore = { try CtrlStore(path: folder.appendingPathComponent("ctrl.sqlite").path) }
             services.skillStore = SkillStore(rootDirectory: folder.appendingPathComponent("skills"))
             services.replyLog = ReplyLogWriter(fileURL: folder.appendingPathComponent("replies.md"))
         }
-        host = AgentHost(settings: storage.settings.load().host, services: services)
+        host = AgentHost(settings: storage.settings.load(), services: services)
         link = LinkServer(name: Self.machineName, vault: storage.vault)
         state = host.state
         host.onStateChange = { [weak self] in self?.state = $0 }

@@ -225,24 +225,86 @@ struct CtrlCoreTests {
         #expect(ParsedCLIArgs.clampedLimit("-5", default: 50) == 1)
     }
 
-    @Test("CtrlConfig decodes partial legacy JSON without resetting saved fields")
-    func configForwardCompatibility() throws {
-        let partial = """
-        {"modelID":"custom-model-v2","pushToTalkTrigger":{"rightControl":{}}}
-        """
-        let decoded = try JSONDecoder().decode(CtrlConfig.self, from: Data(partial.utf8))
-        #expect(decoded.modelID == "custom-model-v2")
-        #expect(decoded.pushToTalkTrigger == .rightControl)
-        #expect(decoded.coordinateSpace == .norm1000)
-        #expect(decoded.schemaVersion == CtrlConfig.currentSchemaVersion)
-        #expect(decoded.sttBackend == .appleDictation)
-        #expect(decoded.sttLocaleIdentifier == "en_US")
-        #expect(decoded.ttsEnabled == true)
-        #expect(decoded.ttsBackend == .paradee)
-        #expect(decoded.ttsParadeeVoice == "af_heart")
-        #expect(decoded.showAnswerPanelWithTTS == true)
-        #expect(decoded.commandBarShortcut == "option+space")
-        #expect(decoded.vadSilenceMs == 800)
+    @Test("Settings missing from what was saved keep their defaults")
+    func settingsForwardCompatibility() throws {
+        let host = try JSONDecoder().decode(HostSettings.self, from: Data(#"{"modelID":"custom-model-v2"}"#.utf8))
+        var expectedHost = HostSettings()
+        expectedHost.modelID = "custom-model-v2"
+        #expect(host == expectedHost)
+
+        let saved = #"{"pushToTalkTrigger":{"rightControl":{}},"microphoneDeviceUID":"BuiltInMicrophoneDevice"}"#
+        let client = try JSONDecoder().decode(ClientSettings.self, from: Data(saved.utf8))
+        var expectedClient = ClientSettings()
+        expectedClient.pushToTalkTrigger = .rightControl
+        expectedClient.microphoneDeviceUID = "BuiltInMicrophoneDevice"
+        #expect(client == expectedClient)
+    }
+
+    @Test("Every setting survives being saved and loaded, so a new one cannot be forgotten")
+    func everySettingIsRead() throws {
+        var host = HostSettings()
+        host.apiProtocol = .anthropic
+        host.serverBaseURL = URL(string: "http://elsewhere/v1")!
+        host.modelID = "m"
+        host.thinkingMode = .off
+        host.thinkingParameterStyle = .standard
+        host.coordinateSpace = .pixels
+        host.excludedBundleIDs = ["a"]
+        host.maxScreenshotEdge = 3
+        host.jpegQuality = 0.4
+        host.ttsEnabled = false
+        host.ttsBackend = .appleSystem
+        host.ttsParadeeVoice = "am_puck"
+        host.ttsRate = 1.5
+        host.ttsServerURL = URL(string: "http://speech/v1")
+        host.ttsServerModel = "tts"
+        host.ttsServerVoice = "v"
+        try expectEverySettingIsKept(host)
+
+        var client = ClientSettings()
+        client.sttBackend = .openAICompatible
+        client.sttServerURL = URL(string: "http://speech/v1")
+        client.sttModelID = "stt"
+        client.sttLocaleIdentifier = "fr_FR"
+        client.sttTimeoutSeconds = 4
+        client.pushToTalkTrigger = .customCombo("option+v")
+        client.modifierHoldThresholdMs = 5
+        client.commandBarShortcut = "option+b"
+        client.microphoneDeviceID = 6
+        client.microphoneDeviceUID = "mic"
+        client.liveVADEnabled = true
+        client.vadSensitivity = 0.7
+        client.vadSilenceMs = 8
+        client.ttsVoiceIdentifier = "voice"
+        client.showAnswerPanelWithTTS = false
+        try expectEverySettingIsKept(client)
+    }
+
+    private func expectEverySettingIsKept<Settings: StoredSettings>(_ settings: Settings) throws {
+        let data = try JSONEncoder().encode(settings)
+        #expect(try JSONDecoder().decode(Settings.self, from: data) == settings)
+        let defaults = Dictionary(uniqueKeysWithValues: Mirror(reflecting: Settings()).children.map { ($0.label, "\($0.value)") })
+        for (name, value) in Mirror(reflecting: settings).children {
+            #expect(defaults[name] != "\(value)", "give \(name ?? "?") a value of its own in this test")
+        }
+    }
+
+    @Test("Each half takes its own part of settings saved together, and from then on keeps its own")
+    func settingsSavedTogether() throws {
+        let backing = InMemoryConfigBacking()
+        let together = #"{"schemaVersion":2,"modelID":"m","ttsRate":1.5,"vadSilenceMs":900,"usesRemoteCore":true}"#
+        backing.writeData(Data(together.utf8), forKey: "ctrl.config.v1")
+        let host = HostSettingsStore(backing: backing)
+        let client = ClientSettingsStore(backing: backing)
+        #expect(host.load().modelID == "m")
+        #expect(host.load().ttsRate == 1.5)
+        #expect(client.load().vadSilenceMs == 900)
+
+        try host.update { $0.modelID = "n" }
+        try client.update { $0.vadSilenceMs = 1000 }
+        #expect(host.load().modelID == "n" && host.load().ttsRate == 1.5)
+        #expect(client.load().vadSilenceMs == 1000)
+        #expect(backing.readData(forKey: "ctrl.config.v1") == Data(together.utf8), "an older ctrl can still read it")
     }
 
     @Test("Settings saved with the Pocket TTS voice move to Paradee and keep everything else")
@@ -250,15 +312,15 @@ struct CtrlCoreTests {
         let saved = """
         {"modelID":"my-model","ttsBackend":"pocket_tts","ttsPocketLanguage":"english_18m_2026-10","ttsPocketVoice":"mary","ttsRate":1.5}
         """
-        let decoded = try JSONDecoder().decode(CtrlConfig.self, from: Data(saved.utf8))
+        let decoded = try JSONDecoder().decode(HostSettings.self, from: Data(saved.utf8))
         #expect(decoded.ttsBackend == .paradee)
         #expect(decoded.ttsRate == 1.5)
         #expect(decoded.modelID == "my-model")
 
-        let resaved = try JSONDecoder().decode(CtrlConfig.self, from: JSONEncoder().encode(decoded))
+        let resaved = try JSONDecoder().decode(HostSettings.self, from: JSONEncoder().encode(decoded))
         #expect(resaved == decoded)
         #expect(throws: DecodingError.self) {
-            try JSONDecoder().decode(CtrlConfig.self, from: Data(#"{"ttsBackend":"no_such_voice"}"#.utf8))
+            try JSONDecoder().decode(HostSettings.self, from: Data(#"{"ttsBackend":"no_such_voice"}"#.utf8))
         }
     }
 
@@ -742,12 +804,12 @@ struct CtrlCoreTests {
         #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 3.40)) == .none)
     }
 
-    @Test("M6: CtrlConfigStore backs up corrupt JSON before falling back so subsequent save never destroys it")
-    func configStorePreservesCorruptBackup() throws {
+    @Test("Settings that cannot be read are kept aside, so the next save does not destroy them", arguments: [HostSettings.storageKey, "ctrl.config.v1"])
+    func configStorePreservesCorruptBackup(key: String) throws {
         let backing = InMemoryConfigBacking()
         let corrupt = Data("{not valid json".utf8)
-        backing.writeData(corrupt, forKey: "ctrl.config.v1")
-        let store = CtrlConfigStore(backing: backing)
+        backing.writeData(corrupt, forKey: key)
+        let store = HostSettingsStore(backing: backing)
 
         let loaded = store.load()
         #expect(loaded.modelID == Ctrl.defaultModelID)
@@ -784,7 +846,7 @@ struct CtrlCoreTests {
         let excludedMenu = SafetyContext(
             toolName: "menu_bar",
             arguments: ToolArguments(["action": .string("list"), "app": .string("1Password")]),
-            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs,
+            excludedBundleIDs: HostSettings.defaultExcludedBundleIDs,
             targetBundleID: "com.1password.1password"
         )
         if case .hardDeny(let risk, _) = SafetyGate.evaluate(excludedMenu) {
@@ -796,7 +858,7 @@ struct CtrlCoreTests {
         let excludedFocus = SafetyContext(
             toolName: "windows",
             arguments: ToolArguments(["action": .string("focus"), "app": .string("1Password"), "title_contains": .string("Vault")]),
-            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs,
+            excludedBundleIDs: HostSettings.defaultExcludedBundleIDs,
             targetBundleID: "com.1password.1password"
         )
         if case .hardDeny(let risk, _) = SafetyGate.evaluate(excludedFocus) {
@@ -808,7 +870,7 @@ struct CtrlCoreTests {
         let excludedBrowserArg = SafetyContext(
             toolName: "browser",
             arguments: ToolArguments(["action": .string("read_page"), "app": .string("1Password")]),
-            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs,
+            excludedBundleIDs: HostSettings.defaultExcludedBundleIDs,
             targetBundleID: "com.1password.1password"
         )
         if case .hardDeny(let risk, _) = SafetyGate.evaluate(excludedBrowserArg) {
@@ -822,7 +884,7 @@ struct CtrlCoreTests {
             arguments: ToolArguments(["action": .string("read_page")]),
             frontmostAppName: "1Password",
             frontmostBundleID: "com.1password.1password",
-            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs
+            excludedBundleIDs: HostSettings.defaultExcludedBundleIDs
         )
         if case .hardDeny(let risk, _) = SafetyGate.evaluate(excludedBrowserFrontmost) {
             #expect(risk == .excludedApp)
@@ -835,7 +897,7 @@ struct CtrlCoreTests {
             arguments: ToolArguments(["action": .string("read_page")]),
             frontmostAppName: "Google Chrome",
             frontmostBundleID: "com.google.Chrome",
-            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs
+            excludedBundleIDs: HostSettings.defaultExcludedBundleIDs
         )
         #expect(SafetyGate.evaluate(allowedBrowserRead) == .allow)
 
@@ -845,7 +907,7 @@ struct CtrlCoreTests {
             arguments: ToolArguments(["action": .string("click"), "x": .int(500), "y": .int(500)]),
             frontmostAppName: "Safari",
             frontmostBundleID: "com.apple.Safari",
-            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs,
+            excludedBundleIDs: HostSettings.defaultExcludedBundleIDs,
             targetBundleID: "com.1password.1password"
         )
         if case .hardDeny(let risk, _) = SafetyGate.evaluate(excludedPointer) {
@@ -859,7 +921,7 @@ struct CtrlCoreTests {
             arguments: ToolArguments(["action": .string("drag"), "x": .int(100), "y": .int(100), "to_x": .int(800), "to_y": .int(500)]),
             frontmostAppName: "Finder",
             frontmostBundleID: "com.apple.finder",
-            excludedBundleIDs: CtrlConfig.defaultExcludedBundleIDs,
+            excludedBundleIDs: HostSettings.defaultExcludedBundleIDs,
             secondaryTargetBundleID: "com.1password.1password",
             secondaryTargetAppName: "1Password"
         )
@@ -1417,15 +1479,6 @@ struct CtrlCoreTests {
         #expect(keyUp.swallow)
     }
 
-    @Test("CtrlConfig persists stable microphoneDeviceUID alongside legacy fields (#16)")
-    func configPersistsMicrophoneUID() throws {
-        var cfg = CtrlConfig()
-        cfg.microphoneDeviceUID = "BuiltInMicrophoneDevice"
-        let encoded = try JSONEncoder().encode(cfg)
-        let decoded = try JSONDecoder().decode(CtrlConfig.self, from: encoded)
-        #expect(decoded.microphoneDeviceUID == "BuiltInMicrophoneDevice")
-    }
-
     @Test("LocalEOSDetector scales speech threshold when macOS VPIO is active to reject distant room audio")
     func localEOSVPIOGainScaling() {
         var eos = LocalEOSDetector(sensitivity: 0.5, silenceTimeoutMs: 600)
@@ -1515,28 +1568,26 @@ struct CtrlCoreTests {
 
     // MARK: - Generalized API Defaults, Auth & Secret Storage
 
-    @Test("Default CtrlConfig uses generic localhost URL and empty modelID without personal server references")
+    @Test("Default settings use a generic localhost URL and empty modelID without personal server references")
     func defaultConfigIsGeneric() {
-        let cfg = CtrlConfig()
+        let cfg = HostSettings()
         #expect(cfg.apiProtocol == .openAICompatible)
         #expect(cfg.serverBaseURL == URL(string: "http://localhost:8080/v1")!)
         #expect(cfg.modelID.isEmpty)
         #expect(cfg.thinkingParameterStyle == .auto)
-        #expect(cfg.sttServerURL == nil)
         #expect(cfg.ttsServerURL == nil)
         let anthropicPreset = APIProviderPreset.all.first { $0.id == "anthropic" }
         #expect(anthropicPreset?.apiProtocol == .anthropic)
         #expect(anthropicPreset?.baseURL == URL(string: "https://api.anthropic.com/v1")!)
     }
 
-    @Test("CtrlConfig decodes legacy sfnx sttBackend raw value as openAICompatible")
+    @Test("Dictation saved with the old name of the server backend still uses it")
     func legacySTTBackendDecoding() throws {
         let legacyJSON = """
         {"sttBackend":"sfnx","serverBaseURL":"http://localhost:8080/v1","modelID":"test-model"}
         """
-        let decoded = try JSONDecoder().decode(CtrlConfig.self, from: Data(legacyJSON.utf8))
+        let decoded = try JSONDecoder().decode(ClientSettings.self, from: Data(legacyJSON.utf8))
         #expect(decoded.sttBackend == .openAICompatible)
-        #expect(decoded.thinkingParameterStyle == .auto)
         #expect(decoded.sttServerURL == nil)
     }
 
@@ -1627,7 +1678,7 @@ struct CtrlCoreTests {
 
     @Test("Connecting to another server drops settings that came with the provider being left, and keeps chosen ones")
     func connectingToAnotherServer() {
-        var config = CtrlConfig()
+        var config = HostSettings()
         config.connect(to: Self.anthropic)
         #expect(config.apiProtocol == .anthropic)
         config.connect(to: Self.lan)
@@ -1646,12 +1697,12 @@ struct CtrlCoreTests {
 
     @Test("Command-line server options never point a provider's protocol at the wrong saved server")
     func commandLineServerOptions() throws {
-        var fresh = CtrlConfig()
+        var fresh = HostSettings()
         try fresh.apply(url: nil, apiProtocol: .anthropic, model: "claude")
         #expect(fresh.serverBaseURL == Self.anthropic)
         #expect(fresh.modelID == "claude")
 
-        var saved = CtrlConfig()
+        var saved = HostSettings()
         saved.connect(to: Self.lan)
         #expect(throws: CLIParseError.protocolNeedsURL(.anthropic, saved: Self.lan)) {
             try saved.apply(url: nil, apiProtocol: .anthropic, model: nil)
@@ -1666,16 +1717,14 @@ struct CtrlCoreTests {
 
     @Test("Speech shares the main server unless that is Anthropic, which has no speech service")
     func speechServer() {
-        var config = CtrlConfig()
-        #expect(config.sttBaseURL == config.serverBaseURL)
+        var config = HostSettings()
+        #expect(config.sharedSpeechURL == config.serverBaseURL)
         #expect(config.ttsBaseURL == config.serverBaseURL)
         config.apiProtocol = .anthropic
-        #expect(config.sttBaseURL == nil)
+        #expect(config.sharedSpeechURL == nil)
         #expect(config.ttsBaseURL == nil)
         let speech = URL(string: "http://localhost:9000/v1")!
-        config.sttServerURL = speech
         config.ttsServerURL = speech
-        #expect(config.sttBaseURL == speech)
         #expect(config.ttsBaseURL == speech)
     }
 }

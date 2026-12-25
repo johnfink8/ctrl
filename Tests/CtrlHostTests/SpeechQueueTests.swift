@@ -36,8 +36,8 @@ struct SpeechQueueTests {
         queue.onStatus = { [log] in log.status = $0 }
     }
 
-    private func config(_ backend: TTSBackendChoice = .paradee, rate: Double = 1.5) -> CtrlConfig {
-        var config = CtrlConfig()
+    private func config(_ backend: TTSBackendChoice = .paradee, rate: Double = 1.5) -> HostSettings {
+        var config = HostSettings()
         config.ttsBackend = backend
         config.ttsRate = rate
         return config

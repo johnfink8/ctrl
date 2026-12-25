@@ -9,8 +9,8 @@ extension AgentHost {
 
     func changeSettings(_ settings: HostSettings) {
         let old = config
-        guard settings != old.host else { return }
-        config.host = settings
+        guard settings != old else { return }
+        config = settings
         saveSettings()
 
         let addressChanged = old.apiProtocol != config.apiProtocol || old.serverBaseURL != config.serverBaseURL
@@ -34,7 +34,7 @@ extension AgentHost {
 
     private func saveSettings() {
         do {
-            try services.saveSettings(config.host)
+            try services.saveSettings(config)
         } catch {
             CtrlLogger.shared.error("app", "Failed to save config: \(error)")
         }
@@ -83,7 +83,7 @@ extension AgentHost {
     func setKey(_ key: HostKey, value: String?) -> Bool {
         let slot = slot(for: key)
         guard let server = slot.server else {
-            state.keyError = CtrlConfig.missingSpeechServer
+            state.keyError = HostSettings.missingSpeechServer
             return false
         }
         guard writeKey(value, slot.key, for: server) else { return false }
@@ -130,7 +130,7 @@ extension AgentHost {
         config.modelID = model
         if urlChanged || modelChanged {
             saveSettings()
-            send(.settings(config.host))
+            send(.settings(config))
         }
         refreshSavedKeys()
 
@@ -186,7 +186,7 @@ extension AgentHost {
                 }
                 config.modelID = only.id
                 saveSettings()
-                send(.settings(config.host))
+                send(.settings(config))
                 await coordinator?.updateConfig(config)
                 guard check == serverCheck else { return }
             } else if !models.isEmpty, !models.contains(where: { $0.id == trimmedModelID }) {

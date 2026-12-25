@@ -1,5 +1,4 @@
 import CtrlCore
-import CtrlHost
 import Foundation
 import Testing
 
@@ -16,7 +15,7 @@ private final class OtherMachine {
     private(set) var connects = 0
     private(set) var say: (HostMessage) -> Void = { _ in }
     var state = HostState()
-    var settings = CtrlConfig().host
+    var settings = HostSettings()
 
     init() async {
         settings.modelID = "other-model"
@@ -75,39 +74,18 @@ private struct BrokenVault: LinkVault {
 /// The app without its windows, microphone or hotkeys, and with everything it saves kept in memory.
 @MainActor
 private final class MacApp {
-    let settings: CtrlConfigStore
+    let settings: ClientSettingsStore
     let vault: any LinkVault
-    private(set) var controller: AppController!
-    private(set) var localCores = 0
-    private let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-app-\(UUID().uuidString)")
+    let controller: AppController
 
-    init(settings: CtrlConfigStore? = nil, vault: any LinkVault = InMemoryLinkVault()) throws {
-        self.settings = settings ?? CtrlConfigStore(backing: InMemoryConfigBacking())
+    init(
+        settings: ClientSettingsStore = ClientSettingsStore(backing: InMemoryConfigBacking()),
+        vault: any LinkVault = InMemoryLinkVault()
+    ) {
+        self.settings = settings
         self.vault = vault
-        if settings == nil {
-            var config = CtrlConfig()
-            config.serverBaseURL = URL(string: "http://127.0.0.1:1/v1")!
-            config.modelID = "local-model"
-            try self.settings.save(config)
-        }
-        controller = AppController(
-            configStore: self.settings, secretStore: InMemorySecretStore(), vault: vault
-        ) { [weak self, folder, settings = self.settings] host, presence in
-            self?.localCores += 1
-            var services = HostServices.live(
-                presence: presence, secretStore: InMemorySecretStore(), engines: [:],
-                saveSettings: { new in try settings.update { $0.host = new } }
-            )
-            services.openStore = { try CtrlStore(path: ":memory:") }
-            services.skillStore = SkillStore(rootDirectory: folder)
-            services.builtInSkills = nil
-            services.replyLog = ReplyLogWriter(fileURL: folder.appendingPathComponent("replies.md"), enabled: false)
-            services.systemPrompt = { "test" }
-            return AgentHost(settings: host, services: services)
-        }
+        controller = AppController(configStore: settings, secretStore: InMemorySecretStore(), vault: vault)
     }
-
-    deinit { try? FileManager.default.removeItem(at: folder) }
 
     func pair(with other: OtherMachine) async {
         let paired = await controller.pair(address: other.address, code: other.newCode())
@@ -144,46 +122,67 @@ private func eventually(
 @Suite("Working with a core on another machine")
 @MainActor
 struct RemoteCoreTests {
-    @Test("Pairing switches to the other machine, and its settings stay its own")
+    @Test("Without a core, ctrl says to pair one and sends nothing")
+    func notPaired() {
+        let app = MacApp()
+        #expect(app.controller.pairedCore == nil)
+        #expect(app.controller.coreSettings == nil)
+        #expect(!app.controller.isCoreConnected)
+        #expect(app.controller.statusText.contains("Pair one in Settings"))
+        app.controller.submitUserRequest("hello")
+        #expect(app.panel.contains("Not sent"))
+        app.controller.toggleTTS()
+        #expect(app.error.contains("Not changed"))
+    }
+
+    @Test("Pairing connects to the core and shows its settings, which it keeps itself")
     func pairing() async throws {
         let other = await OtherMachine()
-        let app = try MacApp()
-        #expect(app.controller.config.modelID == "local-model")
-        #expect(app.localCores == 1)
-
+        let app = MacApp()
         await app.pair(with: other)
         #expect(app.controller.coreName == "Other machine")
         #expect(app.controller.statusText == "Other machine: Ready")
-        #expect(app.controller.config.modelID == "other-model")
-        #expect(app.settings.load().modelID == "local-model")
-        #expect(app.settings.load().usesRemoteCore)
+        #expect(app.controller.coreSettings?.modelID == "other-model")
 
         app.controller.submitUserRequest("hello")
         await eventually("the request to arrive") { other.submitted == ["hello"] }
-        app.controller.applyConfig { $0.modelID = "new" }
+        app.controller.changeCoreSettings { $0.modelID = "new" }
         await eventually("the setting to arrive") {
             other.received.contains { if case .changeSettings(let settings) = $0 { settings.modelID == "new" } else { false } }
         }
-        #expect(app.settings.load().modelID == "local-model")
+        #expect(app.settings.load() == ClientSettings(), "nothing of the core's is kept here")
+    }
+
+    @Test("Dictation uses the core's server unless it has its own, or the core's has no speech")
+    func dictationServer() async throws {
+        let other = await OtherMachine()
+        let app = MacApp()
+        #expect(app.controller.sttBaseURL == nil)
+        await app.pair(with: other)
+        #expect(app.controller.sttBaseURL == other.settings.serverBaseURL)
+        app.controller.changeCoreSettings { $0.apiProtocol = .anthropic }
+        #expect(app.controller.sttBaseURL == nil)
+        let own = URL(string: "http://localhost:9000/v1")
+        app.controller.applyConfig { $0.sttServerURL = own }
+        #expect(app.controller.sttBaseURL == own)
     }
 
     @Test("After a restart, the app goes straight to the machine it is paired with")
     func relaunch() async throws {
         let other = await OtherMachine()
-        let app = try MacApp()
+        let app = MacApp()
         await app.pair(with: other)
         app.controller.closeCore()
 
-        let relaunched = try MacApp(settings: app.settings, vault: app.vault)
-        #expect(relaunched.localCores == 0)
-        await relaunched.controller.startCore()
+        let relaunched = MacApp(settings: app.settings, vault: app.vault)
+        relaunched.controller.reconnect()
         await relaunched.connected()
     }
 
-    @Test("Mistyped and wrong pairing details are explained, and ctrl stays on this Mac")
+    @Test("Mistyped and wrong pairing details are explained")
     func pairingProblems() async throws {
         let other = await OtherMachine()
-        let app = try MacApp()
+        let app = MacApp()
         let code = other.newCode()
         for (address, code, expected) in [
             ("", code, "Enter the address"), (other.address, "123", "looks like"),
@@ -192,14 +191,13 @@ struct RemoteCoreTests {
             #expect(await !app.controller.pair(address: address, code: code))
             #expect(app.controller.pairingError?.contains(expected) == true)
         }
-        #expect(!app.controller.usesRemoteCore)
-        #expect(app.localCores == 1)
+        #expect(app.controller.pairedCore == nil)
     }
 
     @Test("A request made without a connection is shown as not sent, and is not sent later")
     func notSent() async throws {
         let other = await OtherMachine()
-        let app = try MacApp()
+        let app = MacApp()
         await app.pair(with: other)
         other.turnOff()
         await app.disconnected()
@@ -220,7 +218,7 @@ struct RemoteCoreTests {
     @Test("Esc Esc without a connection says so, and stops the core as soon as it is back")
     func killSwitchIsOwed() async throws {
         let other = await OtherMachine()
-        let app = try MacApp()
+        let app = MacApp()
         await app.pair(with: other)
         await app.controller.stopEverything()
         #expect(other.killSwitches == 1)
@@ -250,7 +248,7 @@ struct RemoteCoreTests {
     @Test("Stopping a task without a connection stops it once the core is back, before anything new")
     func stopIsOwed() async throws {
         let other = await OtherMachine()
-        let app = try MacApp()
+        let app = MacApp()
         await app.pair(with: other)
         other.turnOff()
         await app.disconnected()
@@ -266,9 +264,9 @@ struct RemoteCoreTests {
     @Test("What was lost along with the connection is recovered: requests are shown, stopping is repeated")
     func recovery() async throws {
         let other = await OtherMachine()
-        let app = try MacApp()
+        let app = MacApp()
         await app.pair(with: other)
-        let link = try #require(app.controller.remoteCore)
+        let link = try #require(app.controller.link)
         other.turnOff()
         await app.disconnected()
         link.onUnconfirmed([.submit(text: "water the plants", source: .commandBar), .stopTask])
@@ -281,7 +279,7 @@ struct RemoteCoreTests {
     @Test("Pressing stop after Esc Esc does not weaken it")
     func strongestStopWins() async throws {
         let other = await OtherMachine()
-        let app = try MacApp()
+        let app = MacApp()
         await app.pair(with: other)
         other.turnOff()
         await app.disconnected()
@@ -295,7 +293,7 @@ struct RemoteCoreTests {
     @Test("Speech cut short by the connection is shown, and a restarted core is heard even though it counts from 1 again")
     func speech() async throws {
         let other = await OtherMachine()
-        let app = try MacApp()
+        let app = MacApp()
         await app.pair(with: other)
         other.say(.speak([SpokenLine(id: 7, text: "Dinner is ready."), SpokenLine(id: 8, text: "Come down.")]))
         await eventually("ctrl to be about to speak") { app.controller.speaker.isSpeaking }
@@ -316,60 +314,42 @@ struct RemoteCoreTests {
     @Test("A setting changed without a connection changes back")
     func settingsWithoutConnection() async throws {
         let other = await OtherMachine()
-        let app = try MacApp()
+        let app = MacApp()
         await app.pair(with: other)
         other.turnOff()
         await app.disconnected()
-        let before = app.controller.config
+        let before = try #require(app.controller.coreSettings)
         app.controller.toggleTTS()
-        #expect(app.controller.config == before)
+        #expect(app.controller.coreSettings == before)
         #expect(app.error.contains("Not changed"))
         app.controller.applyConfig { $0.vadSilenceMs = 1234 }
         #expect(app.settings.load().vadSilenceMs == 1234, "this Mac's own settings can still be changed")
     }
 
-    @Test("Forgetting the other machine goes back to this Mac, with its own settings and memory")
+    @Test("Forgetting the core drops everything known about it")
     func forgetting() async throws {
         let other = await OtherMachine()
-        let app = try MacApp()
+        let app = MacApp()
         await app.pair(with: other)
         other.say(.memory(.profile("from the other machine")))
         await eventually("the profile") { app.controller.profileText == "from the other machine" }
 
         app.controller.forgetPairing()
-        #expect(app.localCores == 2)
         #expect(app.controller.linkState == nil)
         #expect(app.controller.pairedCore == nil)
-        #expect(app.controller.config.modelID == "local-model")
+        #expect(app.controller.coreSettings == nil)
         #expect(app.controller.profileText.isEmpty)
-        #expect(!app.settings.load().usesRemoteCore)
+        #expect(MacApp(settings: app.settings, vault: app.vault).controller.pairedCore == nil)
         other.say(.memory(.profile("too late")))
         try await Task.sleep(for: .milliseconds(50))
         #expect(app.controller.profileText.isEmpty)
     }
 
-    @Test("Switching back and forth keeps the pairing")
-    func switching() async throws {
-        let other = await OtherMachine()
-        let app = try MacApp()
-        await app.pair(with: other)
-        app.controller.useRemoteCore(false)
-        #expect(app.controller.isCoreConnected)
-        #expect(app.controller.pairedCore?.name == "Other machine")
-        app.controller.saveProfile("about this Mac")
-        app.controller.useRemoteCore(true)
-        #expect(app.controller.profileText.isEmpty, "or it could be edited and saved on the other machine")
-        await app.connected()
-        #expect(other.connects == 2)
-    }
-
-    @Test("If the pairing cannot be read, ctrl says so and does not quietly work on this Mac")
-    func unreadablePairing() throws {
-        let settings = CtrlConfigStore(backing: InMemoryConfigBacking())
-        try settings.update { $0.usesRemoteCore = true }
-        let app = try MacApp(settings: settings, vault: BrokenVault())
-        #expect(app.localCores == 0)
+    @Test("If the pairing cannot be read, ctrl says so")
+    func unreadablePairing() {
+        let app = MacApp(vault: BrokenVault())
         #expect(app.controller.statusText.contains("the Keychain is locked"))
+        #expect(app.controller.pairingError?.contains("the Keychain is locked") == true)
         app.controller.submitUserRequest("hello")
         #expect(app.panel.contains("Not sent"))
     }

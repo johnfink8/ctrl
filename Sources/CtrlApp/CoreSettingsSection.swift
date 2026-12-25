@@ -1,39 +1,21 @@
 import CtrlLink
 import SwiftUI
 
-/// Where ctrl does its work: in this app, or in a ctrl core on another machine.
+/// The core ctrl works through, on the machine whose apps it controls.
 struct CoreSettingsSection: View {
     let controller: AppController
-    /// Shows the pairing form before there is anything to switch to.
-    @State private var wantsRemote = false
     @State private var address = ""
     @State private var code = ""
 
-    private var showsRemote: Bool { controller.usesRemoteCore || wantsRemote }
-
     var body: some View {
         Section("Where ctrl Works") {
-            Picker("Controls the apps on", selection: Binding(
-                get: { showsRemote },
-                set: { remote in
-                    wantsRemote = remote
-                    if !remote || controller.pairedCore != nil { controller.useRemoteCore(remote) }
-                }
-            )) {
-                Text("This Mac").tag(false)
-                Text("Another machine").tag(true)
+            if let paired = controller.pairedCore {
+                connection(to: paired)
+            } else {
+                pairingForm
             }
-            .pickerStyle(.segmented)
-
-            if showsRemote {
-                if let paired = controller.pairedCore {
-                    connection(to: paired)
-                } else {
-                    pairingForm
-                }
-                if let error = controller.pairingError {
-                    Text(error).font(.caption).foregroundStyle(.red)
-                }
+            if let error = controller.pairingError {
+                Text(error).font(.caption).foregroundStyle(.red)
             }
         }
     }
@@ -60,16 +42,13 @@ struct CoreSettingsSection: View {
         HStack {
             Spacer()
             if !controller.isCoreConnected { Button("Connect Now") { controller.reconnect() } }
-            Button("Forget", role: .destructive) {
-                wantsRemote = true
-                controller.forgetPairing()
-            }
+            Button("Forget", role: .destructive) { controller.forgetPairing() }
         }
     }
 
     @ViewBuilder
     private var pairingForm: some View {
-        Text("Open ctrl core on the other machine, choose Pair a Client there, and enter what it shows. Until then ctrl works on this Mac.")
+        Text("Open ctrl core on the machine ctrl should work on, choose Pair a Client there, and enter what it shows.")
             .font(.caption)
             .foregroundStyle(.secondary)
         LabeledContent("Address") { addressField }
@@ -116,7 +95,7 @@ struct CoreSettingsSection: View {
         case .connecting: "Connecting…"
         case .retrying(let reason): "\(reason) Trying again…"
         case .stopped(let problem): problem.localizedDescription
-        case nil: "Not in use"
+        case nil: "Not paired"
         }
     }
 }

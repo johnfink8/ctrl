@@ -13,13 +13,13 @@ final class SpeechQueue {
     /// Called when speech ended early, with the last sentence of it that the user heard, if any.
     var onCutOff: (_ after: String?) -> Void = { _ in }
     var onStatus: (String?) -> Void = { _ in }
-    var speechServerKey: (CtrlConfig) -> String? = { _ in nil }
+    var speechServerKey: (HostSettings) -> String? = { _ in nil }
 
     var isActive: Bool { endedThrough < lastID }
 
     private struct Item {
         let line: SpokenLine
-        let config: CtrlConfig
+        let config: HostSettings
     }
 
     private let engines: [TTSBackendChoice: any SpeechEngine]
@@ -54,7 +54,7 @@ final class SpeechQueue {
 
     /// Loads the selected in-process voice in the background so the first reply speaks immediately, and unloads it
     /// when speech is off or another backend is selected.
-    func prepare(for config: CtrlConfig) {
+    func prepare(for config: HostSettings) {
         let wanted = config.ttsEnabled ? config.ttsBackend : nil
         if let preparing, preparing.backend == wanted { return }
         if let preparing, let engine = engines[preparing.backend] {
@@ -92,7 +92,7 @@ final class SpeechQueue {
     /// Queues sentences and returns the ones that can be said. Their audio follows later as `speechAudio` messages, so the
     /// caller must tell the client about the returned lines before giving up the main actor.
     @discardableResult
-    func add(_ sentences: [String], config: CtrlConfig) -> [SpokenLine] {
+    func add(_ sentences: [String], config: HostSettings) -> [SpokenLine] {
         let speakable = sentences
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { text in
@@ -184,8 +184,8 @@ final class SpeechQueue {
         }
     }
 
-    private func fetchFromServer(_ text: String, config: CtrlConfig) async -> SpeechAudio {
-        guard let baseURL = config.ttsBaseURL else { return .failed(CtrlConfig.missingSpeechServer) }
+    private func fetchFromServer(_ text: String, config: HostSettings) async -> SpeechAudio {
+        guard let baseURL = config.ttsBaseURL else { return .failed(HostSettings.missingSpeechServer) }
         let endpoint = baseURL.appendingPathComponent("audio/speech")
         var req = URLRequest(url: endpoint, timeoutInterval: 20)
         req.httpMethod = "POST"

@@ -9,5 +9,5 @@ public protocol SpeechEngine: Sendable {
     func unload() async
 
     /// Returns one sentence as a complete WAV file at normal speed, using this engine's own settings from `config`.
-    func synthesize(_ text: String, config: CtrlConfig) async throws -> Data
+    func synthesize(_ text: String, config: HostSettings) async throws -> Data
 }

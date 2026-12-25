@@ -4,7 +4,6 @@ import CtrlAudio
 import CtrlCore
 import CtrlLink
 import CtrlSystem
-import CtrlTTS
 import SwiftUI
 
 /// Comprehensive 4-pane native macOS Settings window controlling EVERYTHING in `ctrl`.
@@ -96,8 +95,8 @@ private struct ServerSettingsPane: View {
 
     private func commitModelDraft() {
         let clean = modelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean != controller.config.modelID {
-            controller.applyConfig { $0.modelID = clean }
+        if clean != controller.coreSettings?.modelID {
+            controller.changeCoreSettings { $0.modelID = clean }
         }
     }
 
@@ -135,164 +134,166 @@ private struct ServerSettingsPane: View {
         Form {
             CoreSettingsSection(controller: controller)
 
-            Section("Inference API") {
-                Picker("Protocol", selection: Binding(
-                    get: { controller.config.apiProtocol },
-                    set: { proto in controller.applyConfig { $0.apiProtocol = proto } }
-                )) {
-                    ForEach(APIProtocol.allCases, id: \.self) { proto in
-                        Text(proto.displayName).tag(proto)
+            if let core = controller.coreSettings {
+                Section("Inference API") {
+                    Picker("Protocol", selection: Binding(
+                        get: { core.apiProtocol },
+                        set: { proto in controller.changeCoreSettings { $0.apiProtocol = proto } }
+                    )) {
+                        ForEach(APIProtocol.allCases, id: \.self) { proto in
+                            Text(proto.displayName).tag(proto)
+                        }
                     }
-                }
 
-                LabeledContent("Base URL") {
-                    HStack(spacing: 8) {
-                        TextField("", text: $urlDraft, prompt: Text("http://localhost:8080/v1"))
+                    LabeledContent("Base URL") {
+                        HStack(spacing: 8) {
+                            TextField("", text: $urlDraft, prompt: Text("http://localhost:8080/v1"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { commitServerConnection() }
+                            Menu("Presets") {
+                                ForEach(APIProviderPreset.all) { preset in
+                                    Button(preset.name) {
+                                        urlDraft = preset.baseURL.absoluteString
+                                        urlValidationError = nil
+                                        controller.applyProviderPreset(preset)
+                                    }
+                                }
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            Button {
+                                commitServerConnection()
+                            } label: {
+                                ZStack {
+                                    Text("Connect")
+                                        .opacity(controller.core.isCheckingServer ? 0 : 1)
+                                    if controller.core.isCheckingServer {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    }
+                                }
+                            }
+                            .disabled(controller.core.isCheckingServer)
+                        }
+                    }
+                    if let urlValidationError {
+                        Text(urlValidationError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    LabeledContent("API Key") {
+                        HStack(spacing: 8) {
+                            SecureField(
+                                "",
+                                text: $apiKeyDraft,
+                                prompt: Text(
+                                    controller.core.hasInferenceKey
+                                        ? "Saved for this server (type to replace)"
+                                        : "Optional — saved in Keychain for this server"
+                                )
+                            )
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { commitServerConnection() }
-                        Menu("Presets") {
-                            ForEach(APIProviderPreset.all) { preset in
-                                Button(preset.name) {
-                                    urlDraft = preset.baseURL.absoluteString
-                                    urlValidationError = nil
-                                    controller.applyProviderPreset(preset)
-                                }
+                            Button("Save") { commitServerConnection() }
+                                .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("Clear", role: .destructive) {
+                                apiKeyDraft = ""
+                                Task { await controller.setKey(.inference, nil) }
                             }
+                            .disabled(!controller.core.hasInferenceKey)
                         }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        Button {
-                            commitServerConnection()
-                        } label: {
-                            ZStack {
-                                Text("Connect")
-                                    .opacity(controller.core.isCheckingServer ? 0 : 1)
-                                if controller.core.isCheckingServer {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                }
-                            }
-                        }
-                        .disabled(controller.core.isCheckingServer)
                     }
-                }
-                if let urlValidationError {
-                    Text(urlValidationError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
+                    if let err = controller.core.keyError {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
 
-                LabeledContent("API Key") {
-                    HStack(spacing: 8) {
-                        SecureField(
-                            "",
-                            text: $apiKeyDraft,
-                            prompt: Text(
-                                controller.core.hasInferenceKey
-                                    ? "Saved for this server (type to replace)"
-                                    : "Optional — saved in Keychain for this server"
+                    LabeledContent("Status") {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(statusDotColor)
+                                .frame(width: 8, height: 8)
+                            Text(controller.core.connectionText)
+                                .foregroundStyle(controller.core.connection == .error ? .red : .secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .help(controller.core.connectionText)
+                    }
+
+                    LabeledContent("Model") {
+                        HStack(spacing: 8) {
+                            TextField(
+                                "",
+                                text: $modelDraft,
+                                prompt: Text(
+                                    core.apiProtocol == .anthropic
+                                        ? "claude-sonnet-4-6"
+                                        : "gpt-6-luna, qwen3-32b"
+                                )
                             )
-                        )
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { commitServerConnection() }
-                        Button("Save") { commitServerConnection() }
-                            .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        Button("Clear", role: .destructive) {
-                            apiKeyDraft = ""
-                            Task { await controller.setKey(.inference, nil) }
-                        }
-                        .disabled(!controller.core.hasInferenceKey)
-                    }
-                }
-                if let err = controller.core.keyError {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-
-                LabeledContent("Status") {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(statusDotColor)
-                            .frame(width: 8, height: 8)
-                        Text(controller.core.connectionText)
-                            .foregroundStyle(controller.core.connection == .error ? .red : .secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    .help(controller.core.connectionText)
-                }
-
-                LabeledContent("Model") {
-                    HStack(spacing: 8) {
-                        TextField(
-                            "",
-                            text: $modelDraft,
-                            prompt: Text(
-                                controller.config.apiProtocol == .anthropic
-                                    ? "claude-sonnet-4-6"
-                                    : "gpt-6-luna, qwen3-32b"
-                            )
-                        )
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { commitModelDraft() }
-                        Menu("Models") {
-                            ForEach(controller.core.modelIDs.sorted(), id: \.self) { id in
-                                Button(id) {
-                                    modelDraft = id
-                                    controller.applyConfig { $0.modelID = id }
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { commitModelDraft() }
+                            Menu("Models") {
+                                ForEach(controller.core.modelIDs.sorted(), id: \.self) { id in
+                                    Button(id) {
+                                        modelDraft = id
+                                        controller.changeCoreSettings { $0.modelID = id }
+                                    }
                                 }
                             }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .disabled(controller.core.modelIDs.isEmpty)
+                            Button("Apply") { commitModelDraft() }
+                                .disabled(modelDraft.trimmingCharacters(in: .whitespacesAndNewlines) == core.modelID)
                         }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .disabled(controller.core.modelIDs.isEmpty)
-                        Button("Apply") { commitModelDraft() }
-                            .disabled(modelDraft.trimmingCharacters(in: .whitespacesAndNewlines) == controller.config.modelID)
                     }
-                }
 
-                Picker("Thinking Mode", selection: Binding(
-                    get: { controller.config.thinkingMode },
-                    set: { m in controller.applyConfig { $0.thinkingMode = m } }
-                )) {
-                    Text("Always On (Recommended)").tag(ThinkingMode.on)
-                    Text("Escalate on complex / stuck").tag(ThinkingMode.escalate)
-                    Text("Off (Fastest)").tag(ThinkingMode.off)
-                }
+                    Picker("Thinking Mode", selection: Binding(
+                        get: { core.thinkingMode },
+                        set: { m in controller.changeCoreSettings { $0.thinkingMode = m } }
+                    )) {
+                        Text("Always On (Recommended)").tag(ThinkingMode.on)
+                        Text("Escalate on complex / stuck").tag(ThinkingMode.escalate)
+                        Text("Off (Fastest)").tag(ThinkingMode.off)
+                    }
 
-                if controller.config.apiProtocol == .openAICompatible {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Picker("Thinking Parameter", selection: Binding(
-                            get: { controller.config.thinkingParameterStyle },
-                            set: { style in controller.applyConfig { $0.thinkingParameterStyle = style } }
-                        )) {
-                            ForEach(ThinkingParameterStyle.allCases, id: \.self) { style in
-                                Text(style.displayName).tag(style)
+                    if core.apiProtocol == .openAICompatible {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Picker("Thinking Parameter", selection: Binding(
+                                get: { core.thinkingParameterStyle },
+                                set: { style in controller.changeCoreSettings { $0.thinkingParameterStyle = style } }
+                            )) {
+                                ForEach(ThinkingParameterStyle.allCases, id: \.self) { style in
+                                    Text(style.displayName).tag(style)
+                                }
                             }
+                            Text("Controls whether chat_template_kwargs.enable_thinking is sent. Auto enables it for local/LAN servers and omits it for cloud APIs.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        Text("Controls whether chat_template_kwargs.enable_thinking is sent. Auto enables it for local/LAN servers and omits it for cloud APIs.")
+                    } else {
+                        Text("Uses native Anthropic Messages API with extended thinking and ephemeral prompt caching.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                } else {
-                    Text("Uses native Anthropic Messages API with extended thinking and ephemeral prompt caching.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
 
-                Picker("Visual Coordinates", selection: Binding(
-                    get: { controller.config.coordinateSpace },
-                    set: { c in controller.applyConfig { $0.coordinateSpace = c } }
-                )) {
-                    Text("norm1000 (0..1000 normalized)").tag(CoordinateSpace.norm1000)
-                    Text("Raw Pixels").tag(CoordinateSpace.pixels)
+                    Picker("Visual Coordinates", selection: Binding(
+                        get: { core.coordinateSpace },
+                        set: { c in controller.changeCoreSettings { $0.coordinateSpace = c } }
+                    )) {
+                        Text("norm1000 (0..1000 normalized)").tag(CoordinateSpace.norm1000)
+                        Text("Raw Pixels").tag(CoordinateSpace.pixels)
+                    }
                 }
+                .disabled(!controller.isCoreConnected)
             }
-            .disabled(!controller.isCoreConnected)
 
             Section("Speech-to-Text Backend") {
                 Picker("STT Provider", selection: Binding(
@@ -330,7 +331,7 @@ private struct ServerSettingsPane: View {
                 } else {
                     LabeledContent("STT Base URL") {
                         HStack(spacing: 8) {
-                            TextField("", text: $sttURLDraft, prompt: Text(controller.config.sttBaseURL == nil ? "Required with Anthropic" : "Blank = reuse inference server"))
+                            TextField("", text: $sttURLDraft, prompt: Text(controller.sttBaseURL == nil ? "Required" : "Blank = reuse inference server"))
                                 .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
                                 .onSubmit { commitSTTServerURL() }
@@ -384,22 +385,11 @@ private struct ServerSettingsPane: View {
         }
         .formStyle(.grouped)
         .onAppear {
-            urlDraft = controller.config.serverBaseURL.absoluteString
-            modelDraft = controller.config.modelID
             sttURLDraft = controller.config.sttServerURL?.absoluteString ?? ""
             sttModelDraft = controller.config.sttModelID
         }
-        .onChange(of: controller.config.modelID) { _, next in
-            if modelDraft != next {
-                modelDraft = next
-            }
-        }
-        .onChange(of: controller.config.serverBaseURL) { _, next in
-            let nextStr = next.absoluteString
-            if urlDraft != nextStr {
-                urlDraft = nextStr
-            }
-        }
+        .onChange(of: controller.coreSettings?.modelID, initial: true) { _, next in modelDraft = next ?? "" }
+        .onChange(of: controller.coreSettings?.serverBaseURL, initial: true) { _, next in urlDraft = next?.absoluteString ?? "" }
     }
 }
 
@@ -600,163 +590,170 @@ private struct InteractionSettingsPane: View {
                 }
             }
 
-            Section("Spoken Output (Text-to-Speech)") {
-                Toggle("Speak Replies Aloud", isOn: Binding(
-                    get: { controller.config.ttsEnabled },
-                    set: { on in controller.applyConfig { $0.ttsEnabled = on } }
-                ))
-
-                if controller.config.ttsEnabled {
-                    Picker("TTS Engine", selection: Binding(
-                        get: { controller.config.ttsBackend },
-                        set: { b in controller.applyConfig { $0.ttsBackend = b } }
-                    )) {
-                        ForEach(TTSBackendChoice.allCases, id: \.self) { choice in
-                            Text(choice.displayName).tag(choice)
-                        }
-                    }
-
-                    if controller.config.ttsBackend == .paradee {
-                        HStack {
-                            Picker("Voice", selection: Binding(
-                                get: { controller.config.ttsParadeeVoice },
-                                set: { v in controller.applyConfig { $0.ttsParadeeVoice = v } }
-                            )) {
-                                ForEach(ParadeeEngine.voices) { v in
-                                    Text(v.name).tag(v.id)
-                                }
-                            }
-                            Button("Test") {
-                                controller.testTTSVoice()
-                            }
-                        }
-                        if let status = controller.core.voiceStatus {
-                            Text(status)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else if controller.config.ttsBackend == .appleSystem {
-                        HStack {
-                            Picker("Voice", selection: Binding(
-                                get: { controller.config.ttsVoiceIdentifier ?? "" },
-                                set: { id in controller.applyConfig { $0.ttsVoiceIdentifier = id.isEmpty ? nil : id } }
-                            )) {
-                                Text("Auto (Best Installed)").tag("")
-                                ForEach(controller.availableTTSVoices) { v in
-                                    Text(v.displayName).tag(v.identifier)
-                                }
-                            }
-                            Button("Test") {
-                                controller.testTTSVoice()
-                            }
-                        }
-                        if !controller.availableTTSVoices.contains(where: { $0.qualityRank >= 2 }) {
-                            Text("Tip: Download Premium or Enhanced voices in System Settings → Accessibility → Read & Speak → Voices for much more natural speech.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        LabeledContent("TTS Base URL") {
-                            HStack(spacing: 8) {
-                                TextField("", text: $ttsURLDraft, prompt: Text(controller.config.ttsBaseURL == nil ? "Required with Anthropic" : "Blank = reuse inference server"))
-                                    .labelsHidden()
-                                    .textFieldStyle(.roundedBorder)
-                                    .onSubmit { commitTTSServerURL() }
-                                Button("Apply") { commitTTSServerURL() }
-                                Button("Test") { controller.testTTSVoice() }
-                            }
-                        }
-                        if let ttsURLValidationError {
-                            Text(ttsURLValidationError)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                        LabeledContent("TTS API Key") {
-                            HStack(spacing: 8) {
-                                SecureField(
-                                    "",
-                                    text: $ttsAPIKeyDraft,
-                                    prompt: Text(
-                                        controller.core.hasSpeechKey
-                                            ? "Saved for this server (type to replace)"
-                                            : "Blank = reuse inference key on same server"
-                                    )
-                                )
-                                .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
-                                .onSubmit { saveTTSAPIKey() }
-                                Button("Save") { saveTTSAPIKey() }
-                                .disabled(ttsAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                Button("Clear", role: .destructive) {
-                                    ttsAPIKeyDraft = ""
-                                    Task { await controller.setKey(.speech, nil) }
-                                }
-                                .disabled(!controller.core.hasSpeechKey)
-                            }
-                        }
-                        if let err = controller.core.keyError {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                        LabeledContent("Model & Voice") {
-                            HStack(spacing: 8) {
-                                TextField("", text: $ttsModelDraft, prompt: Text("kokoro"))
-                                    .labelsHidden()
-                                    .textFieldStyle(.roundedBorder)
-                                    .onChange(of: ttsModelDraft) { _, next in
-                                        let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        if !clean.isEmpty { controller.applyConfig { $0.ttsServerModel = clean } }
-                                    }
-                                TextField("", text: $ttsVoiceDraft, prompt: Text("af_heart"))
-                                    .labelsHidden()
-                                    .textFieldStyle(.roundedBorder)
-                                    .onChange(of: ttsVoiceDraft) { _, next in
-                                        let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        if !clean.isEmpty { controller.applyConfig { $0.ttsServerVoice = clean } }
-                                    }
-                            }
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Speaking Rate")
-                            Spacer()
-                            Text(String(format: "%.2f×", controller.config.ttsRate))
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(
-                            value: Binding(
-                                get: { controller.config.ttsRate },
-                                set: { v in controller.applyConfig { $0.ttsRate = v } }
-                            ),
-                            in: 0.75...1.65,
-                            step: 0.05
-                        )
-                    }
-
-                    Toggle("Also show floating text panel", isOn: Binding(
-                        get: { controller.config.showAnswerPanelWithTTS },
-                        set: { on in controller.applyConfig { $0.showAnswerPanelWithTTS = on } }
+            if let core = controller.coreSettings {
+                Section("Spoken Output (Text-to-Speech)") {
+                    Toggle("Speak Replies Aloud", isOn: Binding(
+                        get: { core.ttsEnabled },
+                        set: { on in controller.changeCoreSettings { $0.ttsEnabled = on } }
                     ))
 
-                    Text("Start speaking anytime in Live Mode to interrupt and barge in (with macOS echo cancellation). Hold ⌃ Control or press Esc to interrupt manually.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if core.ttsEnabled {
+                        Picker("TTS Engine", selection: Binding(
+                            get: { core.ttsBackend },
+                            set: { b in controller.changeCoreSettings { $0.ttsBackend = b } }
+                        )) {
+                            ForEach(TTSBackendChoice.allCases, id: \.self) { choice in
+                                Text(choice.displayName).tag(choice)
+                            }
+                        }
+
+                        if core.ttsBackend == .paradee {
+                            HStack {
+                                Picker("Voice", selection: Binding(
+                                    get: { core.ttsParadeeVoice },
+                                    set: { v in controller.changeCoreSettings { $0.ttsParadeeVoice = v } }
+                                )) {
+                                    ForEach(BuiltInVoice.allCases) { v in
+                                        Text(v.name).tag(v.id)
+                                    }
+                                }
+                                Button("Test") {
+                                    controller.testTTSVoice()
+                                }
+                            }
+                            if let status = controller.core.voiceStatus {
+                                Text(status)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if core.ttsBackend == .appleSystem {
+                            HStack {
+                                Picker("Voice", selection: Binding(
+                                    get: { controller.config.ttsVoiceIdentifier ?? "" },
+                                    set: { id in controller.applyConfig { $0.ttsVoiceIdentifier = id.isEmpty ? nil : id } }
+                                )) {
+                                    Text("Auto (Best Installed)").tag("")
+                                    ForEach(controller.availableTTSVoices) { v in
+                                        Text(v.displayName).tag(v.identifier)
+                                    }
+                                }
+                                Button("Test") {
+                                    controller.testTTSVoice()
+                                }
+                            }
+                            if !controller.availableTTSVoices.contains(where: { $0.qualityRank >= 2 }) {
+                                Text("Tip: Download Premium or Enhanced voices in System Settings → Accessibility → Read & Speak → Voices for much more natural speech.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            LabeledContent("TTS Base URL") {
+                                HStack(spacing: 8) {
+                                    TextField("", text: $ttsURLDraft, prompt: Text(core.ttsBaseURL == nil ? "Required with Anthropic" : "Blank = reuse inference server"))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { commitTTSServerURL() }
+                                    Button("Apply") { commitTTSServerURL() }
+                                    Button("Test") { controller.testTTSVoice() }
+                                }
+                            }
+                            if let ttsURLValidationError {
+                                Text(ttsURLValidationError)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                            LabeledContent("TTS API Key") {
+                                HStack(spacing: 8) {
+                                    SecureField(
+                                        "",
+                                        text: $ttsAPIKeyDraft,
+                                        prompt: Text(
+                                            controller.core.hasSpeechKey
+                                                ? "Saved for this server (type to replace)"
+                                                : "Blank = reuse inference key on same server"
+                                        )
+                                    )
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .onSubmit { saveTTSAPIKey() }
+                                    Button("Save") { saveTTSAPIKey() }
+                                    .disabled(ttsAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                    Button("Clear", role: .destructive) {
+                                        ttsAPIKeyDraft = ""
+                                        Task { await controller.setKey(.speech, nil) }
+                                    }
+                                    .disabled(!controller.core.hasSpeechKey)
+                                }
+                            }
+                            if let err = controller.core.keyError {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                            LabeledContent("Model & Voice") {
+                                HStack(spacing: 8) {
+                                    TextField("", text: $ttsModelDraft, prompt: Text("kokoro"))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                        .onChange(of: ttsModelDraft) { _, next in
+                                            let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            if !clean.isEmpty { controller.changeCoreSettings { $0.ttsServerModel = clean } }
+                                        }
+                                    TextField("", text: $ttsVoiceDraft, prompt: Text("af_heart"))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                        .onChange(of: ttsVoiceDraft) { _, next in
+                                            let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            if !clean.isEmpty { controller.changeCoreSettings { $0.ttsServerVoice = clean } }
+                                        }
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Speaking Rate")
+                                Spacer()
+                                Text(String(format: "%.2f×", core.ttsRate))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(
+                                value: Binding(
+                                    get: { core.ttsRate },
+                                    set: { v in controller.changeCoreSettings { $0.ttsRate = v } }
+                                ),
+                                in: 0.75...1.65,
+                                step: 0.05
+                            )
+                        }
+
+                        Toggle("Also show floating text panel", isOn: Binding(
+                            get: { controller.config.showAnswerPanelWithTTS },
+                            set: { on in controller.applyConfig { $0.showAnswerPanelWithTTS = on } }
+                        ))
+
+                        Text("Start speaking anytime in Live Mode to interrupt and barge in (with macOS echo cancellation). Hold ⌃ Control or press Esc to interrupt manually.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                .disabled(!controller.isCoreConnected)
             }
-            .disabled(!controller.isCoreConnected)
         }
         .formStyle(.grouped)
         .onAppear {
             commandBarDraft = controller.config.commandBarShortcut
-            ttsURLDraft = controller.config.ttsServerURL?.absoluteString ?? ""
-            ttsModelDraft = controller.config.ttsServerModel
-            ttsVoiceDraft = controller.config.ttsServerVoice
             if case .customCombo(let c) = controller.config.pushToTalkTrigger {
                 customPTTDraft = c
             }
+        }
+        .onChange(of: controller.coreSettings?.ttsServerURL, initial: true) { _, next in ttsURLDraft = next?.absoluteString ?? "" }
+        // These two are saved while typing, so what comes back must not replace what is being typed.
+        .onChange(of: controller.coreSettings?.ttsServerModel, initial: true) { _, next in
+            if let next, ttsModelDraft.trimmingCharacters(in: .whitespacesAndNewlines) != next { ttsModelDraft = next }
+        }
+        .onChange(of: controller.coreSettings?.ttsServerVoice, initial: true) { _, next in
+            if let next, ttsVoiceDraft.trimmingCharacters(in: .whitespacesAndNewlines) != next { ttsVoiceDraft = next }
         }
     }
 
@@ -769,7 +766,7 @@ private struct InteractionSettingsPane: View {
             return false
         }
         ttsURLValidationError = nil
-        controller.applyConfig { $0.ttsServerURL = trimmed.isEmpty ? nil : url }
+        controller.changeCoreSettings { $0.ttsServerURL = trimmed.isEmpty ? nil : url }
         return true
     }
 
@@ -795,10 +792,8 @@ private struct SafetySettingsPane: View {
             Section("macOS Permissions") {
                 permissionRow(
                     title: "Accessibility",
-                    subtitle: controller.usesRemoteCore
-                        ? "Required for ⌃ Control Push-to-Talk and hotkeys."
-                        : "Required for ⌃ Control Push-to-Talk, hotkeys, and reading/clicking UI controls.",
-                    granted: controller.accessibilityGranted && (controller.usesRemoteCore || controller.core.hasAccessibility),
+                    subtitle: "Required for ⌃ Control Push-to-Talk and hotkeys.",
+                    granted: controller.accessibilityGranted,
                     requestTitle: "Prompt",
                     onRequest: {
                         // Registers ctrl in the Accessibility list and pops macOS's native prompt.
@@ -824,21 +819,6 @@ private struct SafetySettingsPane: View {
                     }
                 )
 
-                if !controller.usesRemoteCore {
-                    permissionRow(
-                        title: "Screen Recording",
-                        subtitle: "Used on demand for visual queries, canvas/image apps, and screenshots.",
-                        granted: controller.core.hasScreenRecording,
-                        requestTitle: "Register & Prompt",
-                        onRequest: {
-                            controller.askForScreenRecording()
-                        },
-                        onOpenSettings: {
-                            openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-                        }
-                    )
-                }
-
                 LabeledContent("Global Hotkey Tap (⌃ Control)") {
                     Text(controller.hotkeysActive ? "Active" : (controller.hotkeysError ?? "Waiting for Accessibility…"))
                         .foregroundStyle(controller.hotkeysActive ? .green : .orange)
@@ -849,19 +829,17 @@ private struct SafetySettingsPane: View {
                     .foregroundStyle(.secondary)
             }
 
-            if controller.usesRemoteCore {
-                Section("Permissions on \(controller.coreName)") {
-                    if controller.isCoreConnected {
-                        remotePermission("Accessibility", granted: controller.core.hasAccessibility)
-                        remotePermission("Screen Recording", granted: controller.core.hasScreenRecording)
-                        if !controller.core.hasAccessibility || !controller.core.hasScreenRecording {
-                            Text("Grant these on \(controller.coreName) itself: open Clients & Permissions from ctrl core's menu there.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Text(controller.core.connectionText).foregroundStyle(.secondary)
+            Section("Permissions on \(controller.coreName)") {
+                if controller.isCoreConnected {
+                    remotePermission("Accessibility", granted: controller.core.hasAccessibility)
+                    remotePermission("Screen Recording", granted: controller.core.hasScreenRecording)
+                    if !controller.core.hasAccessibility || !controller.core.hasScreenRecording {
+                        Text("Grant these on \(controller.coreName) itself: open Clients & Permissions from ctrl core's menu there.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
+                } else {
+                    Text(controller.core.connectionText).foregroundStyle(.secondary)
                 }
             }
 
@@ -871,33 +849,35 @@ private struct SafetySettingsPane: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("Excluded Apps (Never Read or Controlled)") {
-                ForEach(controller.config.excludedBundleIDs, id: \.self) { bid in
+            if let core = controller.coreSettings {
+                Section("Excluded Apps (Never Read or Controlled)") {
+                    ForEach(core.excludedBundleIDs, id: \.self) { bid in
+                        HStack {
+                            Text(bid).font(.system(.body, design: .monospaced))
+                            Spacer()
+                            Button(role: .destructive) {
+                                controller.changeCoreSettings { $0.excludedBundleIDs.removeAll { $0 == bid } }
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                     HStack {
-                        Text(bid).font(.system(.body, design: .monospaced))
-                        Spacer()
-                        Button(role: .destructive) {
-                            controller.applyConfig { $0.excludedBundleIDs.removeAll { $0 == bid } }
-                        } label: {
-                            Image(systemName: "trash")
+                        TextField("Add bundle ID (e.g. com.example.vault)", text: $newExcludedBundle)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Add") {
+                            let clean = newExcludedBundle.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !clean.isEmpty else { return }
+                            controller.changeCoreSettings {
+                                if !$0.excludedBundleIDs.contains(clean) { $0.excludedBundleIDs.append(clean) }
+                            }
+                            newExcludedBundle = ""
                         }
-                        .buttonStyle(.plain)
                     }
                 }
-                HStack {
-                    TextField("Add bundle ID (e.g. com.example.vault)", text: $newExcludedBundle)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Add") {
-                        let clean = newExcludedBundle.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !clean.isEmpty else { return }
-                        controller.applyConfig {
-                            if !$0.excludedBundleIDs.contains(clean) { $0.excludedBundleIDs.append(clean) }
-                        }
-                        newExcludedBundle = ""
-                    }
-                }
+                .disabled(!controller.isCoreConnected)
             }
-            .disabled(!controller.isCoreConnected)
         }
         .formStyle(.grouped)
         .onAppear {
@@ -918,9 +898,7 @@ private struct SafetySettingsPane: View {
     }
 
     private var takeover: String {
-        controller.usesRemoteCore
-            ? "Clicking, scrolling or typing on \(controller.coreName) interrupts ctrl immediately. What you do on this Mac does not, except pressing Esc twice."
-            : "Clicking, scrolling, typing, or pressing Esc twice interrupts ctrl immediately. Moving the mouse does not."
+        "Clicking, scrolling or typing on \(controller.coreName) interrupts ctrl immediately. What you do on this Mac does not, except pressing Esc twice."
     }
 
     private func remotePermission(_ title: String, granted: Bool) -> some View {

@@ -9,19 +9,6 @@ public struct ParadeeEngineError: LocalizedError {
 
 /// Speaks with Paradee-8M, a small voice model that runs on the CPU inside ctrl.
 public actor ParadeeEngine: SpeechEngine {
-    public struct Voice: Identifiable, Hashable, Sendable {
-        public let id: String
-        public let name: String
-        /// Brings the voice, which Paradee speaks quietly, up to the level of ctrl's other backends without clipping.
-        let gain: Float
-    }
-
-    /// The American voices. The British ones need British dictionaries, which ctrl does not ship.
-    public static let voices = [
-        Voice(id: ParadeeVoice.afHeart.rawValue, name: "Heart", gain: 2.1),
-        Voice(id: ParadeeVoice.amPuck.rawValue, name: "Puck", gain: 1.4),
-    ]
-
     private struct Loaded: Sendable {
         let paradee: ParadeeManager
         let pronouncer: EnglishPronouncer
@@ -43,10 +30,8 @@ public actor ParadeeEngine: SpeechEngine {
         loading = nil
     }
 
-    public func synthesize(_ text: String, config: CtrlConfig) async throws -> Data {
-        guard let voice = Self.voices.first(where: { $0.id == config.ttsParadeeVoice }),
-              let paradeeVoice = ParadeeVoice(rawValue: voice.id)
-        else {
+    public func synthesize(_ text: String, config: HostSettings) async throws -> Data {
+        guard let voice = BuiltInVoice(rawValue: config.ttsParadeeVoice) else {
             throw ParadeeEngineError(reason: "Unknown Paradee voice \"\(config.ttsParadeeVoice)\"")
         }
         let engine = try await loaded()
@@ -60,7 +45,7 @@ public actor ParadeeEngine: SpeechEngine {
             }
             CtrlLogger.shared.warn("tts", "No pronunciation for: \(list)")
         }
-        let samples = try await engine.paradee.synthesize(phonemes: spoken.phonemes, voice: paradeeVoice)
+        let samples = try await engine.paradee.synthesize(phonemes: spoken.phonemes, voice: voice.paradee)
         return WAV.encode(samples, gain: voice.gain)
     }
 
@@ -83,6 +68,24 @@ public actor ParadeeEngine: SpeechEngine {
         } catch {
             if loading == task { loading = nil }
             throw error
+        }
+    }
+}
+
+private extension BuiltInVoice {
+    /// Only American voices: the British ones need British dictionaries, which ctrl does not ship.
+    var paradee: ParadeeVoice {
+        switch self {
+        case .heart: .afHeart
+        case .puck: .amPuck
+        }
+    }
+
+    /// Brings the voice, which Paradee speaks quietly, up to the level of ctrl's other backends without clipping.
+    var gain: Float {
+        switch self {
+        case .heart: 2.1
+        case .puck: 1.4
         }
     }
 }

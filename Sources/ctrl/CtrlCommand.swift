@@ -81,7 +81,7 @@ struct CtrlCLI {
         }
     }
 
-    static func applyServerOptions(_ parsed: ParsedCLIArgs, to config: inout CtrlConfig) throws {
+    static func applyServerOptions(_ parsed: ParsedCLIArgs, to config: inout HostSettings) throws {
         try config.apply(
             url: parsed.option("--url"),
             apiProtocol: parseAPIProtocol(parsed.option("--protocol")),
@@ -113,7 +113,7 @@ struct CtrlCLI {
     }
 
     static func makeInferenceClient(
-        config: CtrlConfig,
+        config: HostSettings,
         baseURL: URL? = nil,
         apiKey: String?
     ) -> any InferenceClient & InferenceBackend {
@@ -134,7 +134,7 @@ struct CtrlCLI {
 
     static func runProbe(_ args: [String]) async throws {
         let parsed = try ParsedCLIArgs.parse(args, booleanFlags: ["--thinking"], valueFlags: ["--url", "--protocol", "--model", "--api-key"])
-        var config = CtrlConfigStore().load()
+        var config = HostSettingsStore().load()
         try applyServerOptions(parsed, to: &config)
         let baseURL = config.serverBaseURL
         let requestedModel = parsed.option("--model")
@@ -312,7 +312,7 @@ struct CtrlCLI {
             booleanFlags: ["--dry-run", "--live", "--persist", "--no-ax", "--live-mic"],
             valueFlags: ["--url", "--protocol", "--model", "--api-key"]
         )
-        var config = CtrlConfigStore().load()
+        var config = HostSettingsStore().load()
         try applyServerOptions(parsed, to: &config)
         guard !config.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw InferenceError.missingModel
@@ -446,7 +446,7 @@ struct CtrlCLI {
                 fputs("Trace '\(id)' not found.\n", stderr)
                 exit(1)
             }
-            var config = CtrlConfigStore().load()
+            var config = HostSettingsStore().load()
             try applyServerOptions(parsed, to: &config)
             guard !config.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw InferenceError.missingModel
@@ -521,7 +521,7 @@ struct CtrlCLI {
                 fputs("USAGE: ctrl skills approve <name>\n", stderr)
                 exit(2)
             }
-            let cfg = CtrlConfigStore().load()
+            let cfg = HostSettingsStore().load()
             let saved = try skillStore.approvePendingSkill(name: name, excludedBundleIDs: cfg.excludedBundleIDs)
             print("Approved skill '\(saved.metadata.name)' -> \(saved.metadata.filePath)")
 
@@ -551,7 +551,7 @@ struct CtrlCLI {
 
     static func runEval(_ args: [String]) async throws {
         let parsed = try ParsedCLIArgs.parse(args, booleanFlags: [], valueFlags: ["--url", "--protocol", "--model", "--api-key"])
-        var config = CtrlConfigStore().load()
+        var config = HostSettingsStore().load()
         try applyServerOptions(parsed, to: &config)
         guard !config.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw InferenceError.missingModel

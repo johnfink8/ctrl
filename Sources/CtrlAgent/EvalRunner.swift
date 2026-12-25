@@ -295,7 +295,7 @@ public enum Phase1EvalSuite {
     public static func runJSONSuite(
         at url: URL,
         inference: InferenceBackend,
-        config: CtrlConfig,
+        config: HostSettings,
         systemPrompt: String
     ) async throws -> [EvalCaseResult] {
         let data = try Data(contentsOf: url)
@@ -368,7 +368,7 @@ public enum Phase1EvalSuite {
     /// warm TTFT budget, and prefix KV-cache continuity.
     public static func run(
         inference: InferenceBackend,
-        config: CtrlConfig,
+        config: HostSettings,
         systemPrompt: String
     ) async throws -> [EvalCaseResult] {
         let store = try CtrlStore(path: ":memory:")

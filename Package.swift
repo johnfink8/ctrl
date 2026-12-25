@@ -122,7 +122,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "CtrlApp",
-            dependencies: ["CtrlCore", "CtrlLink", "CtrlHost", "CtrlSystem", "CtrlHotkeys", "CtrlAudio", "CtrlTTS"],
+            dependencies: ["CtrlCore", "CtrlLink", "CtrlSystem", "CtrlHotkeys", "CtrlAudio"],
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("SystemConfiguration")]
         ),
         .executableTarget(
@@ -184,7 +184,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CtrlAppTests",
-            dependencies: ["CtrlApp", "CtrlCore", "CtrlLink", "CtrlHost"],
+            dependencies: ["CtrlApp", "CtrlCore", "CtrlLink"],
             swiftSettings: testSwiftSettings,
             linkerSettings: testLinkerSettings
         ),

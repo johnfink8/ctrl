@@ -68,7 +68,7 @@ public struct ParsedCLIArgs: Equatable, Sendable {
     }
 }
 
-public extension CtrlConfig {
+public extension HostSettings {
     /// Points at another server. The protocol and thinking style follow a known provider; when they came with the
     /// provider being left, they return to the defaults instead of being applied to a server they do not fit.
     mutating func connect(to url: URL) {

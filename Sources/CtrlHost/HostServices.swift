@@ -23,7 +23,7 @@ public struct HostServices {
     public var engines: [TTSBackendChoice: any SpeechEngine]
     public var presence: any UserPresence
     public var systemPrompt: () throws -> String
-    public var makeModel: (CtrlConfig, _ apiKey: String?) -> any InferenceClient & InferenceBackend
+    public var makeModel: (HostSettings, _ apiKey: String?) -> any InferenceClient & InferenceBackend
     public var makeDesktop: (_ onSessionControl: @escaping @Sendable (SessionControlAction, String?) -> Void) -> any DesktopEnvironment
     public var frontmostApp: () -> FrontmostAppInfo?
     public var permissions: () -> (accessibility: Bool, screenRecording: Bool)
@@ -47,7 +47,7 @@ public struct HostServices {
         engines: [TTSBackendChoice: any SpeechEngine],
         presence: any UserPresence,
         systemPrompt: @escaping () throws -> String,
-        makeModel: @escaping (CtrlConfig, String?) -> any InferenceClient & InferenceBackend,
+        makeModel: @escaping (HostSettings, String?) -> any InferenceClient & InferenceBackend,
         makeDesktop: @escaping (@escaping @Sendable (SessionControlAction, String?) -> Void) -> any DesktopEnvironment,
         frontmostApp: @escaping () -> FrontmostAppInfo?,
         permissions: @escaping () -> (accessibility: Bool, screenRecording: Bool),

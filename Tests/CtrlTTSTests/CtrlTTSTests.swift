@@ -107,21 +107,21 @@ struct CtrlTTSTests {
         }
         let accented = try await pronouncer.get().pronounce("The café in Zürich.")
         #expect(accented.words.filter(\.isSilent).isEmpty)
-        await #expect(throws: ParadeeEngineError.self) { try await engine.synthesize("Привет, как дела?", config: CtrlConfig()) }
+        await #expect(throws: ParadeeEngineError.self) { try await engine.synthesize("Привет, как дела?", config: HostSettings()) }
     }
 
-    @Test("A one-word reply is heard in both voices", arguments: ParadeeEngine.voices.map(\.id))
+    @Test("A one-word reply is heard in both voices", arguments: BuiltInVoice.allCases.map(\.id))
     func oneWordReply(voice: String) async throws {
-        var config = CtrlConfig()
+        var config = HostSettings()
         config.ttsParadeeVoice = voice
         let word = try AVAudioPlayer(data: await engine.synthesize("Done.", config: config))
         #expect(word.format.sampleRate == 24_000)
         #expect(word.duration > 0.4)
     }
 
-    @Test("Both voices are about as loud as each other, without clipping", arguments: ParadeeEngine.voices.map(\.id))
+    @Test("Both voices are about as loud as each other, without clipping", arguments: BuiltInVoice.allCases.map(\.id))
     func level(voice: String) async throws {
-        var config = CtrlConfig()
+        var config = HostSettings()
         config.ttsParadeeVoice = voice
         let wav = try await engine.synthesize("Honestly, I didn't expect the build to pass on the first try.", config: config)
         let samples = stride(from: 44, to: wav.count, by: 2).map { i in
@@ -136,7 +136,7 @@ struct CtrlTTSTests {
     /// `swift test -c release -Xswiftc -enable-testing --filter CtrlTTSTests` as well.
     @Test("The first and last words are spoken")
     func firstAndLastWords() async throws {
-        let config = CtrlConfig()
+        let config = HostSettings()
         func seconds(_ text: String) async throws -> Double {
             try AVAudioPlayer(data: await engine.synthesize(text, config: config)).duration
         }
@@ -147,8 +147,8 @@ struct CtrlTTSTests {
 
     @Test("Text with nothing to say, or an unknown voice, fails instead of playing silence")
     func unspeakable() async {
-        await #expect(throws: (any Error).self) { try await engine.synthesize("👍", config: CtrlConfig()) }
-        var config = CtrlConfig()
+        await #expect(throws: (any Error).self) { try await engine.synthesize("👍", config: HostSettings()) }
+        var config = HostSettings()
         config.ttsParadeeVoice = "mary"
         await #expect(throws: ParadeeEngineError.self) { try await engine.synthesize("Hello.", config: config) }
     }
@@ -171,6 +171,6 @@ struct CtrlTTSTests {
         let engine = ParadeeEngine { try SpeechFiles(directory: speechFolder) }
         try await engine.prepare()
         await engine.unload()
-        #expect(try await engine.synthesize("Hello again.", config: CtrlConfig()).count > 10_000)
+        #expect(try await engine.synthesize("Hello again.", config: HostSettings()).count > 10_000)
     }
 }

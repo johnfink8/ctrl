@@ -2,11 +2,9 @@ import AppKit
 import AVFoundation
 import CtrlAudio
 import CtrlCore
-import CtrlHost
 import CtrlHotkeys
 import CtrlLink
 import CtrlSystem
-import CtrlTTS
 import Foundation
 import Observation
 
@@ -18,25 +16,24 @@ public enum HUDState: Equatable {
     case error(String)
 }
 
-extension GlobalInputMonitor: UserPresence {}
-
 /// The client half of ctrl: microphone, dictation, playback, hotkeys, and what the panels and setup screens show.
 ///
-/// The agent and everything it touches live in a core: an `AgentHost` in this app, or one on another machine. This class
-/// opens it and closes it (AppController+Core.swift), and otherwise only exchanges messages with it over `connection`.
+/// The agent and everything it touches live in a core on another machine. This class connects to it
+/// (AppController+Core.swift), and otherwise only exchanges messages with it over `connection`.
 @MainActor
 @Observable
 final class AppController {
-    /// The client's own settings, plus a copy of the core's.
-    var config: CtrlConfig
+    /// This machine's own settings.
+    var config: ClientSettings
+    /// The core's settings as it last sent them. Nil until it has.
+    var coreSettings: HostSettings?
     var core = HostState() {
         didSet { if oldValue.watches != core.watches { onWatchesChanged?() } }
     }
 
     // Which core
-    /// The core on another machine ctrl is paired with, whether or not it is in use.
     var pairedCore: PairedCore?
-    /// Nil while the core runs in this app.
+    /// Nil while ctrl is not paired with a core.
     var linkState: LinkClient.State?
     var isPairing = false
     var pairingError: String?
@@ -84,21 +81,19 @@ final class AppController {
     /// Human-readable summary of missing required permissions for the `⌃` menu.
     var missingRequiredPermissionsSummary: String? {
         var missing: [String] = []
-        if !accessibilityGranted || (coreLacksAccessibility && !usesRemoteCore) { missing.append("Accessibility") }
-        if coreLacksAccessibility && usesRemoteCore { missing.append("Accessibility on \(coreName)") }
+        if !accessibilityGranted { missing.append("Accessibility") }
+        if coreLacksAccessibility { missing.append("Accessibility on \(coreName)") }
         if micPermission != .authorized { missing.append("Microphone") }
         return missing.isEmpty ? nil : missing.joined(separator: " & ")
     }
 
-    /// Reaches whichever core is in use. Replaced along with it.
+    /// Reaches the paired core. Replaced along with it.
     var connection = HostConnection { _ in false }
-    var localCore: AgentHost?
-    var remoteCore: LinkClient?
+    var link: LinkClient?
     /// A request to stop that the core did not get, for when it is back.
     var stopOwed: ClientMessage?
-    let makeLocalCore: @MainActor (HostSettings, any UserPresence) -> AgentHost
     let vault: any LinkVault
-    let configStore: CtrlConfigStore
+    private let configStore: ClientSettingsStore
     private let secretStore: any SecretStore
     let speaker = SpeechPlayer()
     let inputMonitor: GlobalInputMonitor
@@ -143,12 +138,10 @@ final class AppController {
     var onWatchesChanged: (() -> Void)?
     var onOpenSettings: (() -> Void)?
 
-    /// - Parameter makeLocalCore: Makes the core for this Mac. By default a real one, kept in the user's home folder.
     init(
-        configStore: CtrlConfigStore = CtrlConfigStore(),
+        configStore: ClientSettingsStore = ClientSettingsStore(),
         secretStore keychain: any SecretStore = KeychainSecretStore(),
-        vault: any LinkVault = KeychainLinkVault(),
-        makeLocalCore: (@MainActor (HostSettings, any UserPresence) -> AgentHost)? = nil
+        vault: any LinkVault = KeychainLinkVault()
     ) {
         let secretStore = CachingSecretStore(keychain)
         let initialConfig = configStore.load()
@@ -163,14 +156,6 @@ final class AppController {
         self.config = initialConfig
         self.inputMonitor = inputMonitor
         self.vault = vault
-        self.makeLocalCore = makeLocalCore ?? { settings, presence in
-            AgentHost(settings: settings, services: .live(
-                presence: presence,
-                secretStore: secretStore,
-                engines: [.paradee: ParadeeEngine()],
-                saveSettings: { settings in try configStore.update { $0.host = settings } }
-            ))
-        }
         self.eosDetector = LocalEOSDetector(
             sensitivity: initialConfig.vadSensitivity,
             silenceTimeoutMs: initialConfig.vadSilenceMs
@@ -203,7 +188,7 @@ final class AppController {
             return DeviceVoice(
                 identifier: self.config.ttsVoiceIdentifier,
                 localeIdentifier: self.config.sttLocaleIdentifier,
-                rate: self.config.ttsRate
+                rate: self.coreSettings?.ttsRate ?? 1
             )
         }
         speaker.onSpeakingStateChanged = { [weak self] _ in self?.refreshStatusGlyph() }
@@ -234,14 +219,13 @@ final class AppController {
     func start() {
         hotkeysActive = inputMonitor.start()
         hotkeysError = inputMonitor.error
+        link?.start()
         Task {
-            async let coreStarted: Void = startCore()
             availableSTTLocaleOptions = await AppleDictationSTT.supportedLocales()
             // M10: Ensure macOS 26 Apple Dictation ANE assets are installed proactively.
             if config.sttBackend == .appleDictation {
                 await ensureSTTLocaleAssets(config.sttLocaleIdentifier)
             }
-            await coreStarted
             if config.liveVADEnabled {
                 startLiveListening()
             }
@@ -264,15 +248,11 @@ final class AppController {
     }
 
     /// Saves updated settings immediately and live-applies them without restarting `Ctrl.app`.
-    func applyConfig(_ mutate: (inout CtrlConfig) -> Void) {
+    func applyConfig(_ mutate: (inout ClientSettings) -> Void) {
         let old = config
         mutate(&config)
         saveConfig()
-        if old.host != config.host, !connection.send(.changeSettings(config.host)) {
-            config.host = old.host
-            sayUnreachable("Not changed")
-        }
-        if old.sttBaseURL != config.sttBaseURL { refreshSTTKey() }
+        if old.sttServerURL != config.sttServerURL { refreshSTTKey() }
 
         // M12: Changing PTT trigger mid-hold cancels active PTT capture so the mic is never stranded.
         if old.pushToTalkTrigger != config.pushToTalkTrigger && pttActive {
@@ -316,14 +296,19 @@ final class AppController {
         }
     }
 
-    /// Saves the client's own settings. The core saves the rest.
-    func saveConfig() {
+    /// Asks the core to change its settings, which it saves.
+    func changeCoreSettings(_ mutate: (inout HostSettings) -> Void) {
+        guard var settings = coreSettings else { return sayUnreachable("Not changed") }
+        mutate(&settings)
+        guard settings != coreSettings else { return }
+        guard connection.send(.changeSettings(settings)) else { return sayUnreachable("Not changed") }
+        coreSettings = settings
+        refreshSTTKey()
+    }
+
+    private func saveConfig() {
         do {
-            try configStore.update { stored in
-                let host = stored.host
-                stored = config
-                stored.host = host
-            }
+            try configStore.save(config)
         } catch {
             CtrlLogger.shared.error("app", "Failed to save config: \(error)")
         }
@@ -343,14 +328,21 @@ final class AppController {
     }
 
     func applyProviderPreset(_ preset: APIProviderPreset) {
-        applyConfig {
+        changeCoreSettings {
             $0.apiProtocol = preset.apiProtocol
             $0.serverBaseURL = preset.baseURL
             $0.thinkingParameterStyle = preset.thinkingParameterStyle
         }
     }
 
-    // MARK: - Dictation Server Key (Keychain)
+    // MARK: - Dictation Server and Its Key (Keychain)
+
+    /// Where dictation goes: a server of its own, or else the one the core uses for its model.
+    var sttBaseURL: URL? { config.sttServerURL ?? coreSettings?.sharedSpeechURL }
+
+    private var missingSTTServer: String {
+        coreSettings == nil ? "Set a server for dictation in Settings." : HostSettings.missingSpeechServer
+    }
 
     /// Reads a saved key, showing a Keychain failure in Settings.
     private func savedKey(_ read: (any SecretStore) throws -> String?) -> String? {
@@ -366,7 +358,7 @@ final class AppController {
     /// Updates whether Settings shows a key as saved for the dictation server now selected.
     private func refreshSTTKey() {
         sttKeyError = nil
-        guard let server = config.sttBaseURL else {
+        guard let server = sttBaseURL else {
             hasSTTAPIKey = false
             return
         }
@@ -376,8 +368,8 @@ final class AppController {
     /// Saves or clears the key for the dictation server now selected.
     @discardableResult
     func setSTTKey(_ value: String?) -> Bool {
-        guard let server = config.sttBaseURL else {
-            sttKeyError = CtrlConfig.missingSpeechServer
+        guard let server = sttBaseURL else {
+            sttKeyError = missingSTTServer
             return false
         }
         do {
@@ -489,18 +481,12 @@ final class AppController {
 
     func open(_ file: HostFile) {
         guard connection.send(.open(file)) else { return sayUnreachable("Not opened") }
-        if usesRemoteCore {
-            setHUD(.acting(status: "Opened on \(coreName)"))
-            scheduleAutoDismiss(after: 2.0)
-        }
-    }
-
-    func askForScreenRecording() {
-        connection.send(.askForScreenRecording)
+        setHUD(.acting(status: "Opened on \(coreName)"))
+        scheduleAutoDismiss(after: 2.0)
     }
 
     func toggleTTS() {
-        applyConfig { $0.ttsEnabled.toggle() }
+        changeCoreSettings { $0.ttsEnabled.toggle() }
     }
 
     func testTTSVoice() {
@@ -533,7 +519,7 @@ final class AppController {
             if previous.isTurnRunning != state.isTurnRunning { refreshStatusGlyph() }
             if previous.queuedPreview != state.queuedPreview { notifyHUDUpdated() }
         case .settings(let settings):
-            config.host = settings
+            coreSettings = settings
             refreshSTTKey()
         case .vocabulary(let words):
             vocabulary = words
@@ -576,6 +562,7 @@ final class AppController {
 
     /// Another core remembers other things.
     func forgetWhatTheCoreRemembers() {
+        coreSettings = nil
         profileText = ""
         skills = SkillsReport()
         hotwords = []
@@ -635,9 +622,10 @@ final class AppController {
     private func show(_ answer: Answer) {
         let spoken = expectSpeech(answer.speech)
         // What cannot be heard, or not until the user has finished talking, can be read.
-        let unheard = config.ttsEnabled && !answer.speakText.isEmpty && (!spoken || speaker.isHeld)
+        let speaks = coreSettings?.ttsEnabled == true
+        let unheard = speaks && !answer.speakText.isEmpty && (!spoken || speaker.isHeld)
         let text = unheard ? (answer.printText.isEmpty ? answer.speakText : answer.fullText) : answer.printText
-        let shown = (!config.ttsEnabled || config.showAnswerPanelWithTTS || unheard) && !text.isEmpty
+        let shown = (!speaks || config.showAnswerPanelWithTTS || unheard) && !text.isEmpty
         if shown {
             answerDeck.finishTurn(turnID: answer.id, prompt: answer.prompt, finalText: text)
             ensureAnswerExpiryTimer()
@@ -1417,8 +1405,8 @@ final class AppController {
                     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-utt-\(UUID().uuidString).wav")
                     try wav.write(to: tmp)
                     defer { try? FileManager.default.removeItem(at: tmp) }
-                    guard let sttBaseURL = self.config.sttBaseURL else {
-                        throw STTError.transcriptionFailed(CtrlConfig.missingSpeechServer)
+                    guard let sttBaseURL = self.sttBaseURL else {
+                        throw STTError.transcriptionFailed(self.missingSTTServer)
                     }
                     let sttKey = self.savedKey { try $0.speechKey(.sttAPIKey, for: sttBaseURL) }
                     let client = OpenAISTTClient(
@@ -1554,7 +1542,7 @@ final class AppController {
         stopLiveListening(disablePersisted: true)
         cancelVoiceCapture()
 
-        if usesRemoteCore { setHUD(.acting(status: "Stopping…")) }
+        setHUD(.acting(status: "Stopping…"))
         let answer = await stopped.value
         guard let answer else {
             oweStop(.request(id: UUID(), .killSwitch))

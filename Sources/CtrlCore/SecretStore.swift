@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-/// Named credential slots stored outside `CtrlConfig` / `UserDefaults` so API keys
+/// Named credential slots stored outside `HostSettings` / `UserDefaults` so API keys
 /// never land in plaintext preference plists, logs, or traces.
 public enum SecretKey: String, CaseIterable, Equatable, Sendable {
     case inferenceAPIKey = "inference_api_key"

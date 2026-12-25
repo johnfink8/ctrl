@@ -1,58 +1,46 @@
 import CtrlCore
-import CtrlHost
 import CtrlLink
 import Foundation
 import SystemConfiguration
 
-/// Choosing a core, reaching it, and coping without it.
+/// Pairing with a core, reaching it, and coping without it.
 extension AppController {
     private static let pairingName = "core"
 
-    var usesRemoteCore: Bool { config.usesRemoteCore }
-    var isCoreConnected: Bool { linkState == nil || linkState == .connected }
-    var coreName: String { usesRemoteCore ? pairedCore?.name ?? "the other machine" : "this Mac" }
+    var isCoreConnected: Bool { linkState == .connected }
+    var coreName: String { pairedCore?.name ?? "the core" }
 
     /// One line on how the core is doing, for the menu.
     var statusText: String {
-        usesRemoteCore && isCoreConnected ? "\(coreName): \(core.connectionText)" : core.connectionText
+        isCoreConnected ? "\(coreName): \(core.connectionText)" : core.connectionText
     }
 
     // MARK: - Opening and Closing
 
-    /// Makes the core the settings ask for. `startCore` sets it going.
+    /// Prepares the link to the paired core, if there is one. `LinkClient.start` connects it.
     func openCore() {
-        var problem: LinkProblem?
         do {
             pairedCore = try vault.load(PairedCore.self, Self.pairingName)
         } catch {
             CtrlLogger.shared.error("link", "Could not read the pairing: \(error)")
-            problem = .unreachable("The saved pairing could not be read: \(error.localizedDescription)")
-        }
-        guard usesRemoteCore else { return openLocalCore() }
-        guard let pairedCore else {
-            linkChanged(to: .stopped(problem ?? .notPaired))
+            let problem = "The saved pairing could not be read: \(error.localizedDescription)"
+            pairingError = problem
+            linkChanged(to: .stopped(.unreachable(problem)))
             return
         }
-        openRemoteCore(pairedCore)
-    }
-
-    private func openLocalCore() {
-        linkState = nil
-        let host = makeLocalCore(configStore.load().host, inputMonitor)
-        localCore = host
-        connect(HostConnection {
-            host.receive($0)
-            return true
-        })
-        host.attach { [connection] in connection.receive($0) }
-    }
-
-    private func openRemoteCore(_ paired: PairedCore) {
-        let link = LinkClient(core: paired)
-        remoteCore = link
+        guard let pairedCore else {
+            linkState = nil
+            core = HostState()
+            core.connection = .error
+            core.connectionText = "Not paired with a core yet. Pair one in Settings."
+            return
+        }
+        let link = LinkClient(core: pairedCore)
+        self.link = link
         linkState = .connecting
         core = HostState()
-        connect(HostConnection { [weak link] in link?.send($0) ?? false })
+        connection = HostConnection { [weak link] in link?.send($0) ?? false }
+        connection.onMessage = { [weak self] in self?.handle($0) }
         link.onMessage = { [connection] in connection.receive($0) }
         link.onState = { [weak self] in self?.linkChanged(to: $0) }
         link.onUnconfirmed = { [weak self] in self?.recover($0) }
@@ -70,24 +58,11 @@ extension AppController {
         if stopOwed != nil { sayStopIsOwed() }
     }
 
-    private func connect(_ next: HostConnection) {
-        connection = next
-        next.onMessage = { [weak self] in self?.handle($0) }
-    }
-
-    func startCore() async {
-        remoteCore?.start()
-        await localCore?.start()
-    }
-
     func closeCore() {
         connection.onMessage = nil
-        localCore?.shutdown()
-        localCore?.detach()
-        localCore = nil
-        remoteCore?.onState = { _ in }
-        remoteCore?.stop()
-        remoteCore = nil
+        link?.onState = { _ in }
+        link?.stop()
+        link = nil
         connection.dropped()
         connection = HostConnection { _ in false }
         stopOwed = nil
@@ -101,20 +76,12 @@ extension AppController {
         setHUD(.idle)
         openCore()
         refreshStatusGlyph()
-        Task { await startCore() }
+        link?.start()
     }
 
-    // MARK: - Choosing
+    // MARK: - Pairing
 
-    /// Switches between the core on this Mac and the paired one, which keeps its pairing either way.
-    func useRemoteCore(_ remote: Bool) {
-        guard remote != config.usesRemoteCore else { return }
-        config.usesRemoteCore = remote
-        saveConfig()
-        reopenCore()
-    }
-
-    /// Pairs with the core at this address and starts using it.
+    /// Pairs with the core at this address and connects to it.
     func pair(address typedAddress: String, code typedCode: String) async -> Bool {
         pairingError = nil
         guard let address = LinkAddress(typedAddress) else {
@@ -135,8 +102,6 @@ extension AppController {
             pairingError = error.localizedDescription
             return false
         }
-        config.usesRemoteCore = true
-        saveConfig()
         reopenCore()
         return true
     }
@@ -156,14 +121,13 @@ extension AppController {
             pairingError = error.localizedDescription
             return
         }
-        if usesRemoteCore { reopenCore() } else { pairedCore = moved }
+        reopenCore()
     }
 
     func reconnect() {
-        remoteCore?.start()
+        link?.start()
     }
 
-    /// Goes back to the core on this Mac and forgets the other one.
     func forgetPairing() {
         pairingError = nil
         do {
@@ -172,8 +136,7 @@ extension AppController {
             pairingError = error.localizedDescription
             return
         }
-        pairedCore = nil
-        useRemoteCore(false)
+        reopenCore()
     }
 
     // MARK: - The Connection

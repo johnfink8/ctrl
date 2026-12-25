@@ -156,7 +156,7 @@ struct SetupTests {
     func speechKeyNeedsAServer() async throws {
         let lab = try HostLab { $0.apiProtocol = .anthropic }
         #expect(await lab.request(.setKey(.speech, value: "sk")) == .done(false))
-        #expect(lab.state.keyError == CtrlConfig.missingSpeechServer)
+        #expect(lab.state.keyError == HostSettings.missingSpeechServer)
     }
 
     @Test("Changing the server stops the running task and forgets the old server's models")
@@ -168,7 +168,7 @@ struct SetupTests {
         lab.type("first")
         await eventually("the model to be asked") { lab.model.requests.count == 2 }
 
-        var settings = lab.host.config.host
+        var settings = lab.host.config
         settings.serverBaseURL = URL(string: "http://localhost:1234/v1")!
         lab.send(.changeSettings(settings))
         #expect(lab.state.modelIDs.isEmpty)
@@ -185,7 +185,7 @@ struct SetupTests {
         lab.playsSpeech = false
         lab.send(.testVoice)
         #expect(lab.host.speech.isActive)
-        var settings = lab.host.config.host
+        var settings = lab.host.config
         settings.ttsEnabled = false
         lab.send(.changeSettings(settings))
         #expect(!lab.host.speech.isActive)
@@ -200,7 +200,7 @@ struct SetupTests {
         var received: [HostMessage] = []
         lab.host.attach { received.append($0) }
 
-        #expect(received.contains(.settings(lab.host.config.host)))
+        #expect(received.contains(.settings(lab.host.config)))
         #expect(received.contains(.state(lab.state)))
         #expect(received.contains(.memory(.profile("Uses GhosttyPro daily"))))
         let words = received.compactMap { message -> [String]? in if case .vocabulary(let words) = message { words } else { nil } }.last ?? []
@@ -252,57 +252,5 @@ struct SetupTests {
         lab.send(.edit(.saveProfile("Calls it FrobNicator")))
         #expect(try lab.host.store?.loadProfile() == "Calls it FrobNicator")
         #expect(vocabulary.contains("FrobNicator"))
-    }
-}
-
-@Suite("Which half owns a setting")
-struct SettingsOwnershipTests {
-    @Test("Every setting belongs to exactly one half, so a new one needs a decision")
-    func everySettingHasAnOwner() throws {
-        func names(_ value: some Encodable) throws -> Set<String> {
-            let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
-            return Set(try #require(object as? [String: Any]).keys)
-        }
-        var config = CtrlConfig()
-        config.sttServerURL = URL(string: "http://a")
-        config.ttsServerURL = URL(string: "http://b")
-        config.microphoneDeviceID = 1
-        config.microphoneDeviceUID = "mic"
-        config.ttsVoiceIdentifier = "voice"
-        let client: Set<String> = [
-            "schemaVersion", "sttBackend", "sttServerURL", "sttModelID", "sttLocaleIdentifier", "sttTimeoutSeconds",
-            "pushToTalkTrigger", "modifierHoldThresholdMs", "commandBarShortcut", "microphoneDeviceID", "microphoneDeviceUID",
-            "liveVADEnabled", "vadSensitivity", "vadSilenceMs", "ttsVoiceIdentifier", "showAnswerPanelWithTTS", "usesRemoteCore",
-        ]
-        let host = try names(config.host)
-        #expect(host.isDisjoint(with: client))
-        #expect(try names(config) == host.union(client))
-    }
-
-    @Test("Applying the core's settings changes nothing else, and loses nothing")
-    func roundTrip() {
-        var source = CtrlConfig()
-        source.apiProtocol = .anthropic
-        source.serverBaseURL = URL(string: "http://elsewhere/v1")!
-        source.modelID = "m"
-        source.thinkingMode = .off
-        source.thinkingParameterStyle = .standard
-        source.coordinateSpace = .pixels
-        source.excludedBundleIDs = ["a"]
-        source.maxScreenshotEdge = 3
-        source.jpegQuality = 0.4
-        source.ttsEnabled = false
-        source.ttsBackend = .appleSystem
-        source.ttsParadeeVoice = "am_puck"
-        source.ttsRate = 1.5
-        source.ttsServerURL = URL(string: "http://speech/v1")
-        source.ttsServerModel = "tts"
-        source.ttsServerVoice = "v"
-        source.sttModelID = "client only"
-        var target = CtrlConfig()
-        target.host = source.host
-        #expect(target.host == source.host)
-        target.sttModelID = source.sttModelID
-        #expect(target == source)
     }
 }

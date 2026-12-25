@@ -1,5 +1,5 @@
 import AppKit
-import CtrlSystem
+import CtrlCore
 import SwiftUI
 
 /// Monochrome `⌃` menu-bar delegate (`LSUIElement`) wiring the ambient HUD panels,
@@ -51,12 +51,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         controller.start()
         refreshMenuState(refreshSystemDevices: true)
 
-        // If required permissions (Accessibility or Microphone) aren't granted yet, open Settings
-        // straight to Safety & Permissions so the user never has to hunt for them. Once granted,
-        // Ctrl.app launches completely invisibly in the menu bar.
-        if controller.needsRequiredPermissions {
-            openSettings(pane: .safety)
-        }
+        if controller.pairedCore == nil || controller.needsRequiredPermissions { handleSettings() }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -88,7 +83,6 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         controller.shutdown()
-        CommandRunner.stopAllBeforeQuitting()
     }
 
     private func setupMenuBar() {
@@ -107,7 +101,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         stopTaskItem.isHidden = true
         menu.addItem(stopTaskItem)
 
-        setupNeededItem = NSMenuItem(title: "Setup Required: Grant Permissions…", action: #selector(handleOpenPermissions), keyEquivalent: "")
+        setupNeededItem = NSMenuItem(title: "Setup Required: Grant Permissions…", action: #selector(handleSettings), keyEquivalent: "")
         setupNeededItem.target = self
         setupNeededItem.isHidden = true
         menu.addItem(setupNeededItem)
@@ -197,7 +191,10 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         statusLineItem?.title = controller.statusText
         stopTaskItem?.isHidden = !controller.core.isTurnRunning
         commandBarMenuItem?.title = "Command Bar… (\(controller.config.commandBarShortcut))"
-        if let missing = controller.missingRequiredPermissionsSummary {
+        if controller.pairedCore == nil {
+            setupNeededItem?.title = "Setup Needed: Pair with a Core…"
+            setupNeededItem?.isHidden = false
+        } else if let missing = controller.missingRequiredPermissionsSummary {
             setupNeededItem?.title = "Setup Needed: Grant \(missing)…"
             setupNeededItem?.isHidden = false
         } else {
@@ -209,12 +206,8 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             liveToggleItem?.title = "Toggle Live Listening"
         }
-        ttsToggleItem?.state = controller.config.ttsEnabled ? .on : .off
+        ttsToggleItem?.state = controller.coreSettings?.ttsEnabled == true ? .on : .off
         reopenAnswerItem?.isHidden = !controller.answerDeck.hasHistory || controller.answerDeck.isVisible
-    }
-
-    @objc private func handleOpenPermissions() {
-        openSettings(pane: .safety)
     }
 
     @objc private func handleStopTask() {
@@ -280,7 +273,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleSettings() {
-        openSettings(pane: controller.needsRequiredPermissions ? .safety : .server)
+        openSettings(pane: controller.pairedCore != nil && controller.needsRequiredPermissions ? .safety : .server)
     }
 
     private func openSettings(pane: SettingsRootView.Pane) {
@@ -334,33 +327,6 @@ private struct SettingsHostView: View {
 @main
 struct CtrlAppMain {
     static func main() {
-        let args = Array(CommandLine.arguments.dropFirst())
-        if let idx = args.firstIndex(of: "--probe-ax") {
-            let targetName = (idx + 1 < args.count) ? args[idx + 1] : nil
-            let filterArg = (idx + 2 < args.count) ? args[idx + 2] : nil
-            let app = targetName.flatMap { BrowserInspector.findRunningBrowserApp($0) ?? Apps.find($0) }
-            print("AXPermission.trusted=\(AXPermission.trusted) target=\(app?.localizedName ?? targetName ?? "frontmost") filter=\(filterArg ?? "-")")
-            if let snap = AXSearch.captureTable(of: app, limit: 50, filter: filterArg) {
-                print("Captured \(snap.elements.count) elements in \(snap.captureMs)ms for \(snap.appName) (\(snap.bundleID ?? "")):")
-                for el in snap.elements.prefix(40) {
-                    print("  #\(el.n ?? 0) \(el.role) title=\(el.title ?? "-") label=\(el.label ?? "-") ph=\(el.placeholder ?? "-") val=\(el.value ?? "-")")
-                }
-            } else {
-                print("captureTable returned nil")
-            }
-            return
-        }
-        if let idx = args.firstIndex(of: "--probe-web") {
-            let targetName = (idx + 1 < args.count) ? args[idx + 1] : nil
-            let filterArg = (idx + 2 < args.count) ? args[idx + 2] : nil
-            let start = DispatchTime.now().uptimeNanoseconds
-            let res = BrowserInspector.readPage(app: targetName, filter: filterArg)
-            let ms = Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000.0
-            print("readPage ok=\(res.ok) elapsed=\(String(format: "%.1f", ms))ms app=\(res.app) url=\(res.pageURL ?? "-")")
-            if let err = res.error { print("error: \(err)") }
-            print(res.output)
-            return
-        }
         let app = NSApplication.shared
         let delegate = CtrlAppDelegate()
         app.delegate = delegate
