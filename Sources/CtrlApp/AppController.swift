@@ -45,7 +45,7 @@ final class AppController {
     private(set) var legacyAppRules: [AppRuleRecord] = []
     private(set) var hotwords: [HotwordRecord] = []
     private(set) var traces: [TraceRecord] = []
-    private(set) var historyResults: [HistoryEntryRecord] = []
+    private(set) var journal: [JournalEntry] = []
     private(set) var inventoryText: String = ""
     /// Words dictation should expect.
     private var vocabulary: [String] = []
@@ -450,10 +450,6 @@ final class AppController {
         }
     }
 
-    func startNewThread() async {
-        if await connection.request(.newThread) == nil { sayUnreachable("No new thread") }
-    }
-
     /// Saves or clears a key the core uses, for the server it is currently used with.
     @discardableResult
     func setKey(_ key: HostKey, _ value: String?) async -> Bool {
@@ -539,8 +535,6 @@ final class AppController {
         case .flash(let flash):
             setHUD(flash.isError ? .error(flash.text) : .acting(status: flash.text))
             if let seconds = flash.seconds { scheduleAutoDismiss(after: seconds) }
-        case .clearStatus:
-            setHUD(.idle)
         case .speak(let lines):
             _ = expectSpeech(lines)
         case .speechAudio(let id, let audio):
@@ -563,7 +557,7 @@ final class AppController {
         hotwords = []
         legacyAppRules = []
         traces = []
-        historyResults = []
+        journal = []
         inventoryText = ""
         vocabulary = []
     }
@@ -575,7 +569,7 @@ final class AppController {
         case .hotwords(let words): hotwords = words
         case .rules(let rules): legacyAppRules = rules
         case .traces(let latest): traces = latest
-        case .history(let entries): historyResults = entries
+        case .journal(let entries): journal = entries
         case .inventory(let text): inventoryText = text
         }
     }

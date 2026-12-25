@@ -18,13 +18,13 @@ extension AgentHost {
 
         if addressChanged || old.thinkingParameterStyle != config.thinkingParameterStyle {
             if addressChanged { state.modelIDs = [] }
-            reconnect(reason: "server connection changed")
+            reconnect()
         } else if let coordinator {
-            let needsNewThread = old.modelID != config.modelID || old.ttsEnabled != config.ttsEnabled
             let latest = config
+            let modelChanged = old.modelID != config.modelID
             Task {
                 await coordinator.updateConfig(latest)
-                if needsNewThread { await startNewThread() }
+                if modelChanged { await checkServer() }
             }
         }
 
@@ -88,7 +88,7 @@ extension AgentHost {
         }
         guard writeKey(value, slot.key, for: server) else { return false }
         refreshSavedKeys()
-        if key == .inference { reconnect(reason: "API key changed") }
+        if key == .inference { reconnect() }
         return true
     }
 
@@ -109,12 +109,18 @@ extension AgentHost {
         services.makeModel(config, savedKey { try $0.read(.inferenceAPIKey, for: config.serverBaseURL) })
     }
 
-    /// Replaces the agent so its next request uses the current server, protocol and key, then checks the server.
-    private func reconnect(reason: String) {
-        let previous = coordinator
-        rebuildCoordinator()
+    /// Has the agent use the current server, protocol and key from now on, then checks the server. A task that is running
+    /// carries on there.
+    private func reconnect() {
+        guard let coordinator else {
+            makeCoordinator()
+            Task { await checkServer() }
+            return
+        }
+        let model = makeModel()
+        let latest = config
         Task {
-            await previous?.cancelAllTurns(reason: reason)
+            await coordinator.use(model, config: latest)
             await checkServer()
         }
     }
@@ -136,7 +142,7 @@ extension AgentHost {
 
         if urlChanged || newKey != nil {
             if urlChanged { state.modelIDs = [] }
-            reconnect(reason: "server connection changed")
+            reconnect()
         } else {
             let latest = config
             Task {
@@ -161,7 +167,7 @@ extension AgentHost {
         state.connectionText = text
     }
 
-    /// Lists the server's models, picks one if none is chosen, and warms up the thread.
+    /// Lists the server's models, picks one if none is chosen, and has it read the conversation.
     func checkServer() async {
         let server = config.serverBaseURL
         let check = beginServerCheck("Probing \(server.host() ?? "server")…")
@@ -211,6 +217,13 @@ extension AgentHost {
             let ttft = warm.ttftMs.map { String(format: "%.0fms", $0) } ?? "ready"
             report(.ready, "\(model) • Ready (warmed \(ttft))")
             CtrlLogger.shared.info("app", "Connected to \(server.absoluteString): \(model) warmed in \(ttft)")
+        } catch is ModelReplaced {
+            // Whatever replaced it has the new one checked.
+            return
+        } catch is CancellationError {
+            // Esc Esc ends the wait for a running task as well.
+            guard check == serverCheck, !isShuttingDown else { return }
+            await checkServer()
         } catch {
             guard check == serverCheck else { return }
             CtrlLogger.shared.warn("app", "Server check failed at \(server.absoluteString): \(error)")
@@ -225,26 +238,6 @@ extension AgentHost {
             } else {
                 report(.error, message)
             }
-        }
-    }
-
-    func startNewThread() async {
-        cancelIdleCompaction()
-        waiting.removeAll()
-        guard let coordinator else { return }
-        let check = beginServerCheck("Warming up \(config.modelID)…")
-        do {
-            try await coordinator.resetThread()
-            reloadMemory()
-            let warm = try await coordinator.warmUpThread()
-            guard check == serverCheck else { return }
-            let ttft = warm.ttftMs.map { String(format: "%.0fms", $0) } ?? "ok"
-            report(.ready, "\(config.modelID) • New thread (\(ttft))")
-            send(.clearStatus)
-        } catch {
-            guard check == serverCheck else { return }
-            report(.error, "Reset failed: \(Self.conciseServerError(error))")
-            CtrlLogger.shared.warn("app", "Thread reset/warmup failed: \(error)")
         }
     }
 

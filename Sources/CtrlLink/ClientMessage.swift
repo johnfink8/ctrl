@@ -41,8 +41,6 @@ public enum HostRequest: Codable, Equatable, Sendable {
     case setKey(HostKey, value: String?)
     /// Uses this server, model and, if given, key. Replies `done`.
     case connect(url: URL, modelID: String, newKey: String?)
-    /// Replies `done` once the new thread is ready or has failed.
-    case newThread
     /// Esc Esc. Stops everything the core is doing on its own. Replies with how many watches it cancelled.
     case killSwitch
     /// Replies with how many watches it cancelled.
@@ -67,7 +65,7 @@ public enum MemoryEdit: Codable, Equatable, Sendable {
     case reload
     case reloadSkills
     case reloadTraces
-    case searchHistory(String)
+    case searchJournal(String)
     case saveProfile(String)
     case addHotword(String, pinned: Bool)
     case pinHotword(String, pinned: Bool)

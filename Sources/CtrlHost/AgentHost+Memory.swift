@@ -41,7 +41,7 @@ extension AgentHost {
         read("legacy app rules") { send(.memory(.rules(try $0.listAppRules()))) }
         read("hotwords") { send(.memory(.hotwords(try $0.rankedHotwords(limit: 200)))) }
         sendTraces()
-        searchHistory(lastHistoryQuery)
+        searchJournal(lastJournalQuery)
         sendVocabulary()
     }
 
@@ -62,9 +62,9 @@ extension AgentHost {
         read("traces") { send(.memory(.traces(try $0.listTraces(limit: 50)))) }
     }
 
-    private func searchHistory(_ query: String) {
-        lastHistoryQuery = query
-        read("history") { send(.memory(.history(try $0.searchHistory(query: query, limit: 25)))) }
+    private func searchJournal(_ query: String) {
+        lastJournalQuery = query
+        read("journal") { send(.memory(.journal(try $0.searchJournal(query, limit: 25)))) }
     }
 
     func sendVocabulary() {
@@ -91,8 +91,8 @@ extension AgentHost {
         case .reloadSkills: sendSkills()
         case .reloadTraces:
             sendTraces()
-            searchHistory(lastHistoryQuery)
-        case .searchHistory(let query): searchHistory(query)
+            searchJournal(lastJournalQuery)
+        case .searchJournal(let query): searchJournal(query)
         case .saveProfile(let text):
             profileText = text
             write("profile") { try $0.saveProfile(text) }

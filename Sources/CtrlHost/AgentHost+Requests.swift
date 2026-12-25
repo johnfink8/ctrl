@@ -105,7 +105,7 @@ extension AgentHost {
     }
 
     func stopEverythingWaiting() {
-        cancelIdleCompaction()
+        cancelTidying()
         dropWaiting()
         speech.stop()
     }
@@ -149,7 +149,7 @@ extension AgentHost {
             return
         }
 
-        cancelIdleCompaction()
+        cancelTidying()
         activeTurns += 1
         send(.turnStarted(status: followUp.map { "Watch: \($0.label)" } ?? text))
 
@@ -166,6 +166,13 @@ extension AgentHost {
                 }
             )
             let cancelled = finish(result, prompt: text)
+            if let problem = await coordinator.takeSaveProblem(), !toldAboutSaving {
+                toldAboutSaving = true
+                send(.notice(Notice(
+                    title: "ctrl can't save its conversation",
+                    text: "It carries on, but will not remember this after a restart. \(problem)", alwaysShow: true
+                )))
+            }
             if cancelled == .stopped {
                 for job in await background.jobs where !job.isFinished && !earlierWork.contains(job.id) {
                     await background.cancel(job.id)
@@ -208,7 +215,7 @@ extension AgentHost {
         sendSkills()
         sendVocabulary()
         refreshWatches()
-        scheduleIdleCompaction()
+        tidyUpLater()
 
         wait(result.unheardWords)
         switch result.status {
@@ -282,44 +289,41 @@ extension AgentHost {
         }
     }
 
-    // MARK: - Idle Compaction
+    // MARK: - Tidying Up
 
-    func cancelIdleCompaction() {
-        idleCompaction?.cancel()
-        idleCompaction = nil
+    func cancelTidying() {
+        tidying?.cancel()
+        tidying = nil
     }
 
-    private func scheduleIdleCompaction() {
-        cancelIdleCompaction()
+    private func tidyUpLater() {
+        cancelTidying()
         guard let coordinator else { return }
-        let delay = services.idleCompactionSeconds
-        idleCompaction = Task { [weak self] in
+        let delay = services.tidyUpSeconds
+        tidying = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled, let self else { return }
-            // Results still to come belong in the conversation that asked for them.
-            guard !self.state.isTurnRunning, !self.userIsTalking, self.work.isEmpty, await coordinator.needsIdleCompaction else { return }
+            guard !Task.isCancelled, let self, !self.state.isTurnRunning, !self.userIsTalking else { return }
             do {
-                guard let result = try await coordinator.compactAndReflect() else { return }
+                guard let tidied = try await coordinator.tidyUp() else { return }
                 CtrlLogger.shared.info(
-                    "compaction",
-                    "Compacted \(result.oldThreadID) -> \(result.newThreadID): entries=\(result.episodicEntriesInserted) hotwords=\(result.hotwordsLearned) skills=\(result.skillsUpdated) failedSkills=\(result.failedSkillUpdates.count)"
+                    "journal",
+                    "Wrote \(tidied.entry?.text.count ?? 0) characters: hotwords=\(tidied.hotwords) skills=\(tidied.skills) trimmed=\(tidied.trimmed)"
                 )
-                if !result.failedSkillUpdates.isEmpty {
-                    for failure in result.failedSkillUpdates {
-                        CtrlLogger.shared.warn("compaction", "Unapplied skill note: \(failure)")
-                    }
+                for problem in tidied.problems { CtrlLogger.shared.warn("journal", problem) }
+                if !tidied.unsavedSkills.isEmpty {
                     self.send(.notice(Notice(
-                        title: "Compaction skill note warning",
-                        text: "Some learned notes couldn't be saved to disk (carried into the new thread summary):\n"
-                            + result.failedSkillUpdates.map { "- \($0)" }.joined(separator: "\n"),
+                        title: "Some notes couldn't be saved as skills",
+                        text: "ctrl kept them in its journal instead:\n" + tidied.unsavedSkills.map { "- \($0)" }.joined(separator: "\n"),
                         alwaysShow: true
                     )))
                 }
                 self.reloadMemory()
             } catch is CancellationError {
                 return
+            } catch is ModelReplaced {
+                return
             } catch {
-                CtrlLogger.shared.error("compaction", "Idle compaction failed: \(error)")
+                CtrlLogger.shared.error("journal", "Could not tidy up the conversation: \(error)")
             }
         }
     }

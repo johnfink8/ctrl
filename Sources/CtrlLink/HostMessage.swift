@@ -18,7 +18,6 @@ public enum HostMessage: Codable, Equatable, Sendable {
     case notice(Notice)
     /// A short message for the status pill.
     case flash(StatusFlash)
-    case clearStatus
 
     /// Sentences to expect audio for, outside an answer or notice.
     case speak([SpokenLine])
@@ -179,7 +178,8 @@ public enum MemoryUpdate: Codable, Equatable, Sendable {
     case hotwords([HotwordRecord])
     case rules([AppRuleRecord])
     case traces([TraceRecord])
-    case history([HistoryEntryRecord])
+    /// The newest journal entries, or those that match the search.
+    case journal([JournalEntry])
     /// The core machine's apps, projects and displays, as the agent sees them.
     case inventory(String)
 }

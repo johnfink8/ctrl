@@ -120,10 +120,6 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         ttsToggleItem.target = self
         menu.addItem(ttsToggleItem)
 
-        let newThreadItem = NSMenuItem(title: "New Thread", action: #selector(handleNewThread), keyEquivalent: "")
-        newThreadItem.target = self
-        menu.addItem(newThreadItem)
-
         menu.addItem(.separator())
 
         let tracesItem = NSMenuItem(title: "Traces & Memory…", action: #selector(handleTraces), keyEquivalent: "")
@@ -236,13 +232,6 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func handleToggleTTS() {
         controller.toggleTTS()
         refreshMenuState()
-    }
-
-    @objc private func handleNewThread() {
-        Task {
-            await controller.startNewThread()
-            refreshMenuState()
-        }
     }
 
     @objc private func handleTraces() {

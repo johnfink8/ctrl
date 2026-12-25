@@ -947,11 +947,11 @@ private struct MemorySettingsPane: View {
     @State private var profileDraft = ""
     @FocusState private var editingProfile: Bool
     @State private var newHotword = ""
-    @State private var historyQuery = ""
+    @State private var journalQuery = ""
 
     var body: some View {
         Form {
-            Section("User Profile (Cached Zone 1 — Stored in SQLite)") {
+            Section("User Profile") {
                 TextEditor(text: $profileDraft)
                     .font(.system(.body, design: .monospaced))
                     .frame(minHeight: 80)
@@ -962,16 +962,9 @@ private struct MemorySettingsPane: View {
                     .onChange(of: controller.profileText) { _, next in
                         if !editingProfile { profileDraft = next }
                     }
-                HStack {
-                    Text("Live-saved to SQLite. Start a New Thread to refresh cached Zone 1.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Apply to New Thread") {
-                        Task { await controller.startNewThread() }
-                    }
-                    .controlSize(.small)
-                }
+                Text("Saved as you type. ctrl reads changes with your next request.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             if !controller.skills.pending.isEmpty {
@@ -1024,7 +1017,7 @@ private struct MemorySettingsPane: View {
 
             Section("Skills (~/.ctrl/skills/ — \(controller.skills.active.count) indexed)") {
                 HStack {
-                    Text("Preference skills load directly into Zone 1; app & workflow skills load on demand. Start a New Thread to refresh cached Zone 1 after editing.")
+                    Text("ctrl always knows your preferences, and reads app and workflow skills when it needs them. It notices edits with your next request.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -1032,10 +1025,6 @@ private struct MemorySettingsPane: View {
                         .controlSize(.small)
                     Button("Open Folder") { controller.open(.skillsFolder) }
                         .controlSize(.small)
-                    Button("Apply to New Thread") {
-                        Task { await controller.startNewThread() }
-                    }
-                    .controlSize(.small)
                 }
 
                 if !controller.skills.diagnostics.isEmpty {
@@ -1156,30 +1145,24 @@ private struct MemorySettingsPane: View {
                 }
             }
 
-            Section("Episodic History Search (SQLite FTS5 — \(controller.historyResults.count) shown)") {
-                HStack {
-                    TextField("Filter past sessions (leave blank for most recent)…", text: $historyQuery)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: historyQuery) { _, q in controller.edit(.searchHistory(q)) }
-                }
-                if controller.historyResults.isEmpty {
-                    Text(historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? "No past session summaries recorded yet."
-                        : "No matching session summaries.")
+            Section("Journal") {
+                TextField("Search ctrl's journal…", text: $journalQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: journalQuery) { _, query in controller.edit(.searchJournal(query)) }
+                if controller.journal.isEmpty {
+                    Text(journalQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "ctrl writes here what it did, once you have been away for a few minutes."
+                        : "No matches.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                ForEach(Array(controller.historyResults.enumerated()), id: \.offset) { _, entry in
+                ForEach(controller.journal) { entry in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(entry.summary)
-                        HStack(spacing: 8) {
-                            Text(Date(timeIntervalSince1970: entry.createdAt), format: .dateTime.month().day().hour().minute())
-                            if !entry.apps.isEmpty {
-                                Text("• \(entry.apps)")
-                            }
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        Text(entry.text)
+                            .textSelection(.enabled)
+                        Text(Date(timeIntervalSince1970: entry.endedAt), format: .dateTime.month().day().hour().minute())
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }

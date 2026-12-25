@@ -218,7 +218,8 @@ public struct ElementTableStore<Ref> {
     public private(set) var order: [String] = []
     private var tables: [String: [Int: ElementEntry<Ref>]] = [:]
     private var hashes: [String: String] = [:]
-    private var counter = 0
+    /// The number of the last table.
+    public var counter = 0
 
     public init(capacity: Int = 8) {
         self.capacity = capacity

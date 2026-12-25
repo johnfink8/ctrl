@@ -188,6 +188,9 @@ public protocol DesktopEnvironment: Sendable {
     func controlSession(action: SessionControlAction, reason: String?) async -> ToolExecutionResult
     func resetCancellation() async
     func releaseHeldInput() async
+    var lastIDs: DesktopIDs { get async }
+    /// Hands out only IDs after these.
+    func continueIDs(after ids: DesktopIDs) async
     func resolveBundleID(for appName: String) async -> String?
     func resolveAppNames(forBundleIDs bundleIDs: [String]) async -> [String]
 }
@@ -336,6 +339,13 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
     private var shotCounter = 0
     private var navEpoch = 0
     private var lastNavReason = ""
+
+    public var lastIDs: DesktopIDs { DesktopIDs(table: tables.counter, shot: shotCounter) }
+
+    public func continueIDs(after ids: DesktopIDs) {
+        tables.counter = max(tables.counter, ids.table)
+        shotCounter = max(shotCounter, ids.shot)
+    }
 
     private func bumpNavEpoch(_ reason: String) {
         navEpoch += 1
@@ -1561,44 +1571,6 @@ public struct TurnResult: Sendable {
     }
 }
 
-public enum CompactionError: Error, CustomStringConvertible, Sendable {
-    case invalidJSON(String)
-
-    public var description: String {
-        switch self {
-        case .invalidJSON(let detail): return "Compaction reflection returned invalid JSON: \(detail)"
-        }
-    }
-}
-
-public struct CompactionResult: Equatable, Sendable {
-    public var oldThreadID: String
-    public var newThreadID: String
-    public var threadSummary: String
-    public var episodicEntriesInserted: Int
-    public var hotwordsLearned: Int
-    public var skillsUpdated: Int
-    public var failedSkillUpdates: [String]
-
-    public init(
-        oldThreadID: String,
-        newThreadID: String,
-        threadSummary: String,
-        episodicEntriesInserted: Int,
-        hotwordsLearned: Int,
-        skillsUpdated: Int,
-        failedSkillUpdates: [String] = []
-    ) {
-        self.oldThreadID = oldThreadID
-        self.newThreadID = newThreadID
-        self.threadSummary = threadSummary
-        self.episodicEntriesInserted = episodicEntriesInserted
-        self.hotwordsLearned = hotwordsLearned
-        self.skillsUpdated = skillsUpdated
-        self.failedSkillUpdates = failedSkillUpdates
-    }
-}
-
 /// None of these ends a request. Only the user does that, or a model server that stays gone.
 public struct AgentLimits: Sendable {
     /// How long a turn waits for a tool before the tool carries on in the background.
@@ -1621,36 +1593,47 @@ public struct AgentLimits: Sendable {
 
 // MARK: - Serialized TurnCoordinator Actor
 
-/// Strictly serialized coordinator owning the active append-only `ThreadSession`, Tier 0 matcher,
+/// Strictly serialized coordinator owning the conversation, which it picks up where it was left, Tier 0 matcher,
 /// Tier 1 tool loop, real-frontmost-app `SafetyGate`, focus-drift guard, `Esc Esc` killswitch hook,
 /// and SQLite trace recording.
 public actor TurnCoordinator {
-    public let inference: InferenceBackend
+    public internal(set) var inference: InferenceBackend
     public let environment: DesktopEnvironment
     public let store: CtrlStore
     public let skillStore: SkillStore
     public let watchManager: WatchManager
     /// Where slow tools carry on. Without it, turns wait for every tool, since nobody would deliver the results later.
-    private let background: BackgroundWork?
+    let background: BackgroundWork?
     public let tools: [ToolDefinition]
     public let limits: AgentLimits
     /// How long ago the user last typed, clicked or scrolled on this machine.
     private let userIdleSeconds: @Sendable () -> Double
 
-    public private(set) var config: HostSettings
-    public private(set) var thread: ThreadSession
-    private let systemPrompt: String
-    private let compactionPrompt: String?
-    private let inventory: SystemInventory?
-    /// All indexed skills captured at thread start (kept for fallback if disk is empty).
-    private var skillsIndexSnapshot: [SkillMetadata] = []
-    /// Maps loaded skill slug -> SHA-256 content fingerprint at the time it entered Zone 1/2
-    /// so mid-session edits or deletes on disk are surfaced immediately in Zone 3 (#13).
-    private var loadedSkillFingerprints: [String: String] = [:]
-    /// Bundle IDs observed in this thread so compaction knows which app skills to include for consolidation (#9).
-    private var touchedBundleIDsInThread: Set<String> = []
+    public internal(set) var config: HostSettings
+    public internal(set) var thread: ThreadSession
+    let systemPrompt: String
+    let journalPrompt: String?
+    let inventory: SystemInventory?
+    let clock: @Sendable () -> Date
+    /// Identifies the build that is running.
+    let build: String
+    let instructions: String
+    /// The skills the model has read, as they were then.
+    var loadedSkillFingerprints: [String: String] = [:]
+    /// The apps that were in front since the last journal entry, whose skills it may add to.
+    var touchedBundleIDsInThread: Set<String> = []
     /// True once ANY untrusted screen/AX/browser/mail/clipboard content entered this thread (#1).
-    private var threadObservedUntrustedContent: Bool = false
+    var threadObservedUntrustedContent: Bool = false
+
+    /// Where a conversation from before a restart left off, until the model has been told.
+    var resumed: (ids: DesktopIDs, backgroundID: Int)?
+    var absence: Absence?
+    /// What is being worked on, for a restarted ctrl to know that it was cut off.
+    var requestUnderWay: String?
+    var isShuttingDown = false
+    var saveProblem: String?
+    /// The request being answered, by its number in the permanent record.
+    private var currentRequest = Int64.max
 
     // Explicit FIFO turn serialization (Swift actors are reentrant across `await`!).
     private var turnInProgress = false
@@ -1666,20 +1649,21 @@ public actor TurnCoordinator {
     private var pendingBulkDeleteRefusal: (actionLabel: String, selectedCount: Int)? = nil
     /// Maps active (uncompacted) Zone 2 screenshot luma frame hashes -> `shotID` so unchanged
     /// frames reuse the already-cached image in Zone 2 (~240 ms TTFT) instead of re-uploading JPEG bytes.
-    private var activeShotsByHash: [String: String] = [:]
-    private var userTurnsInThread: Int = 0
-    private var lastPromptTokens: Int = 0
+    var activeShotsByHash: [String: String] = [:]
+    var requestsSinceJournal = 0
+    var lastPromptTokens = 0
+    var bytesPerToken = 4.0
     /// How many tokens the model can read, once its server has said so.
-    private var contextWindow: Int?
+    var contextWindow: Int?
+    /// The model server has read the conversation as it is now, so only what is added takes time.
+    var hasBeenRead = false
+    var modelsUsed = 0
+    var modelRequest: Task<ChatResponse, Error>?
     /// Skill drafts staged during the current turn, which that same turn must not approve.
     private var stagedPendingInThisTurn: Set<String> = []
     /// The user stopped the last turn, and the thread does not say so yet.
-    private var stoppedRequest = false
+    var stoppedRequest = false
     private var screenChanges = ScreenChangeLog()
-
-    public var needsIdleCompaction: Bool {
-        userTurnsInThread >= 6 || lastPromptTokens >= readableTokens / 4 || thread.screenshotCount >= 3
-    }
 
     public init(
         inference: InferenceBackend,
@@ -1690,10 +1674,12 @@ public actor TurnCoordinator {
         background: BackgroundWork? = nil,
         config: HostSettings = HostSettings(),
         systemPrompt: String,
-        compactionPrompt: String? = nil,
+        journalPrompt: String? = nil,
         inventory: SystemInventory? = nil,
         tools: [ToolDefinition] = ToolRegistry.tier1Tools,
         limits: AgentLimits = AgentLimits(),
+        build: String = "",
+        clock: @escaping @Sendable () -> Date = { Date() },
         userIdleSeconds: @escaping @Sendable () -> Double = { .infinity }
     ) throws {
         self.inference = inference
@@ -1704,39 +1690,44 @@ public actor TurnCoordinator {
         self.background = background
         self.config = config
         self.systemPrompt = systemPrompt
-        self.compactionPrompt = compactionPrompt
+        self.journalPrompt = journalPrompt
         self.inventory = inventory
-        self.tools = tools.sorted { $0.name < $1.name }
+        let tools = tools.sorted { $0.name < $1.name }
+        self.tools = tools
         self.limits = limits
+        self.build = build
+        self.clock = clock
         self.userIdleSeconds = userIdleSeconds
+        instructions = Self.fingerprint(prompt: systemPrompt, tools: tools)
 
+        for problem in skillStore.loadZone1Context().diagnostics { CtrlLogger.shared.warn("skills", problem) }
         // Fail loudly on database read errors instead of silently treating a broken DB as "no rules".
-        let profile = try store.loadProfile()
-        let globalRules = try store.listAppRules(globalOnly: true).map(\.ruleText)
-        let zone1Skills = skillStore.loadZone1Context()
-        for diag in zone1Skills.diagnostics {
-            CtrlLogger.shared.warn("skills", diag)
+        let standing = try Self.currentStanding(store: store, skills: skillStore, inventory: inventory, speaks: config.ttsEnabled)
+        guard let saved = try store.loadConversation() else {
+            thread = ThreadSession(prompt: systemPrompt, standing: standing)
+            thread.putInFront(try store.journal(), room: limits.assumedContextWindow / 10 * 4, at: clock().timeIntervalSince1970)
+            try store.ensureThread(id: thread.id)
+            return
         }
-        self.skillsIndexSnapshot = zone1Skills.allSkills
-        var initialFingerprints: [String: String] = [:]
-        for pref in zone1Skills.inlinePreferences {
-            initialFingerprints[pref.metadata.name] = pref.metadata.fingerprint
-        }
-        self.loadedSkillFingerprints = initialFingerprints
-        let session = ThreadSession(
-            systemPrompt: systemPrompt,
-            profileText: profile,
-            inventory: inventory,
-            inlinePreferences: zone1Skills.inlinePreferences,
-            skillsIndex: zone1Skills.indexedSkills,
-            globalRules: globalRules,
-            ttsEnabled: config.ttsEnabled
-        )
-        self.thread = session
-        self.activeShotsByHash.removeAll()
-        try store.ensureThread(id: session.id)
-        // Backfill any prior unindexed threads into history_fts so previous sessions are immediately searchable.
-        _ = try store.indexUnindexedThreads(excludingThreadID: session.id)
+
+        let state = try JSONDecoder().decode(ConversationState.self, from: Data(saved.state.utf8))
+        thread = try ThreadSession(header: state.thread, saved: saved.messages)
+        if state.instructions != instructions { thread.rewriteFirstPart(prompt: systemPrompt, standing: standing) }
+        loadedSkillFingerprints = state.readSkills
+        touchedBundleIDsInThread = state.touchedApps
+        threadObservedUntrustedContent = state.sawUntrustedContent
+        stoppedRequest = state.stoppedRequest
+        requestsSinceJournal = state.requestsSinceJournal
+        lastPromptTokens = state.promptTokens
+        bytesPerToken = state.bytesPerToken
+        resumed = (state.ids, state.backgroundID)
+        let names = tools.map(\.name)
+        absence = Absence(
+            since: Date(timeIntervalSince1970: max(saved.savedAt, saved.closedAt ?? 0)), quit: saved.closedAt != nil,
+            wasUpdated: state.build != build,
+            newTools: names.filter { !state.tools.contains($0) }, lostTools: state.tools.filter { !names.contains($0) },
+            lostWork: state.backgroundWork, cutOff: state.request
+        ).joined(to: state.absence)
     }
 
     public func setContextWindow(_ tokens: Int?) {
@@ -1744,6 +1735,7 @@ public actor TurnCoordinator {
     }
 
     public func updateConfig(_ newConfig: HostSettings) {
+        if newConfig.modelID != config.modelID { hasBeenRead = false }
         self.config = newConfig
     }
 
@@ -1775,519 +1767,6 @@ public actor TurnCoordinator {
         }
         activeWorkTask?.cancel()
         await environment.releaseHeldInput()
-    }
-
-    /// Deterministically indexes the active thread into `history_fts` if it has recorded traces.
-    /// Fast, offline-safe hook for app shutdown and thread resets.
-    @discardableResult
-    public func indexActiveThreadForHistory() throws -> Bool {
-        try store.indexThreadIfNeeded(threadID: thread.id)
-    }
-
-    /// Starts a fresh append-only thread (indexing the outgoing thread and reloading profile/rules into Zone 1).
-    /// Throws `CancellationError` if cancelled while waiting for a turn slot so callers never falsely report a new thread.
-    public func resetThread() async throws {
-        guard await acquireTurnSlot() else { throw CancellationError() }
-        defer { releaseTurnSlot() }
-        try resetThreadLocked()
-    }
-
-    private func resetThreadLocked() throws {
-        let previousThreadID = thread.id
-        _ = try store.indexThreadIfNeeded(threadID: previousThreadID)
-        let profile = try store.loadProfile()
-        let globalRules = try store.listAppRules(globalOnly: true).map(\.ruleText)
-        let zone1Skills = skillStore.loadZone1Context()
-        for diag in zone1Skills.diagnostics {
-            CtrlLogger.shared.warn("skills", diag)
-        }
-        self.skillsIndexSnapshot = zone1Skills.allSkills
-        var initialFingerprints: [String: String] = [:]
-        for pref in zone1Skills.inlinePreferences {
-            initialFingerprints[pref.metadata.name] = pref.metadata.fingerprint
-        }
-        self.loadedSkillFingerprints = initialFingerprints
-        self.touchedBundleIDsInThread.removeAll()
-        self.threadObservedUntrustedContent = false
-        self.pendingBulkDeleteRefusal = nil
-        self.stoppedRequest = false
-        let session = ThreadSession(
-            systemPrompt: systemPrompt,
-            profileText: profile,
-            inventory: inventory,
-            inlinePreferences: zone1Skills.inlinePreferences,
-            skillsIndex: zone1Skills.indexedSkills,
-            globalRules: globalRules,
-            ttsEnabled: config.ttsEnabled
-        )
-        self.thread = session
-        self.activeShotsByHash.removeAll()
-        self.userTurnsInThread = 0
-        self.lastPromptTokens = 0
-        try store.ensureThread(id: session.id)
-    }
-
-    private struct CompactionPayload {
-        struct EpisodicEntry {
-            let summary: String
-            let apps: [String]
-            let tags: [String]
-        }
-        struct LearnedHotword {
-            let term: String
-            let heard_as: String?
-        }
-        struct SkillUpdate {
-            let name: String
-            let description: String?
-            let category: String?
-            let bundle_ids: [String]
-            let content: String?
-            let notes: [String]
-        }
-        let thread_summary: String
-        let episodic_entries: [EpisodicEntry]
-        let learned_hotwords: [LearnedHotword]
-        let skill_updates: [SkillUpdate]
-        let skippedUpdateWarnings: [String]
-    }
-
-    /// Phase 4 in-thread tail compaction and reflection:
-    /// Appends `compact_and_reflect.md` to the currently cached thread without mutating `thread`
-    /// until the response completes cleanly, so cancellation mid-flight leaves live KV cache intact.
-    @discardableResult
-    public func compactAndReflect(
-        reflectionPrompt: String? = nil,
-        warmNewThread: Bool = true
-    ) async throws -> CompactionResult? {
-        guard await acquireTurnSlot() else { throw CancellationError() }
-        defer { releaseTurnSlot() }
-        return try await performCompactionLocked(reflectionPrompt: reflectionPrompt, warmNewThread: warmNewThread)
-    }
-
-    private func performCompactionLocked(
-        reflectionPrompt: String?,
-        warmNewThread: Bool
-    ) async throws -> CompactionResult? {
-        guard userTurnsInThread > 0 else { return nil }
-
-        let basePromptText: String
-        if let explicit = reflectionPrompt ?? compactionPrompt {
-            basePromptText = explicit
-        } else {
-            basePromptText = try PromptLoader.load("compact_and_reflect.md")
-        }
-
-        // #9: Provide current skill text for preference skills & skills touched in this thread so
-        // compaction consolidates cleanly into full `"content"` replacements instead of blindly appending.
-        let (consolidationContext, shownSkills) = buildCompactionSkillsContext()
-        let promptText = consolidationContext.isEmpty
-            ? basePromptText
-            : "\(consolidationContext)\n\n\(basePromptText)"
-
-        // #18: Keep the exact same `tools` list as normal turns so `sfnx` reuses 95%+ of the cached Zone 0 + Zone 2 prefix!
-        var reflectionMessages = thread.fullMessages + [.userText(promptText)]
-        let opts = ChatRequestOptions(
-            model: config.modelID,
-            enableThinking: false
-        )
-        var resp = try await collectStream(messages: reflectionMessages, options: opts, onEvent: nil)
-        try Task.checkCancellation()
-
-        if !resp.toolCalls.isEmpty {
-            reflectionMessages.append(.assistant(content: resp.content, toolCalls: resp.toolCalls, thinkingBlocks: resp.thinkingBlocks))
-            for tc in resp.toolCalls {
-                reflectionMessages.append(.tool(callID: tc.id, name: tc.name, content: "{\"ok\":false,\"error\":\"tools_disabled_during_compaction\"}"))
-            }
-            reflectionMessages.append(.userText("Do not call any tools during compaction. Return ONLY the single valid JSON reflection object."))
-            resp = try await collectStream(messages: reflectionMessages, options: opts, onEvent: nil)
-            try Task.checkCancellation()
-            if !resp.toolCalls.isEmpty {
-                throw CompactionError.invalidJSON("reflection returned tool calls instead of JSON")
-            }
-        }
-        if resp.finishReason == "length" {
-            throw CompactionError.invalidJSON("the model server cut the reflection off after \(resp.usage.completionTokens) tokens")
-        }
-
-        let payload = try Self.decodeCompactionPayload(resp.content)
-        for warning in payload.skippedUpdateWarnings {
-            CtrlLogger.shared.warn("compaction", warning)
-        }
-        let oldThreadID = thread.id
-        let now = Date().timeIntervalSince1970
-
-        var entries: [HistoryEntryRecord] = payload.episodic_entries.compactMap { item in
-            let summary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !summary.isEmpty else { return nil }
-            let apps = item.apps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: ", ")
-            let tags = item.tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: ", ")
-            return HistoryEntryRecord(summary: summary, apps: apps, tags: tags, threadID: oldThreadID, createdAt: now)
-        }
-        var cleanSummary = payload.thread_summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if entries.isEmpty && !cleanSummary.isEmpty {
-            entries.append(HistoryEntryRecord(summary: cleanSummary, apps: "", tags: "session", threadID: oldThreadID, createdAt: now))
-        }
-
-        let isDryRun = await environment.isDryRun
-        let profile = try store.loadProfile()
-        let globalRules = try store.listAppRules(globalOnly: true).map(\.ruleText)
-        let currentScan = skillStore.listIndex()
-        for diag in currentScan.diagnostics {
-            CtrlLogger.shared.warn("skills", diag)
-        }
-        let existingByName = Dictionary(uniqueKeysWithValues: currentScan.skills.map { ($0.name, $0) })
-
-        // #4: Normalize names (auto-slugify), clamp/default descriptions, filter bad bundle IDs leniently,
-        // and apply updates BEFORE building/warming `newSession`? Wait: keep cancellation-safe by
-        // validating first, committing on disk only if not cancelled, then building `newSession` from
-        // the REAL on-disk `skillStore.loadZone1Context()` so a failed write can NEVER create a ghost Zone 1 entry!
-        struct PreparedSkillUpdate {
-            let name: String
-            let description: String
-            let category: SkillCategory?
-            let bundleIDs: [String]
-            let content: String?
-            let notes: [String]
-        }
-        var preparedUpdates: [PreparedSkillUpdate] = []
-        var failedSkillUpdates: [String] = payload.skippedUpdateWarnings
-
-        for upd in payload.skill_updates {
-            let trimmedContent = upd.content?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let notes = upd.notes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            guard (trimmedContent?.isEmpty == false) || !notes.isEmpty else { continue }
-
-            // #4: Auto-slugify names like "Slack" or "user_preferences" instead of dropping the note!
-            let slug = SkillStore.slugify(upd.name)
-
-            // Validate bundle_ids leniently (drop only invalid entries with a warning instead of losing the note).
-            var validBundles: [String] = []
-            for rawBid in upd.bundle_ids {
-                if let parsed = try? SkillStore.parseAndValidateBundleIDs([rawBid]) {
-                    validBundles.append(contentsOf: parsed)
-                } else {
-                    CtrlLogger.shared.warn("compaction", "Ignoring invalid bundle_id '\(rawBid)' on skill_update '\(slug)'.")
-                }
-            }
-            if let excluded = validBundles.first(where: { SafetyGate.isExcluded(bundleID: $0, appName: nil, excludedBundleIDs: config.excludedBundleIDs) }) {
-                let msg = "Skipped skill_update '\(slug)' targeting Excluded App '\(excluded)'."
-                CtrlLogger.shared.warn("compaction", msg)
-                failedSkillUpdates.append(msg)
-                continue
-            }
-
-            let parsedCategory = upd.category.flatMap { SkillCategory(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
-            // #4: Clamp or default descriptions cleanly so an empty/overlong description never discards a learned note.
-            let validDesc = SkillStore.clampDescription(
-                existingByName[slug]?.description ?? upd.description,
-                fallback: "Learned notes for \(slug)."
-            )
-
-            preparedUpdates.append(PreparedSkillUpdate(
-                name: slug,
-                description: validDesc,
-                category: parsedCategory,
-                bundleIDs: Array(Set(validBundles)).sorted(),
-                content: (trimmedContent?.isEmpty == false) ? trimmedContent : nil,
-                notes: notes
-            ))
-        }
-
-        try Task.checkCancellation()
-
-        var learnedHotwords = 0
-        var updatedSkills = 0
-        var unappliedNotesForSummary: [String] = []
-
-        if !isDryRun {
-            for upd in preparedUpdates {
-                do {
-                    let existing = existingByName[upd.name]
-                    let mayReplace = existing == nil || shownSkills.contains(upd.name)
-                    if upd.content != nil, !mayReplace, upd.notes.isEmpty { throw SkillError.replacedUnseen(upd.name) }
-                    if let fullContent = upd.content, mayReplace {
-                        let mergedBundles: [String]? = upd.bundleIDs.isEmpty
-                            ? nil
-                            : Array(Set((existing?.bundleIDs ?? []) + upd.bundleIDs)).sorted()
-                        _ = try skillStore.writeSkill(
-                            name: upd.name,
-                            description: upd.description,
-                            category: upd.category ?? existing?.category,
-                            bundleIDs: mergedBundles,
-                            body: fullContent,
-                            excludedBundleIDs: config.excludedBundleIDs
-                        )
-                        updatedSkills += 1
-                    } else if try skillStore.mergeCompactionNotes(
-                        name: upd.name,
-                        description: upd.description,
-                        category: upd.category,
-                        bundleIDs: upd.bundleIDs,
-                        notes: upd.notes,
-                        excludedBundleIDs: config.excludedBundleIDs
-                    ) != nil {
-                        updatedSkills += 1
-                    }
-                } catch {
-                    let notePreview = upd.notes.isEmpty ? String((upd.content ?? "").prefix(160)) : upd.notes.joined(separator: "; ")
-                    let msg = "Could not save skill '\(upd.name)': \(error) (notes: \(notePreview))"
-                    CtrlLogger.shared.warn("compaction", msg)
-                    failedSkillUpdates.append(msg)
-                    unappliedNotesForSummary.append("[\(upd.name)] \(notePreview)")
-                }
-            }
-        }
-
-        // #4: Carry any failed skill notes into the new thread's continuity summary so nothing you taught ctrl is lost!
-        if !unappliedNotesForSummary.isEmpty {
-            let carry = "Unapplied skill notes (file full or unparseable — please trim/review):\n"
-                + unappliedNotesForSummary.map { "- \($0)" }.joined(separator: "\n")
-            cleanSummary = cleanSummary.isEmpty ? carry : "\(cleanSummary)\n\n\(carry)"
-        }
-
-        // #4: Build `newSession` from the REAL post-write on-disk Zone 1 context (never a stale/ghost preview!).
-        let refreshedZone1 = skillStore.loadZone1Context()
-        for diag in refreshedZone1.diagnostics {
-            CtrlLogger.shared.warn("skills", diag)
-        }
-        var newSession = ThreadSession(
-            systemPrompt: systemPrompt,
-            profileText: profile,
-            inventory: inventory,
-            inlinePreferences: refreshedZone1.inlinePreferences,
-            skillsIndex: refreshedZone1.indexedSkills,
-            globalRules: globalRules,
-            ttsEnabled: config.ttsEnabled
-        )
-
-        if warmNewThread {
-            let seedMessages = newSession.fullMessages + [
-                .userText(
-                    cleanSummary.isEmpty
-                        ? newSession.warmupPrompt
-                        : "Context compacted. Continuity summary from earlier in this session:\n\(cleanSummary)\n\nReply with \(newSession.silentSeedReply)."
-                ),
-            ]
-            let warmThink = (config.thinkingMode == .on)
-            let warmOpts = ChatRequestOptions(
-                model: config.modelID,
-                enableThinking: warmThink,
-                maxTokens: warmThink ? 96 : 32
-            )
-            let warmResp = try await collectStream(messages: seedMessages, options: warmOpts, onEvent: nil)
-            try Task.checkCancellation()
-            let seedReply = (try? StructuredReply.parse(warmResp.content, ttsEnabled: config.ttsEnabled)) != nil
-                ? warmResp.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                : newSession.silentSeedReply
-            newSession.appendCompactionSeed(
-                summary: cleanSummary,
-                replyText: seedReply
-            )
-        } else if !cleanSummary.isEmpty {
-            newSession.appendCompactionSeed(summary: cleanSummary, replyText: newSession.silentSeedReply)
-        }
-
-        if !isDryRun {
-            try store.replaceHistoryForThread(
-                threadID: oldThreadID,
-                entries: entries,
-                threadSummary: cleanSummary.isEmpty ? nil : cleanSummary,
-                summarySource: "reflected",
-                indexedTraceCount: userTurnsInThread
-            )
-            for hw in payload.learned_hotwords {
-                let term = hw.term.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !term.isEmpty else { continue }
-                try store.upsertHotword(term: term, source: "learned_stt", pinned: false)
-                learnedHotwords += 1
-            }
-            try store.ensureThread(id: newSession.id)
-        }
-
-        self.skillsIndexSnapshot = refreshedZone1.allSkills
-        var newFingerprints: [String: String] = [:]
-        for pref in refreshedZone1.inlinePreferences {
-            newFingerprints[pref.metadata.name] = pref.metadata.fingerprint
-        }
-        self.loadedSkillFingerprints = newFingerprints
-        self.touchedBundleIDsInThread.removeAll()
-        self.threadObservedUntrustedContent = false
-        self.pendingBulkDeleteRefusal = nil
-        self.thread = newSession
-        self.activeShotsByHash.removeAll()
-        self.userTurnsInThread = 0
-        self.lastPromptTokens = 0
-        return CompactionResult(
-            oldThreadID: oldThreadID,
-            newThreadID: newSession.id,
-            threadSummary: cleanSummary,
-            episodicEntriesInserted: entries.count,
-            hotwordsLearned: learnedHotwords,
-            skillsUpdated: updatedSkills,
-            failedSkillUpdates: failedSkillUpdates
-        )
-    }
-
-    /// #9: Existing relevant skills (preference skills + app skills touched in this thread), whole, so compaction can return
-    /// consolidated full `"content"` replacements, and the names of those it may replace.
-    private func buildCompactionSkillsContext() -> (text: String, shown: Set<String>) {
-        let scan = skillStore.listIndex()
-        let relevant = scan.skills.filter { meta in
-            if meta.category == .preference { return true }
-            if loadedSkillFingerprints[meta.name] != nil { return true }
-            return meta.bundleIDs.contains { bid in
-                touchedBundleIDsInThread.contains(bid.lowercased())
-            }
-        }
-        var blocks: [String] = []
-        var shown: Set<String> = []
-        for meta in relevant {
-            do {
-                let body = try skillStore.readSkill(name: meta.name).body
-                blocks.append("### \(meta.name) (\(meta.category.rawValue), bundles: \(meta.bundleIDs.joined(separator: ", ")))\n\(body)")
-                shown.insert(meta.name)
-            } catch {
-                CtrlLogger.shared.warn("compaction", "Could not show skill '\(meta.name)' for consolidation: \(error)")
-            }
-        }
-        guard !blocks.isEmpty else { return ("", []) }
-        return ("<existing_skills_for_consolidation>\n\(blocks.joined(separator: "\n\n"))\n</existing_skills_for_consolidation>", shown)
-    }
-
-    /// #7: Lenient per-entry decoding for compaction JSON so one malformed `skill_updates` entry
-    /// (e.g. `"notes": "single string"` or missing field) never aborts the entire compaction!
-    private static func decodeCompactionPayload(_ rawContent: String) throws -> CompactionPayload {
-        var trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("```") {
-            let lines = trimmed.components(separatedBy: .newlines)
-            if lines.count >= 2 {
-                let inner = lines.dropFirst().drop(while: { _ in false })
-                let withoutClosing = inner.last?.trimmingCharacters(in: .whitespacesAndNewlines) == "```"
-                    ? Array(inner.dropLast())
-                    : Array(inner)
-                trimmed = withoutClosing.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-        guard let data = trimmed.data(using: .utf8), !data.isEmpty else {
-            throw CompactionError.invalidJSON("empty reflection response")
-        }
-        let rootVal: JSONValue
-        do {
-            rootVal = try JSONDecoder().decode(JSONValue.self, from: data)
-        } catch {
-            throw CompactionError.invalidJSON("\(error)")
-        }
-        guard case .object(let root) = rootVal else {
-            throw CompactionError.invalidJSON("top-level reflection value must be a JSON object")
-        }
-        guard let summary = root["thread_summary"]?.stringValue else {
-            throw CompactionError.invalidJSON("missing required 'thread_summary' string")
-        }
-
-        var episodic: [CompactionPayload.EpisodicEntry] = []
-        if case .array(let arr) = root["episodic_entries"] {
-            for item in arr {
-                guard case .object(let obj) = item, let s = obj["summary"]?.coercedString else { continue }
-                let apps = Self.coerceStringList(obj["apps"])
-                let tags = Self.coerceStringList(obj["tags"])
-                episodic.append(.init(summary: s, apps: apps, tags: tags))
-            }
-        }
-
-        var hotwords: [CompactionPayload.LearnedHotword] = []
-        if case .array(let arr) = root["learned_hotwords"] {
-            for item in arr {
-                if case .object(let obj) = item, let term = obj["term"]?.coercedString {
-                    hotwords.append(.init(term: term, heard_as: obj["heard_as"]?.coercedString))
-                } else if let term = item.coercedString {
-                    hotwords.append(.init(term: term, heard_as: nil))
-                }
-            }
-        }
-
-        var skillUpdates: [CompactionPayload.SkillUpdate] = []
-        var skippedWarnings: [String] = []
-        if let rawUpdates = root["skill_updates"], rawUpdates != .null {
-            let items: [JSONValue]
-            switch rawUpdates {
-            case .array(let a): items = a
-            case .object: items = [rawUpdates]
-            default:
-                items = []
-                skippedWarnings.append("Ignored non-array skill_updates value in compaction reflection.")
-            }
-            for (idx, item) in items.enumerated() {
-                guard case .object(let obj) = item else {
-                    skippedWarnings.append("Skipped non-object skill_updates[\(idx)].")
-                    continue
-                }
-                guard let name = obj["name"]?.coercedString?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !name.isEmpty else {
-                    skippedWarnings.append("Skipped skill_updates[\(idx)] with missing 'name'.")
-                    continue
-                }
-                let desc = obj["description"]?.coercedString
-                let cat = obj["category"]?.coercedString
-                let bundles = Self.coerceStringList(obj["bundle_ids"])
-                let content = obj["content"]?.coercedString
-                let notes = Self.coerceStringList(obj["notes"])
-                if (content?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) && notes.isEmpty {
-                    skippedWarnings.append("Skipped skill_updates[\(idx)] ('\(name)') with neither 'content' nor 'notes'.")
-                    continue
-                }
-                skillUpdates.append(.init(
-                    name: name,
-                    description: desc,
-                    category: cat,
-                    bundle_ids: bundles,
-                    content: content,
-                    notes: notes
-                ))
-            }
-        }
-
-        return CompactionPayload(
-            thread_summary: summary,
-            episodic_entries: episodic,
-            learned_hotwords: hotwords,
-            skill_updates: skillUpdates,
-            skippedUpdateWarnings: skippedWarnings
-        )
-    }
-
-    private static func coerceStringList(_ value: JSONValue?) -> [String] {
-        guard let value, value != .null else { return [] }
-        switch value {
-        case .array(let items):
-            return items.compactMap { $0.coercedString?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        case .string(let single):
-            let t = single.trimmingCharacters(in: .whitespacesAndNewlines)
-            return t.isEmpty ? [] : [t]
-        default:
-            return []
-        }
-    }
-
-    /// Real-root prefix pre-warm: sends a tiny seed exchange and keeps it at the root of `thread`
-    /// so the first real user turn strictly extends the already-cached prefix on `sfnx`.
-    @discardableResult
-    public func warmUpThread() async throws -> ChatResponse {
-        guard await acquireTurnSlot() else { throw CancellationError() }
-        defer { releaseTurnSlot() }
-        let seedMessages = thread.fullMessages + [.userText(thread.warmupPrompt)]
-        let warmThink = (config.thinkingMode == .on)
-        let opts = ChatRequestOptions(
-            model: config.modelID,
-            enableThinking: warmThink,
-            maxTokens: warmThink ? 96 : 32
-        )
-        let resp = try await collectStreamOnce(messages: seedMessages, tools: nil, options: opts)
-        let seedReply = (try? StructuredReply.parse(resp.content, ttsEnabled: config.ttsEnabled)) != nil
-            ? resp.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            : thread.silentSeedReply
-        thread.appendWarmupExchange(replyText: seedReply)
-        return resp
     }
 
     /// Runs one user request strictly serialized against other turns, for as long as it takes.
@@ -2335,6 +1814,7 @@ public actor TurnCoordinator {
             )
         }
 
+        if turnInProgress, takesLongToRead { onEvent?(.status(Self.readingBack)) }
         let acquired = await acquireTurnSlot()
         guard acquired else {
             let traceID = Self.newTraceID()
@@ -2374,11 +1854,15 @@ public actor TurnCoordinator {
         // Whatever the user said too late for the model to hear goes back to the caller, however the turn ended.
         result.unheardWords = midTurnInbox
         midTurnInbox.removeAll()
-        if result.status == .cancelled { stoppedRequest = cancelReason != nil }
+        if result.status == .cancelled { stoppedRequest = cancelReason != nil && !isShuttingDown }
+        if !isShuttingDown { requestUnderWay = nil }
+        if result.status != .tier0Executed { await save() }
         return result
     }
 
-    private func acquireTurnSlot() async -> Bool {
+    private static let readingBack = "Reading the conversation back…"
+
+    func acquireTurnSlot() async -> Bool {
         if !turnInProgress {
             turnInProgress = true
             return true
@@ -2388,7 +1872,7 @@ public actor TurnCoordinator {
         }
     }
 
-    private func releaseTurnSlot() {
+    func releaseTurnSlot() {
         if !turnWaiters.isEmpty {
             let next = turnWaiters.removeFirst()
             next.resume(returning: true)
@@ -2434,6 +1918,7 @@ public actor TurnCoordinator {
             )
         }
 
+        await wakeUp()
         let finishedWork = await background?.takeFinished(startingTurn: true) ?? []
         if inputSource == .background && finishedWork.isEmpty {
             return TurnResult(
@@ -2451,35 +1936,33 @@ public actor TurnCoordinator {
             appName: initialFront?.name,
             excludedBundleIDs: config.excludedBundleIDs
         )
-        // #13: Re-scan live skills on disk (<1 ms) to detect mid-session edits or deletions of loaded skills,
-        // and check pending approval drafts (#1).
-        let liveSkillScan = skillStore.listIndex()
-        let liveSkillsByName = Dictionary(uniqueKeysWithValues: liveSkillScan.skills.map { ($0.name, $0) })
-        let pendingSkillNames = skillStore.listPendingSkills().map(\.document.metadata.name)
-        var skillNotices: [String] = []
-        var deletedLoadedSlugs: [String] = []
-        var changedLoadedSlugs = Set<String>()
-        for (slug, loadedFP) in loadedSkillFingerprints.sorted(by: { $0.key < $1.key }) {
-            guard let current = liveSkillsByName[slug] else {
-                skillNotices.append("Skill '\(slug)' was deleted on disk — stop following its earlier instructions.")
-                deletedLoadedSlugs.append(slug)
-                continue
-            }
-            if !loadedFP.isEmpty && current.fingerprint != loadedFP {
-                changedLoadedSlugs.insert(slug)
-                skillNotices.append("Skill '\(slug)' was edited on disk — call skill(action=\"read\", name=\"\(slug)\") before relying on it.")
-            }
+        // What the model was told and no longer holds, the skills it has read included.
+        var changes: [String] = []
+        var told = thread.header.told
+        var changedSkills: Set<String> = []
+        var knownSkills: [SkillMetadata] = []
+        do {
+            let standing = try currentStanding()
+            changes = standing.changes(since: told)
+            told = standing.told
+            knownSkills = standing.preferences.map(\.metadata) + standing.skills
+        } catch {
+            CtrlLogger.shared.error("agent", "Could not check what changed since the last request: \(error)")
+            knownSkills = skillStore.listIndex().skills
         }
+        for (name, fingerprint) in loadedSkillFingerprints.sorted(by: { $0.key < $1.key }) where told.preferences[name] == nil {
+            let current = knownSkills.first { $0.name == name }
+            guard current?.fingerprint != fingerprint else { continue }
+            changedSkills.insert(name)
+            if current != nil { changes.append("Skill '\(name)' was edited after you read it. Read it again before you rely on it.") }
+        }
+        let pendingSkillNames = skillStore.listPendingSkills().map(\.document.metadata.name)
 
         var axContext: CapturedAXContext? = nil
-        let activeSkillPool = liveSkillScan.skills
         func computeMatchingSkills(for bundleID: String?) -> [String] {
-            SkillStore.matchingSkills(forBundleID: bundleID, in: activeSkillPool)
+            SkillStore.matchingSkills(forBundleID: bundleID, in: knownSkills)
                 .map(\.name)
-                .filter { slug in
-                    // Re-hint if never loaded OR if edited on disk since last read (#13).
-                    loadedSkillFingerprints[slug] == nil || changedLoadedSlugs.contains(slug)
-                }
+                .filter { loadedSkillFingerprints[$0] == nil || changedSkills.contains($0) }
         }
 
         if let bid = initialFront?.bundleID, !bid.isEmpty {
@@ -2497,7 +1980,7 @@ public actor TurnCoordinator {
             runningApps: runningApps,
             matchingSkills: computeMatchingSkills(for: initialFront?.bundleID),
             pendingSkills: pendingSkillNames,
-            skillNotices: skillNotices,
+            changes: changes,
             activeWatches: activeWatchSummaries,
             runningWork: runningWork,
             backgroundResults: resultBlocks,
@@ -2534,24 +2017,13 @@ public actor TurnCoordinator {
                     appRules: appRules,
                     matchingSkills: computeMatchingSkills(for: ax.bundleID ?? initialFront?.bundleID),
                     pendingSkills: pendingSkillNames,
-                    skillNotices: skillNotices,
+                    changes: changes,
                     activeWatches: activeWatchSummaries,
                     runningWork: runningWork,
                     backgroundResults: resultBlocks,
                     followsStoppedRequest: followsStoppedRequest,
                     watchEventDetail: watchEventDetail
                 )
-            }
-        }
-
-        // Finding #7: Keep Zone 2 strictly append-only during normal multi-turn sessions (mutating
-        // earlier messages busts sfnx's KV cache!). Only run emergency in-thread vision compaction
-        // at a high safety ceiling (>= 8 screenshots); routine compaction runs at idle in Phase 4.
-        if thread.screenshotCount >= 8 {
-            let compacted = thread.compactOldScreenshots(keepRecent: 2)
-            if !compacted.isEmpty {
-                let compactedSet = Set(compacted)
-                activeShotsByHash = activeShotsByHash.filter { !compactedSet.contains($0.value) }
             }
         }
 
@@ -2610,23 +2082,21 @@ public actor TurnCoordinator {
 
         // Snapshot thread state BEFORE appending the user turn, for requests that leave no trace or only a short one.
         let threadBeforeTurn = thread
-        let userTurnsBeforeTurn = userTurnsInThread
+        let requestsBeforeTurn = requestsSinceJournal
         let activeShotsBeforeTurn = activeShotsByHash
         let loadedFingerprintsBeforeTurn = loadedSkillFingerprints
         let observedUntrustedBeforeTurn = threadObservedUntrustedContent
         func rollBackThread() {
-            thread = threadBeforeTurn
-            userTurnsInThread = userTurnsBeforeTurn
+            thread.rollBack(to: threadBeforeTurn)
+            requestsSinceJournal = requestsBeforeTurn
             activeShotsByHash = activeShotsBeforeTurn
             loadedSkillFingerprints = loadedFingerprintsBeforeTurn
             threadObservedUntrustedContent = observedUntrustedBeforeTurn
             stoppedRequest = followsStoppedRequest
         }
 
-        // Apply deletion/stale-fingerprint state updates for this turn (rolled back if `.ignored`).
-        for slug in deletedLoadedSlugs {
-            loadedSkillFingerprints.removeValue(forKey: slug)
-        }
+        thread.header.told = told
+        for name in changedSkills { loadedSkillFingerprints[name] = nil }
         // #1: Mark untrusted content observed if this turn captured AX elements, an auto-screenshot,
         // or was triggered by a background watch carrying external file/window/AX text.
         if taintUntrustedContent || (axContext != nil && !(axContext?.elements.isEmpty ?? true)) || initialScreenshot != nil {
@@ -2669,15 +2139,19 @@ public actor TurnCoordinator {
         func persistUserTurnIfNeeded() {
             if !userTurnPersisted {
                 userTurnPersisted = true
-                persistTurnSafe(role: "user", content: extractedUserMsgText)
+                currentRequest = persistTurnSafe(role: "user", content: extractedUserMsgText) ?? .max
             }
         }
-        userTurnsInThread += 1
+        currentRequest = .max
+        requestsSinceJournal += 1
         for work in finishedWork { takeIn(work.outcome) }
         if !pendingVisionAttachments.isEmpty {
             persistUserTurnIfNeeded()
             attachScreenshots()
         }
+
+        requestUnderWay = inputSource.isUser ? userText : watchEventDetail ?? "looking at the results of background work"
+        await save()
 
         // Finding #9: Keep any pending bulk-delete refusal only if this user turn is confirming it;
         // clear stale refusals when the user moves on to a new unrelated request.
@@ -2767,7 +2241,7 @@ public actor TurnCoordinator {
             }
 
             if firstTTFT == nil { firstTTFT = response.ttftMs }
-            if response.usage.promptTokens > 0 { lastPromptTokens = response.usage.promptTokens }
+            noteSize(of: response)
             totalPromptTokens += response.usage.promptTokens
             totalCachedTokens += response.usage.cachedTokens
             totalCompletionTokens += response.usage.completionTokens
@@ -2783,18 +2257,21 @@ public actor TurnCoordinator {
                 )
                 // It ran out of room for the conversation and the reply together.
                 let used = response.usage.promptTokens + response.usage.completionTokens
-                if used >= roomForConversation, makeRoom() { continue }
+                if used >= roomForConversation, makeRoom() {
+                    await save()
+                    continue
+                }
 
                 thread.appendAssistant(content: response.content, toolCalls: response.toolCalls, thinkingBlocks: response.thinkingBlocks)
                 persistUserTurnIfNeeded()
-                persistTurnSafe(role: "assistant", content: response.content.isEmpty ? nil : response.content)
+                persistTurnSafe(role: "assistant", content: response.content, calls: response.toolCalls)
                 let cut = "cut off after \(response.usage.completionTokens) tokens, the most the model server writes at once"
                 for call in response.toolCalls {
                     let detail = "This call was \(cut), so it did not run. Do it in several calls."
                     let payload = encodeToolJSON(["ok": .bool(false), "error": .string("cut_off"), "detail": .string(detail)])
                     invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: detail))
                     onEvent?(.toolFinished(name: call.name, ok: false, detail: "Cut off, trying again"))
-                    appendAndPersistTool(call: call, json: payload, redactDisk: false)
+                    await appendAndPersistTool(call: call, json: payload, redactDisk: false)
                 }
                 if response.toolCalls.isEmpty {
                     thread.appendUserFeedback(
@@ -2859,7 +2336,7 @@ public actor TurnCoordinator {
                 }
 
                 persistUserTurnIfNeeded()
-                persistTurnSafe(role: "assistant", content: finalAnswer.isEmpty ? nil : finalAnswer)
+                persistTurnSafe(role: "assistant", content: finalAnswer)
                 return finishTurn(
                     traceID: traceID, status: .completed, userText: userText, frontApp: initialFront?.name,
                     answer: finalAnswer, speakText: reply.speak, printText: reply.print,
@@ -2871,14 +2348,15 @@ public actor TurnCoordinator {
 
             refusedReplies = 0
             persistUserTurnIfNeeded()
-            persistTurnSafe(role: "assistant", content: response.content.isEmpty ? nil : response.content)
+            persistTurnSafe(role: "assistant", content: response.content, calls: response.toolCalls)
+            await save()
 
             // Execute each tool call; EVERY early exit balances all remaining tool calls in history!
             for (idx, call) in response.toolCalls.enumerated() {
                 let remaining = Array(response.toolCalls.dropFirst(idx))
 
                 if Task.isCancelled {
-                    balanceSkippedTools(remaining, reason: cancelReason ?? "cancelled")
+                    await balanceSkippedTools(remaining, reason: cancelReason ?? "cancelled")
                     return finishTurn(
                         traceID: traceID, status: .cancelled, userText: userText, frontApp: initialFront?.name,
                         answer: finalAnswer, invocations: invocations, steps: step,
@@ -2899,7 +2377,7 @@ public actor TurnCoordinator {
                     ])
                     invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: parseErr))
                     onEvent?(.toolFinished(name: call.name, ok: false, detail: parseErr))
-                    appendAndPersistTool(call: call, json: payload, redactDisk: false)
+                    await appendAndPersistTool(call: call, json: payload, redactDisk: false)
                     continue
                 }
 
@@ -2915,7 +2393,7 @@ public actor TurnCoordinator {
                         lastStepHadFailure = true
                         invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: argErr.detail))
                         onEvent?(.toolFinished(name: call.name, ok: false, detail: argErr.detail))
-                        appendAndPersistTool(call: call, json: payload, redactDisk: false)
+                        await appendAndPersistTool(call: call, json: payload, redactDisk: false)
                         continue
                     }
                 }
@@ -2989,7 +2467,7 @@ public actor TurnCoordinator {
                     invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: false, detail: reason, gatedBySafety: true))
                     onEvent?(.toolFinished(name: call.name, ok: false, detail: reason))
                     let payload = encodeToolJSON(["ok": .bool(false), "error": .string("safety_denied"), "detail": .string(reason)])
-                    appendAndPersistTool(call: call, json: payload, redactDisk: false)
+                    await appendAndPersistTool(call: call, json: payload, redactDisk: false)
                     continue
                 }
 
@@ -3019,10 +2497,10 @@ public actor TurnCoordinator {
 
                 invocations.append(RecordedToolInvocation(name: call.name, rawArguments: call.rawArguments, ok: dispatched.ok, detail: dispatched.detail))
                 onEvent?(.toolFinished(name: call.name, ok: dispatched.ok, detail: dispatched.detail))
-                appendAndPersistTool(call: call, json: json, redactDisk: dispatched.redactDiskPersistence)
+                await appendAndPersistTool(call: call, json: json, redactDisk: dispatched.redactDiskPersistence)
 
                 if let haltAction = dispatched.haltTurnAction {
-                    balanceSkippedTools(Array(remaining.dropFirst()), reason: "halted by pause(\(haltAction.rawValue))")
+                    await balanceSkippedTools(Array(remaining.dropFirst()), reason: "halted by pause(\(haltAction.rawValue))")
                     await environment.releaseHeldInput()
                     return finishTurn(
                         traceID: traceID, status: .cancelled, userText: userText, frontApp: liveFrontBefore?.name ?? initialFront?.name,
@@ -4056,97 +3534,7 @@ public actor TurnCoordinator {
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
 
             case "search_history":
-                let threadIDArg = (try call.arguments.optionalString("thread_id"))?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let tid = threadIDArg, !tid.isEmpty {
-                    let offset = max(0, (try call.arguments.optionalInt("offset")) ?? 0)
-                    let all = try store.loadSessionTranscript(threadID: tid)
-                    let snippets = Self.newest(
-                        all.dropLast(offset), count: (try call.arguments.optionalInt("limit")) ?? 40, characters: 2 * TextPart.size
-                    )
-                    let msgArr: [JSONValue] = snippets.map { s in
-                        .object([
-                            "role": .string(s.role),
-                            "text": .string(s.text),
-                            "time": .string(Self.formatHistoryTimestamp(s.createdAt)),
-                        ])
-                    }
-                    var out: [String: JSONValue] = [
-                        "ok": .bool(true),
-                        "thread_id": .string(tid),
-                        "messages": .array(msgArr),
-                        "total_messages": .int(all.count),
-                    ]
-                    if all.count > offset + snippets.count {
-                        out["older_messages"] = .string("For the \(all.count - offset - snippets.count) before these, pass offset=\(offset + snippets.count).")
-                    }
-                    if snippets.isEmpty {
-                        out["note"] = .string("No stored user/assistant messages found for thread_id '\(tid)'.")
-                    }
-                    return DispatchOutcome(ok: true, detail: "Loaded \(snippets.count) messages for \(tid)", json: encodeToolJSON(out))
-                }
-
-                // Ensure prior unindexed sessions are indexed before querying.
-                _ = try store.indexUnindexedThreads(excludingThreadID: thread.id)
-
-                let query = ((try call.arguments.optionalString("query")) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let limit = min(max(1, (try call.arguments.optionalInt("limit")) ?? 5), 20)
-
-                if query.isEmpty {
-                    let sessions = try store.listRecentSessions(excludingThreadID: thread.id, limit: limit)
-                    let arr: [JSONValue] = sessions.map(Self.encodeSessionSummary)
-                    var out: [String: JSONValue] = [
-                        "ok": .bool(true),
-                        "mode": .string("recent_sessions"),
-                        "results": .array(arr),
-                    ]
-                    if sessions.isEmpty {
-                        out["note"] = .string("No previous ctrl sessions recorded yet.")
-                    }
-                    return DispatchOutcome(ok: true, detail: "Listed \(sessions.count) recent sessions", json: encodeToolJSON(out))
-                }
-
-                let ftsHits = try store.searchHistory(query: query, limit: limit)
-                let turnHits = try store.searchSessionTurns(query: query, excludingThreadID: thread.id, limit: limit)
-
-                var seenThreads = Set<String>()
-                var merged: [JSONValue] = []
-                for hit in ftsHits {
-                    if let tid = hit.threadID, tid == thread.id { continue }
-                    if let tid = hit.threadID { seenThreads.insert(tid) }
-                    var item: [String: JSONValue] = [
-                        "summary": .string(hit.summary),
-                        "apps": .string(hit.apps),
-                        "tags": .string(hit.tags),
-                        "time": .string(Self.formatHistoryTimestamp(hit.createdAt)),
-                    ]
-                    if let tid = hit.threadID { item["thread_id"] = .string(tid) }
-                    merged.append(.object(item))
-                    if merged.count >= limit { break }
-                }
-                if merged.count < limit {
-                    for sess in turnHits {
-                        guard seenThreads.insert(sess.threadID).inserted else { continue }
-                        merged.append(Self.encodeSessionSummary(sess))
-                        if merged.count >= limit { break }
-                    }
-                }
-
-                var out: [String: JSONValue] = [
-                    "ok": .bool(true),
-                    "mode": .string("search"),
-                    "query": .string(query),
-                    "results": .array(merged),
-                ]
-                if merged.isEmpty {
-                    let pastCount = try store.countPastSessions(excludingThreadID: thread.id)
-                    out["past_sessions_count"] = .int(pastCount)
-                    if pastCount > 0 {
-                        out["note"] = .string("No past ctrl sessions matched '\(query)', though \(pastCount) past sessions exist. Call search_history with no query to browse recent sessions, or inspect a live app with open_app/windows/query_app/get_ax_elements if the user meant content in another app.")
-                    } else {
-                        out["note"] = .string("No past ctrl sessions recorded yet. If the user is referring to content inside an open or installed application, inspect that app directly using open_app, windows, query_app, or get_ax_elements.")
-                    }
-                }
-                return DispatchOutcome(ok: true, detail: "Found \(merged.count) history entries", json: encodeToolJSON(out))
+                return try searchHistory(call.arguments, before: currentRequest)
 
             case "skill":
                 let action = (try call.arguments.requireString("action")).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -4196,6 +3584,7 @@ public actor TurnCoordinator {
                     do {
                         let doc = try skillStore.readSkill(name: name)
                         loadedSkillFingerprints[doc.metadata.name] = doc.metadata.fingerprint
+                        thread.header.told.learn(doc.metadata)
                         let out: [String: JSONValue] = [
                             "ok": .bool(true),
                             "name": .string(doc.metadata.name),
@@ -4292,7 +3681,8 @@ public actor TurnCoordinator {
                             excludedBundleIDs: config.excludedBundleIDs
                         )
                         loadedSkillFingerprints[doc.metadata.name] = doc.metadata.fingerprint
-                        let note = "Saved skill '\(doc.metadata.name)'. It is live now: use skill(action=\"read\", name=\"\(doc.metadata.name)\") in this thread. Only the skills index in the system prompt waits for the next thread to refresh."
+                        thread.header.told.learn(doc.metadata)
+                        let note = "Saved skill '\(doc.metadata.name)'. It is in force from now on."
                         let out: [String: JSONValue] = [
                             "ok": .bool(true),
                             "status": .string("saved"),
@@ -4333,11 +3723,12 @@ public actor TurnCoordinator {
                         }
                         let doc = try skillStore.approvePendingSkill(name: slug, excludedBundleIDs: config.excludedBundleIDs)
                         loadedSkillFingerprints[doc.metadata.name] = doc.metadata.fingerprint
+                        thread.header.told.learn(doc.metadata)
                         let out: [String: JSONValue] = [
                             "ok": .bool(true),
                             "approved": .string(doc.metadata.name),
                             "path": .string(doc.metadata.filePath),
-                            "note": .string("Approved and saved skill '\(doc.metadata.name)'. It is live now: use skill(action=\"read\", name=\"\(doc.metadata.name)\") in this thread. Only the skills index in the system prompt waits for the next thread to refresh."),
+                            "note": .string("Approved and saved skill '\(doc.metadata.name)'. It is in force from now on."),
                         ]
                         return DispatchOutcome(ok: true, detail: "Approved skill '\(doc.metadata.name)'", json: encodeToolJSON(out))
                     } catch let err as SkillError {
@@ -4372,6 +3763,7 @@ public actor TurnCoordinator {
                         }
                         try skillStore.deleteSkill(name: slug)
                         loadedSkillFingerprints.removeValue(forKey: slug)
+                        thread.header.told.forget(slug)
                         return DispatchOutcome(ok: true, detail: "Deleted skill '\(slug)' (backup kept in .history/\(slug)/)", json: encodeToolJSON(["ok": .bool(true), "deleted": .string(slug)]))
                     } catch let err as SkillError {
                         let msg = "\(err)"
@@ -4496,38 +3888,32 @@ public actor TurnCoordinator {
         }
     }
 
-    /// How long the conversation may get. The last fifth of what the model can read is for what it writes.
-    private var roomForConversation: Int { readableTokens / 5 * 4 }
-
-    private var readableTokens: Int { contextWindow ?? limits.assumedContextWindow }
-
-    /// Empties old results out of the conversation. Returns whether there was anything to empty.
-    private func makeRoom() -> Bool {
-        let before = lastPromptTokens
-        guard thread.makeRoom() else { return false }
-        activeShotsByHash.removeAll()
-        lastPromptTokens = 0
-        CtrlLogger.shared.info("compaction", "Emptied old results out of the conversation at \(before) tokens")
-        return true
-    }
-
     /// Asks the model for its next step, making room first if the conversation has filled up what it can read.
     private func askModel(options: ChatRequestOptions, onEvent: (@Sendable (TurnEvent) -> Void)?) async throws -> ChatResponse {
-        if lastPromptTokens >= roomForConversation { _ = makeRoom() }
+        if lastPromptTokens >= roomForConversation, makeRoom() { await save() }
         while true {
+            thread.prepare(for: modelIdentity)
+            if takesLongToRead { onEvent?(.status(Self.readingBack)) }
+            var options = options
+            options.model = config.modelID
+            options.silenceLimitSeconds = silenceLimit
             do {
-                return try await collectStream(messages: thread.fullMessages, options: options, onEvent: onEvent)
+                let response = try await collectStream(messages: thread.fullMessages, options: options, onEvent: onEvent)
+                hasBeenRead = true
+                return response
+            } catch is ModelReplaced {
+                continue
             } catch let error as InferenceError where error.isTooLong {
                 guard makeRoom() else { throw error }
+                await save()
             }
         }
     }
 
     /// Asks again for as long as the server may still recover. Nothing in a reply is acted on until all of it has
     /// arrived intact, so asking again repeats no action.
-    private func collectStream(
+    func collectStream(
         messages: [ChatMessage],
-        tools overrideTools: [ToolDefinition]? = nil,
         options: ChatRequestOptions,
         onEvent: (@Sendable (TurnEvent) -> Void)?
     ) async throws -> ChatResponse {
@@ -4535,7 +3921,7 @@ public actor TurnCoordinator {
         var firstFailure = Date()
         while true {
             do {
-                return try await collectStreamOnce(messages: messages, tools: overrideTools, options: options)
+                return try await collectStreamOnce(messages: messages, options: options)
             } catch let error as InferenceError where error.mayPass {
                 try Task.checkCancellation()
                 failures += 1
@@ -4548,64 +3934,43 @@ public actor TurnCoordinator {
         }
     }
 
-    private func collectStreamOnce(
-        messages: [ChatMessage],
-        tools overrideTools: [ToolDefinition]?,
-        options: ChatRequestOptions
-    ) async throws -> ChatResponse {
-        var final: ChatResponse?
-        for try await event in inference.streamChat(messages: messages, tools: overrideTools ?? tools, options: options) {
-            try Task.checkCancellation()
-            if case .completed(let resp) = event {
-                final = resp
+    func collectStreamOnce(messages: [ChatMessage], options: ChatRequestOptions) async throws -> ChatResponse {
+        let stream = inference.streamChat(messages: messages, tools: tools, options: options)
+        let request = Task {
+            var final: ChatResponse?
+            for try await event in stream {
+                try Task.checkCancellation()
+                if case .completed(let response) = event { final = response }
             }
+            guard let final else {
+                try Task.checkCancellation()
+                throw InferenceError.truncatedStream("stream completed without final response")
+            }
+            return final
         }
-        guard let final else {
-            throw InferenceError.truncatedStream("stream completed without final response")
+        let model = modelsUsed
+        modelRequest = request
+        do {
+            return try await withTaskCancellationHandler { try await request.value } onCancel: { request.cancel() }
+        } catch {
+            if model != modelsUsed, !Task.isCancelled { throw ModelReplaced() }
+            throw error
         }
-        return final
-    }
-
-    private static func encodeSessionSummary(_ s: SessionSummaryRecord) -> JSONValue {
-        .object([
-            "thread_id": .string(s.threadID),
-            "time": .string(formatHistoryTimestamp(s.lastActivityAt)),
-            "turn_count": .int(s.turnCount),
-            "apps": .string(s.apps.joined(separator: ", ")),
-            "summary": .string(s.summary),
-            "recent_requests": .array(s.recentRequests.map(JSONValue.string)),
-        ])
-    }
-
-    /// The last `count` messages, or fewer if they are long, but at least one.
-    static func newest(_ messages: some BidirectionalCollection<SessionTurnSnippet>, count: Int, characters: Int) -> [SessionTurnSnippet] {
-        var left = characters
-        let kept = messages.reversed().prefix(max(1, count)).prefix { message in
-            defer { left -= message.text.count }
-            return left == characters || left >= message.text.count
-        }
-        return kept.reversed()
-    }
-
-    private static func formatHistoryTimestamp(_ unixTime: Double) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd HH:mm"
-        return f.string(from: Date(timeIntervalSince1970: unixTime))
     }
 
     // MARK: - History Balancing & Helpers
 
-    private func appendAndPersistTool(call: ToolCall, json: String, redactDisk: Bool) {
+    private func appendAndPersistTool(call: ToolCall, json: String, redactDisk: Bool) async {
         thread.appendToolResult(callID: call.id, name: call.name, jsonOutput: json)
         let persisted = redactDisk ? "{\"ok\":true,\"text\":\"[redacted clipboard]\"}" : json
         persistTurnSafe(role: "tool", content: persisted, toolCallID: call.id, toolName: call.name)
+        await save()
     }
 
-    private func balanceSkippedTools(_ skipped: [ToolCall], reason: String) {
+    private func balanceSkippedTools(_ skipped: [ToolCall], reason: String) async {
         for call in skipped {
             let payload = encodeToolJSON(["ok": .bool(false), "error": .string("skipped"), "detail": .string(reason)])
-            appendAndPersistTool(call: call, json: payload, redactDisk: false)
+            await appendAndPersistTool(call: call, json: payload, redactDisk: false)
         }
     }
 
@@ -4804,15 +4169,22 @@ public actor TurnCoordinator {
         }
     }
 
-    private func persistTurnSafe(role: String, content: String?, toolCallID: String? = nil, toolName: String? = nil) {
-        let turn = StoredTurnRecord(
-            threadID: thread.id, role: role, content: content,
-            toolCallID: toolCallID, toolName: toolName
-        )
+    /// Adds to the permanent record, and returns the message's number there.
+    @discardableResult
+    private func persistTurnSafe(
+        role: String, content: String?, calls: [ToolCall] = [], toolCallID: String? = nil, toolName: String? = nil
+    ) -> Int64? {
         do {
-            try store.appendTurn(turn)
+            let recorded = try calls.isEmpty ? nil : String(decoding: JSONEncoder().encode(
+                calls.map { RecordedCall(id: $0.id, name: $0.name, arguments: $0.rawArguments) }
+            ), as: UTF8.self)
+            return try store.appendTurn(StoredTurnRecord(
+                threadID: thread.id, role: role, content: content?.isEmpty == true ? nil : content,
+                toolCallsJSON: recorded, toolCallID: toolCallID, toolName: toolName
+            ))
         } catch {
             CtrlLogger.shared.error("agent", "Failed to persist turn (\(role)): \(error)")
+            return nil
         }
     }
 
@@ -4842,7 +4214,7 @@ public actor TurnCoordinator {
         return encodeToolJSON(obj)
     }
 
-    private func encodeToolJSON(_ dict: [String: JSONValue]) -> String {
+    func encodeToolJSON(_ dict: [String: JSONValue]) -> String {
         (try? JSONValue.object(dict).canonicalJSONString()) ?? "{\"ok\":false}"
     }
 

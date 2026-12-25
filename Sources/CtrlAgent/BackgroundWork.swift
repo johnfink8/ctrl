@@ -24,7 +24,7 @@ struct DispatchOutcome: Sendable {
 }
 
 /// Tool calls that took too long to wait for. They carry on here while the agent does something else, and it gets their
-/// results when they are done. Shared by every `TurnCoordinator` the host makes, so replacing one loses nothing.
+/// results when they are done.
 public actor BackgroundWork {
     /// More commands than this at once are refused.
     static let commandLimit = 8
@@ -82,7 +82,8 @@ public actor BackgroundWork {
     private var entries: [Entry] = []
     /// What the current turn was given, in case it has to be given again.
     private var handedOver: [Entry] = []
-    private var made = 0
+    /// The number of the last job.
+    private(set) var lastID = 0
 
     /// Fires whenever `jobs` may have changed.
     public nonisolated let changes: AsyncStream<Void>
@@ -99,6 +100,9 @@ public actor BackgroundWork {
     /// Everything running, and everything finished that the agent is to be woken for. Oldest first.
     public var jobs: [Job] { entries.filter { !($0.canWait && $0.outcome != nil) }.map(\.job) }
 
+    /// Everything whose result is not in the conversation yet.
+    var unreported: [Job] { entries.map(\.job) }
+
     public func isRunning(anyOf ids: [String]) -> Bool {
         entries.contains { ids.contains($0.id) && $0.outcome == nil }
     }
@@ -110,11 +114,14 @@ public actor BackgroundWork {
 
     var runningCommands: Int { entries.count { $0.outcome == nil && $0.call.name == "run_command" } }
 
+    /// Hands out only IDs after this one.
+    func continueIDs(after id: Int) { lastID = max(lastID, id) }
+
     // MARK: - Running and Handing Over
 
     func adopt(_ task: Task<DispatchOutcome, Never>, call: ToolCall, started: Date, output: CommandOutput? = nil) -> String {
-        made += 1
-        let id = "b\(made)"
+        lastID += 1
+        let id = "b\(lastID)"
         entries.append(Entry(id: id, call: call, started: started, task: task, output: output))
         CtrlLogger.shared.info("background", "\(id) \(call.name) moved to the background")
         changed.yield()

@@ -28,7 +28,8 @@ public final class AgentHost {
     let watchManager: WatchManager
     let background = BackgroundWork()
     let speech: SpeechQueue
-    var coordinator: TurnCoordinator?
+    /// Owns the conversation, so there is only ever one.
+    private(set) var coordinator: TurnCoordinator?
     private var deliver: ((HostMessage) -> Void)?
     /// What happened while no client was connected, oldest first.
     private var missed: [HostMessage] = []
@@ -54,7 +55,9 @@ public final class AgentHost {
     /// When a turn or speech last ended.
     var lastBusy = Date.distantPast
     var userIsTalking = false
-    var idleCompaction: Task<Void, Never>?
+    /// Tidies up the conversation once the user has been away for a while.
+    var tidying: Task<Void, Never>?
+    var toldAboutSaving = false
 
     // Watches (AgentHost+Watches.swift)
     var followUps: [WatchFollowUp] = [] {
@@ -75,13 +78,14 @@ public final class AgentHost {
     // Setup (AgentHost+Setup.swift)
     /// Why there is no agent, so a reachable server is not reported as ready to use.
     var agentInitError: String?
+    var isShuttingDown = false
     /// Identifies the latest server check. An older one still waiting for its server must not report its result.
     var serverCheck: UInt64 = 0
 
     // Memory (AgentHost+Memory.swift)
     var profileText = ""
     var migrationDiagnostics: [String] = []
-    var lastHistoryQuery = ""
+    var lastJournalQuery = ""
     var sentVocabulary: [String]?
 
     public init(settings: HostSettings, services: HostServices) {
@@ -109,7 +113,7 @@ public final class AgentHost {
         loadProfile()
         refreshSavedKeys()
         refreshPermissions()
-        rebuildCoordinator()
+        makeCoordinator()
 
         speech.send = { [weak self] in self?.send($0) }
         speech.onIdle = { [weak self] in
@@ -177,7 +181,7 @@ public final class AgentHost {
         case .haltTask(let reason): haltTask(reason: reason)
         case .capturingVoice(let talking):
             userIsTalking = talking
-            if talking { cancelIdleCompaction() }
+            if talking { cancelTidying() }
         case .resumeQueue: runWaitingIfReady()
         case .speechEnded(let id, let heard): speech.ended(through: id, heard: heard)
         case .testVoice: testVoice()
@@ -198,11 +202,6 @@ public final class AgentHost {
             send(.reply(id: id, .done(setKey(key, value: value))))
         case .connect(let url, let modelID, let newKey):
             send(.reply(id: id, .done(connect(to: url, modelID: modelID, newKey: newKey))))
-        case .newThread:
-            Task {
-                await startNewThread()
-                send(.reply(id: id, .done(true)))
-            }
         case .killSwitch:
             stopEverythingWaiting()
             Task {
@@ -246,23 +245,26 @@ public final class AgentHost {
     }
 
     public func shutdown() {
+        isShuttingDown = true
         stopEverythingWaiting()
-        // Leaves the saved watches in place, so they carry on after a restart.
-        Task { await watchManager.stopAllForShutdown() }
-        Task { await background.cancelAll() }
+        // The app may be gone right after this, so what has to be saved is saved here.
         if let store {
             do {
-                _ = try store.indexUnindexedThreads(excludingThreadID: nil)
+                try store.setConversationClosed(at: services.now())
             } catch {
-                CtrlLogger.shared.error("db", "Failed to index active session on shutdown: \(error)")
+                CtrlLogger.shared.error("db", "Could not note that ctrl is quitting: \(error)")
             }
         }
-        if let coordinator {
-            Task { await coordinator.cancelAllTurns(reason: "app quitting") }
+        // Leaves the saved watches in place, so they carry on after a restart.
+        Task { await watchManager.stopAllForShutdown() }
+        Task { [coordinator, background] in
+            await coordinator?.shutDown()
+            await background.cancelAll()
         }
     }
 
-    func rebuildCoordinator() {
+    /// Picks up the conversation where it was left.
+    func makeCoordinator() {
         guard let store else { return }
         do {
             coordinator = try TurnCoordinator(
@@ -276,8 +278,11 @@ public final class AgentHost {
                 background: background,
                 config: config,
                 systemPrompt: try services.systemPrompt(),
+                journalPrompt: try services.journalPrompt(),
                 inventory: services.inventory,
                 limits: AgentLimits(toolWaitSeconds: services.toolWaitSeconds),
+                build: services.build,
+                clock: services.now,
                 userIdleSeconds: { [presence = services.presence] in presence.idleSeconds }
             )
         } catch {

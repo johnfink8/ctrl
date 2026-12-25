@@ -159,7 +159,7 @@ struct SetupTests {
         #expect(lab.state.keyError == HostSettings.missingSpeechServer)
     }
 
-    @Test("Changing the server stops the running task and forgets the old server's models")
+    @Test("Changing the server forgets the old one's models, and the running task carries on with the new one")
     func changeServer() async throws {
         let lab = try HostLab()
         lab.model.models = .success([ModelInfo(id: "test-model")])
@@ -172,16 +172,19 @@ struct SetupTests {
         settings.serverBaseURL = URL(string: "http://localhost:1234/v1")!
         lab.send(.changeSettings(settings))
         #expect(lab.state.modelIDs.isEmpty)
-        await eventually("the turn to end") { !lab.state.isTurnRunning }
-        #expect(lab.outcomes == [.cancelled(.stopped)])
+        await eventually("the new model to be asked") { lab.model.requests.count == 3 }
+        #expect(lab.model.requests[2] == lab.model.requests[1])
         lab.model.held = false
         await eventually("the new server") { lab.state.connection == .ready }
+        #expect(lab.answered == ["first"])
         #expect(lab.saved.last == settings)
     }
 
-    @Test("Turning speech off silences ctrl and starts a new thread")
+    @Test("Turning speech off silences ctrl, and the conversation goes on")
     func turnSpeechOff() async throws {
         let lab = try HostLab { $0.ttsEnabled = true }
+        lab.type("hello")
+        await lab.settle()
         lab.playsSpeech = false
         lab.send(.testVoice)
         #expect(lab.host.speech.isActive)
@@ -189,8 +192,49 @@ struct SetupTests {
         settings.ttsEnabled = false
         lab.send(.changeSettings(settings))
         #expect(!lab.host.speech.isActive)
-        await eventually("the new thread") { lab.state.connectionText.contains("New thread") }
-        #expect(lab.received.contains(.clearStatus))
+        lab.model.reply(print: "Still here.")
+        lab.type("and now?")
+        await lab.settle()
+        #expect(lab.model.requests.last?.contains("Speech was turned off") == true)
+        #expect(lab.answers.last?.printText == "Still here.")
+    }
+
+    @Test("A core that is started again goes on with the conversation")
+    func startAgain() async throws {
+        let first = try HostLab()
+        first.type("remember the milk")
+        await first.settle()
+        first.host.shutdown()
+
+        let second = try HostLab(store: first.host.store)
+        second.model.models = .success([ModelInfo(id: "test-model")])
+        await second.host.start()
+        #expect(second.state.connection == .ready)
+        #expect(second.model.requests.last?.contains("You were off since") == true)
+        let thread = try #require(await second.host.coordinator?.thread)
+        #expect(thread.messages.contains { "\($0)".contains("remember the milk") })
+    }
+
+    @Test("Once the user has been away for a while, ctrl writes its journal and shows it")
+    func writesJournal() async throws {
+        let lab = try HostLab(tidyUpSeconds: 0.02)
+        lab.model.reply()
+        lab.model.journal("Fixed the Zyx build.")
+        lab.type("fix it")
+        await eventually("the journal") {
+            lab.received.contains { if case .memory(.journal(let entries)) = $0 { entries.map(\.text) == ["Fixed the Zyx build."] } else { false } }
+        }
+        #expect(lab.outcomes.count == 1 && lab.notices.isEmpty)
+    }
+
+    @Test("A core that can't read its conversation says so instead of starting over")
+    func unreadableConversation() async throws {
+        let store = try CtrlStore(path: ":memory:")
+        try store.saveConversation(state: "{}", from: 0, messages: [], at: Date())
+        let lab = try HostLab(store: store)
+        #expect(lab.state.connection == .error)
+        #expect(lab.host.coordinator == nil)
+        #expect(try store.loadConversation()?.state == "{}")
     }
 
     @Test("A client that connects is sent everything it shows")
@@ -210,7 +254,7 @@ struct SetupTests {
         #expect(lab.state.hasAccessibility && !lab.state.hasScreenRecording)
     }
 
-    @Test("Words and history a task adds are there for the client as soon as it ends")
+    @Test("Words and journal entries a task adds are there for the client as soon as it ends")
     func learnedDuringATask() async throws {
         let lab = try HostLab()
         let store = try #require(lab.host.store)
@@ -218,16 +262,12 @@ struct SetupTests {
         lab.type("first")
         await eventually("the model to be asked") { lab.model.requests.count == 1 }
         try store.upsertHotword(term: "Zyx", source: "learned_stt", pinned: false)
-        try store.ensureThread(id: "old")
-        try store.replaceHistoryForThread(
-            threadID: "old", entries: [HistoryEntryRecord(summary: "Fixed the Zyx build")], threadSummary: nil,
-            summarySource: "reflected", indexedTraceCount: 1
-        )
+        try store.addJournalEntry("Fixed the Zyx build", from: 1, to: 2)
         lab.model.held = false
         await lab.settle()
         #expect(lab.received.contains { if case .vocabulary(let words) = $0 { words.contains("Zyx") } else { false } })
         #expect(lab.received.contains {
-            if case .memory(.history(let found)) = $0 { found.contains { $0.summary.contains("Zyx") } } else { false }
+            if case .memory(.journal(let found)) = $0 { found.contains { $0.text.contains("Zyx") } } else { false }
         })
     }
 

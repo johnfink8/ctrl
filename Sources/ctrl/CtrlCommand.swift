@@ -183,15 +183,15 @@ struct CtrlCLI {
         - Inference endpoint: \(baseURL.absoluteString)
         - Model: \(modelID)
         """ : storedProfile
-        let sysMsg = ThreadSession(
+        let thread = ThreadSession(
             systemPrompt: systemPrompt,
             profileText: sessionProfile,
             ttsEnabled: config.ttsEnabled
-        ).systemMessage
+        )
         let opts = ChatRequestOptions(model: modelID, enableThinking: thinking, maxTokens: 64)
 
         print("\n=== Live Prefix KV-Cache Probe (model=\(modelID), enable_thinking=\(thinking)) ===")
-        let turn1Messages: [ChatMessage] = [sysMsg, .userText(ThreadSession.warmupPrompt(ttsEnabled: config.ttsEnabled))]
+        let turn1Messages: [ChatMessage] = [thread.systemMessage, .userText(thread.silenceRequest)]
         let r1 = try await client.chat(messages: turn1Messages, tools: probeTools, options: opts)
         printTurn("Turn 1 (cold root)", r1)
 
@@ -331,9 +331,16 @@ struct CtrlCLI {
         }
 
         let systemPrompt = try PromptLoader.load("system.md")
-        // Dry-run CLI invocations use an in-memory store unless --persist is passed,
-        // so ad-hoc smoke tests never pollute the live Ctrl.app traces/history database.
-        let store = try persist ? CtrlStore() : CtrlStore(path: ":memory:")
+        // The conversation in the database is ctrl's own, so this gets one for itself. Only its trace is kept, with
+        // --live or --persist.
+        let store = try CtrlStore(path: ":memory:")
+        let ctrlStore = persist ? try CtrlStore() : nil
+        if let ctrlStore {
+            try store.saveProfile(ctrlStore.loadProfile())
+            for rule in try ctrlStore.listAppRules() {
+                _ = try store.addAppRule(bundleID: rule.bundleID, ruleText: rule.ruleText)
+            }
+        }
         let client = makeInferenceClient(config: config, apiKey: auth.key)
         let env = LiveDesktopEnvironment(dryRun: dryRun)
         let skillStore = SkillStore()
@@ -379,6 +386,7 @@ struct CtrlCLI {
             }
         )
 
+        if let ctrlStore, let trace = try store.loadTrace(id: result.traceID) { try ctrlStore.recordTrace(trace) }
         if !result.speakText.isEmpty {
             print("[SPEAK] \(result.speakText)")
         }

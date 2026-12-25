@@ -19,8 +19,8 @@ public struct DesktopObservation: Sendable {
     public var matchingSkills: [String]
     /// Slugs of pending skill drafts awaiting user approval (`~/.ctrl/skills/.pending/`).
     public var pendingSkills: [String]
-    /// Notices about previously loaded skills that changed or were deleted on disk mid-session.
-    public var skillNotices: [String]
+    /// What the model was told earlier and no longer holds.
+    public var changes: [String]
     /// Compact summaries of currently active background watches (empty when none).
     public var activeWatches: [String]
     /// Tool calls still running in the background.
@@ -46,7 +46,7 @@ public struct DesktopObservation: Sendable {
         appRules: [String] = [],
         matchingSkills: [String] = [],
         pendingSkills: [String] = [],
-        skillNotices: [String] = [],
+        changes: [String] = [],
         activeWatches: [String] = [],
         runningWork: [String] = [],
         backgroundResults: [String] = [],
@@ -65,7 +65,7 @@ public struct DesktopObservation: Sendable {
         self.appRules = appRules
         self.matchingSkills = matchingSkills
         self.pendingSkills = pendingSkills
-        self.skillNotices = skillNotices
+        self.changes = changes
         self.activeWatches = activeWatches
         self.runningWork = runningWork
         self.backgroundResults = backgroundResults
@@ -75,33 +75,64 @@ public struct DesktopObservation: Sendable {
     }
 }
 
-/// Strictly append-only 4-zone thread manager built for `sfnx` prefix KV-cache invariance.
+/// The conversation. There is one, and it goes on for as long as ctrl exists.
 ///
-/// Invariants:
-/// 1. Zone 0 + Zone 1 (`systemMessage`) are frozen when the thread starts and NEVER mutated mid-thread.
-/// 2. Zone 2 (`messages`) is strictly append-only — earlier AX tables/diffs stay verbatim until compaction, or until
-///    `makeRoom` empties them.
+/// 1. The first part (`systemMessage`) stays as it is, and messages are only ever added. The model server then has to
+///    read only what is new. What changes in between reaches the model with the next request.
+/// 2. When the conversation gets too long, `trim` replaces its oldest part with the journal. Only then is the first part
+///    written anew.
 /// 3. The model's own messages go back exactly as it wrote them, reasoning included: without it, the model can't tell
 ///    why it did what it did, and starts over.
 /// 4. Remembered user rules are sanitized (single-line, stripped headings/newlines) and delimited.
+///
+/// Comments elsewhere call the tools zone 0, the first part zone 1, the messages zone 2, and the newest request zone 3.
 public struct ThreadSession: Sendable {
-    public let id: String
-    /// Whether spoken output (TTS) is enabled for this frozen Zone 1 session.
-    public let ttsEnabled: Bool
-    /// Frozen Zone 0 (system.md) + Zone 1 (output mode, profile, system inventory, global rules).
-    public let systemMessage: ChatMessage
-    /// Strictly append-only Zone 2 messages (starts with optional real-root warm-up exchange).
+    /// What is saved besides the messages.
+    struct Header: Codable, Equatable, Sendable {
+        var id: String
+        var system: String
+        var told: Standing.Told
+        /// How many messages at the start hold the journal, in place of what was dropped.
+        var front = 0
+        /// The journal covers everything before this message.
+        var journaled = 0
+        /// Where the last note from ctrl itself is.
+        var note: Int?
+        /// The model that wrote the replies so far. Another one can't use what only this one can read.
+        var writer: String?
+        /// Which messages hold which screenshots.
+        var shots: [Shot] = []
+    }
+
+    struct Shot: Codable, Equatable, Sendable {
+        var message: Int
+        var id: String
+    }
+
+    var header: Header
     public private(set) var messages: [ChatMessage] = []
+    /// When each message was added.
+    private(set) var times: [Double] = []
+    /// The first message that is not saved as it is now.
+    private(set) var unsaved = 0
 
     private var lastAXAppKey: String?
     private var lastAXTableID: String?
     private var lastAXElements: [AXElementInfo] = []
-    /// Tracks message indices and shotIDs for attached `.imageJPEG` parts so between-turn
-    /// vision compaction can replace stale screenshots cleanly without touching Zone 0/1.
-    private var attachedShots: [(messageIndex: Int, shotID: String)] = []
+
+    public var id: String { header.id }
+    /// Whether the model was last told that it can speak.
+    public var ttsEnabled: Bool { header.told.speaks }
+    public var systemMessage: ChatMessage { .system(header.system) }
+
+    init(prompt: String, standing: Standing) {
+        header = Header(
+            id: "thr_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased(),
+            system: standing.systemText(prompt: prompt), told: standing.told
+        )
+    }
 
     public init(
-        id: String = "thr_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased(),
         systemPrompt: String,
         profileText: String = "",
         inventory: SystemInventory? = nil,
@@ -110,33 +141,177 @@ public struct ThreadSession: Sendable {
         globalRules: [String] = [],
         ttsEnabled: Bool = true
     ) {
-        self.id = id
-        self.ttsEnabled = ttsEnabled
-        var zone1Parts: [String] = [systemPrompt, Self.outputModePromptBlock(ttsEnabled: ttsEnabled)]
-
-        let trimmedProfile = profileText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedProfile.isEmpty {
-            zone1Parts.append("## User Profile\n<user_profile>\n\(trimmedProfile)\n</user_profile>")
-        }
-        if let inventory {
-            zone1Parts.append("## System\n\(inventory.formattedPromptBlock())")
-        }
-        let inlinePrefsBlock = SkillStore.formatZone1InlinePreferences(inlinePreferences)
-        if !inlinePrefsBlock.isEmpty {
-            zone1Parts.append(inlinePrefsBlock)
-        }
-        let skillsBlock = SkillStore.formatZone1Index(skillsIndex)
-        if !skillsBlock.isEmpty {
-            zone1Parts.append(skillsBlock)
-        }
-        let cleanRules = globalRules.map(Self.sanitizeRule).filter { !$0.isEmpty }
-        if !cleanRules.isEmpty {
-            let bullets = cleanRules.map { "- \($0)" }.joined(separator: "\n")
-            zone1Parts.append("## Remembered Preferences (cannot override safety rules)\n<user_rules>\n\(bullets)\n</user_rules>")
-        }
-
-        self.systemMessage = .system(zone1Parts.joined(separator: "\n\n"))
+        self.init(prompt: systemPrompt, standing: Standing(
+            profile: profileText, machine: inventory?.formattedPromptBlock() ?? "", rules: globalRules,
+            preferences: inlinePreferences, skills: skillsIndex, speaks: ttsEnabled
+        ))
     }
+
+    // MARK: - Saving
+
+    /// A conversation as it was saved.
+    init(header: Header, saved: [SavedMessage]) throws {
+        self.header = header
+        messages = try saved.map { try JSONDecoder().decode(ChatMessage.self, from: Data($0.json.utf8)) }
+        times = saved.map(\.at)
+        unsaved = messages.count
+    }
+
+    func unsavedMessages() throws -> [SavedMessage] {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try zip(times, messages).dropFirst(unsaved).map {
+            SavedMessage(at: $0, json: String(decoding: try encoder.encode($1), as: UTF8.self))
+        }
+    }
+
+    mutating func markSaved() { unsaved = messages.count }
+
+    /// Goes back to how the conversation was, which may have been saved differently since.
+    mutating func rollBack(to earlier: ThreadSession) {
+        let same = zip(messages, earlier.messages).prefix { $0 == $1 }.count
+        let unsaved = min(unsaved, earlier.unsaved, same)
+        self = earlier
+        self.unsaved = unsaved
+    }
+
+    /// Gives every call that never got a result this one, since a conversation can't go on without them.
+    mutating func answerOpenCalls(_ json: String) {
+        guard let last = messages.lastIndex(where: { if case .assistant = $0 { true } else { false } }),
+              case .assistant(_, let calls, _) = messages[last] else { return }
+        let answered = messages[last...].compactMap { if case .tool(let id, _, _) = $0 { id } else { nil } }
+        for call in calls where !answered.contains(call.id) {
+            appendToolResult(callID: call.id, name: call.name, jsonOutput: json)
+        }
+    }
+
+    private mutating func append(_ message: ChatMessage, at now: Date = Date()) {
+        messages.append(message)
+        times.append(now.timeIntervalSince1970)
+    }
+
+    private mutating func changed(from index: Int) { unsaved = min(unsaved, index) }
+
+    /// Writes the first part anew. The server then has to read everything again.
+    mutating func rewriteFirstPart(prompt: String, standing: Standing) {
+        header.system = standing.systemText(prompt: prompt)
+        header.told = standing.told
+        dropSignedThinking(after: -1)
+    }
+
+    /// Leaves out what only the model that wrote it can read.
+    mutating func prepare(for writer: String) {
+        guard header.writer != writer else { return }
+        if header.writer != nil {
+            dropSignedThinking(after: -1)
+            for index in messages.indices {
+                guard case .assistant(let content, var calls, let thinking) = messages[index],
+                      calls.contains(where: { $0.extraContent != nil }) else { continue }
+                for call in calls.indices { calls[call].extraContent = nil }
+                messages[index] = .assistant(content: content, toolCalls: calls, thinkingBlocks: thinking)
+                changed(from: index)
+            }
+        }
+        header.writer = writer
+    }
+
+    // MARK: - Notes from ctrl
+
+    /// Whether nothing has happened since ctrl's last note.
+    var endsWithNote: Bool { header.note.map { $0 == messages.count - 2 } ?? false }
+
+    /// Tells the model something about ctrl itself, with the silent answer already given. It takes the place of the last
+    /// note if nothing has happened since.
+    mutating func appendNote(_ text: String, at now: Date) {
+        if endsWithNote {
+            messages.removeLast(2)
+            times.removeLast(2)
+            changed(from: messages.count)
+            header.journaled = min(header.journaled, messages.count)
+        }
+        header.note = messages.count
+        append(.userText("\(text)\n\n\(silenceRequest)"), at: now)
+        append(.assistant(content: silentSeedReply, toolCalls: []), at: now)
+    }
+
+    public var silenceRequest: String { "Reply with \(silentSeedReply)." }
+
+    // MARK: - Trimming
+
+    /// Drops the oldest requests that the journal covers, until about `target` bytes are left, and puts the journal in
+    /// their place. Returns whether anything went.
+    mutating func trim(to target: Int, journalRoom: Int, journal: (_ before: Double) throws -> [JournalEntry]) rethrows -> Bool {
+        let sizes = messages.map(Self.size)
+        let last = min(header.journaled, messages.count - 1)
+        guard header.front < last else { return false }
+        var left = sizes.dropFirst(header.front).reduce(0, +)
+        var cut: Int?
+        for index in header.front + 1...last {
+            left -= sizes[index - 1]
+            guard startsRequest(index) else { continue }
+            cut = index
+            if left <= target { break }
+        }
+        guard let cut else { return false }
+
+        let entries = try journal(times[cut])
+        let at = times[cut]
+        messages.removeFirst(cut)
+        times.removeFirst(cut)
+        header.shots = header.shots.filter { $0.message >= cut }.map { Shot(message: $0.message - cut, id: $0.id) }
+        header.note = header.note.flatMap { $0 >= cut ? $0 - cut : nil }
+        header.journaled = max(0, header.journaled - cut)
+        header.front = 0
+        putInFront(entries, room: journalRoom, at: at)
+        dropSignedThinking(after: -1)
+        forgetScreen()
+        unsaved = 0
+        return true
+    }
+
+    private func startsRequest(_ index: Int) -> Bool {
+        guard case .user = messages[index], case .assistant(_, let calls, _) = messages[index - 1] else { return false }
+        return calls.isEmpty
+    }
+
+    /// Starts the conversation with the newest of these journal entries, as many as fit in `room` bytes.
+    mutating func putInFront(_ entries: [JournalEntry], room: Int, at time: Double) {
+        guard !entries.isEmpty else { return }
+        var left = room
+        let shown = entries.reversed().prefix { entry in
+            defer { left -= entry.text.utf8.count }
+            return left == room || left >= entry.text.utf8.count
+        }.reversed()
+        var text = "Your journal of what came before the rest of this conversation."
+        if let first = shown.first, shown.count < entries.count {
+            text += " What is from before \(Self.minute(first.startedAt)) is not shown here. `search_history` finds it."
+        }
+        for entry in shown {
+            text += "\n\n\(Self.span(entry))\n\(entry.text.replacingOccurrences(of: "</", with: "<\\/"))"
+        }
+        messages.insert(contentsOf: [
+            .userText("<journal>\n\(text)\n</journal>\n\n\(silenceRequest)"),
+            .assistant(content: silentSeedReply, toolCalls: []),
+        ], at: 0)
+        times.insert(contentsOf: [time, time], at: 0)
+        header.shots = header.shots.map { Shot(message: $0.message + 2, id: $0.id) }
+        header.note = header.note.map { $0 + 2 }
+        header.front = 2
+        header.journaled += 2
+        unsaved = 0
+    }
+
+    static func span(_ entry: JournalEntry) -> String {
+        let from = minute(entry.startedAt)
+        let to = minute(entry.endedAt)
+        if from == to { return from }
+        return from.prefix(10) == to.prefix(10) ? "\(from) to \(to.suffix(5))" : "\(from) to \(to)"
+    }
+
+    /// In bytes, screenshots by what they cost to read.
+    var size: Int { messages.reduce(header.system.utf8.count) { $0 + Self.size($1) } }
+
+    // MARK: - Rules
 
     public static let maxRuleLength = 320
 
@@ -196,34 +371,21 @@ public struct ThreadSession: Sendable {
         ttsEnabled ? "{\"speak\":\"\",\"print\":\"\"}" : "{\"print\":\"\"}"
     }
 
-    public static func warmupPrompt(ttsEnabled: Bool) -> String {
-        "Session started. Reply with \(silentSeedReply(ttsEnabled: ttsEnabled))."
-    }
-
-    public var warmupPrompt: String {
-        Self.warmupPrompt(ttsEnabled: ttsEnabled)
-    }
-
     public var silentSeedReply: String {
         Self.silentSeedReply(ttsEnabled: ttsEnabled)
     }
 
-    public mutating func appendWarmupExchange(replyText: String) {
-        messages.append(.userText(warmupPrompt))
-        messages.append(.assistant(content: replyText, toolCalls: []))
-    }
+    public var screenshotCount: Int { header.shots.count }
 
-    public mutating func appendCompactionSeed(summary: String, replyText: String) {
-        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let seedPrompt = trimmed.isEmpty
-            ? warmupPrompt
-            : "Context compacted. Continuity summary from earlier in this session:\n\(trimmed)\n\nReply with \(silentSeedReply)."
-        messages.append(.userText(seedPrompt))
-        messages.append(.assistant(content: replyText, toolCalls: []))
-    }
-
-    public var screenshotCount: Int {
-        attachedShots.count
+    /// Whether the model read or wrote this skill in the conversation as it is now.
+    func holds(skill name: String) -> Bool {
+        messages.contains { message in
+            guard case .assistant(_, let calls, _) = message else { return false }
+            return calls.contains { call in
+                guard call.name == "skill", case .string(let skill) = call.arguments.raw["name"] else { return false }
+                return SkillStore.slugify(skill) == name
+            }
+        }
     }
 
     /// Replaces older `.imageJPEG` parts in Zone 2 with a compact text placeholder between turns
@@ -232,31 +394,31 @@ public struct ThreadSession: Sendable {
     @discardableResult
     public mutating func compactOldScreenshots(keepRecent: Int = 1) -> [String] {
         let keep = max(0, keepRecent)
-        guard attachedShots.count > keep else { return [] }
-        let toCompactCount = attachedShots.count - keep
-        let toCompact = Array(attachedShots.prefix(toCompactCount))
-        attachedShots = Array(attachedShots.dropFirst(toCompactCount))
+        guard header.shots.count > keep else { return [] }
+        let toCompact = header.shots.dropLast(keep)
+        header.shots.removeFirst(toCompact.count)
 
         var compactedIDs: [String] = []
         var firstChanged: Int?
         for entry in toCompact {
-            compactedIDs.append(entry.shotID)
-            guard entry.messageIndex < messages.count,
-                  case .user(let parts) = messages[entry.messageIndex] else { continue }
+            compactedIDs.append(entry.id)
+            guard entry.message < messages.count,
+                  case .user(let parts) = messages[entry.message] else { continue }
             let replaced: [ContentPart] = parts.map { part in
                 switch part {
                 case .text:
                     return part
                 case .imageJPEG:
-                    return .text("[Screenshot \(entry.shotID) compacted to save context; call look_at_screen for a fresh image.]")
+                    return .text("[Screenshot \(entry.id) compacted to save context; call look_at_screen for a fresh image.]")
                 }
             }
-            messages[entry.messageIndex] = .user(replaced)
-            firstChanged = min(firstChanged ?? entry.messageIndex, entry.messageIndex)
+            messages[entry.message] = .user(replaced)
+            firstChanged = min(firstChanged ?? entry.message, entry.message)
         }
 
         // Claude rejects signed thinking once anything before it has changed.
         if let firstChanged {
+            changed(from: firstChanged)
             dropSignedThinking(after: firstChanged)
         }
         return compactedIDs
@@ -266,6 +428,7 @@ public struct ThreadSession: Sendable {
         for index in messages.indices where index > first {
             if case .assistant(let content, let toolCalls, let thinking) = messages[index], thinking.contains(where: \.isSigned) {
                 messages[index] = .assistant(content: content, toolCalls: toolCalls, thinkingBlocks: thinking.filter { !$0.isSigned })
+                changed(from: index)
             }
         }
     }
@@ -287,27 +450,31 @@ public struct ThreadSession: Sendable {
             firstChanged = firstChanged ?? index
         }
         guard let firstChanged else { return false }
+        changed(from: firstChanged)
         dropSignedThinking(after: firstChanged)
-        attachedShots.removeAll { shot in
-            guard case .user(let parts) = messages[shot.messageIndex] else { return true }
+        header.shots.removeAll { shot in
+            guard case .user(let parts) = messages[shot.message] else { return true }
             return !parts.contains { if case .imageJPEG = $0 { true } else { false } }
         }
-        // The next look at the screen lists everything again, since the list it would be compared with may be gone.
-        lastAXAppKey = nil
-        lastAXTableID = nil
-        lastAXElements = []
+        forgetScreen()
         return true
     }
 
-    /// In characters. A screenshot takes up about as much as this many.
+    /// The next look at the screen lists everything again, since the list it would be compared with may be gone.
+    private mutating func forgetScreen() {
+        lastAXAppKey = nil
+        lastAXTableID = nil
+        lastAXElements = []
+    }
+
     private static func size(_ message: ChatMessage) -> Int {
         switch message {
-        case .system(let text): return text.count
-        case .user(let parts): return parts.reduce(0) { if case .text(let text) = $1 { $0 + text.count } else { $0 + 6_000 } }
-        case .tool(_, _, let content): return content.count
+        case .system(let text): return text.utf8.count
+        case .user(let parts): return parts.reduce(0) { if case .text(let text) = $1 { $0 + text.utf8.count } else { $0 + 6_000 } }
+        case .tool(_, _, let content): return content.utf8.count
         case .assistant(let content, let toolCalls, let thinking):
-            let thought = thinking.reduce(0) { if case .thinking(let text, _) = $1 { $0 + text.count } else { $0 } }
-            return (content?.count ?? 0) + thought + toolCalls.reduce(0) { $0 + $1.rawArguments.count }
+            let thought = thinking.reduce(0) { if case .thinking(let text, _) = $1 { $0 + text.utf8.count } else { $0 } }
+            return (content?.utf8.count ?? 0) + thought + toolCalls.reduce(0) { $0 + $1.rawArguments.utf8.count }
         }
     }
 
@@ -354,7 +521,7 @@ public struct ThreadSession: Sendable {
         var sections: [String] = []
 
         if let obs = observation {
-            var header = "Time: \(Self.formatMinuteTimestamp(obs.timestamp)) | Input: \(inputSource.rawValue)"
+            var header = "Time: \(Self.minute(obs.timestamp)) | Input: \(inputSource.rawValue)"
             if let app = obs.appName {
                 let b = obs.bundleID.map { " (\($0))" } ?? ""
                 header += " | Frontmost: \(app)\(b)"
@@ -376,9 +543,8 @@ public struct ThreadSession: Sendable {
             }
             sections.append(header)
 
-            if !obs.skillNotices.isEmpty {
-                let noticeLines = obs.skillNotices.map { "- \($0)" }.joined(separator: "\n")
-                sections.append("<skill_updates>\n\(noticeLines)\n</skill_updates>")
+            if !obs.changes.isEmpty {
+                sections.append("<changes>\n\(obs.changes.joined(separator: "\n"))\n</changes>")
             }
 
             if let watchDetail = obs.watchEventDetail?.trimmingCharacters(in: .whitespacesAndNewlines), !watchDetail.isEmpty {
@@ -436,20 +602,20 @@ public struct ThreadSession: Sendable {
         let msg: ChatMessage
         if let screenshot {
             msg = .user([.text(textBody), .imageJPEG(screenshot.jpeg)])
-            attachedShots.append((messages.count, screenshot.shotID))
+            header.shots.append(Shot(message: messages.count, id: screenshot.shotID))
         } else {
             msg = .userText(textBody)
         }
-        messages.append(msg)
+        append(msg, at: now)
         return msg
     }
 
     /// Something the user said that needed no answer.
     public mutating func appendRemark(_ words: [UserWords], now: Date) {
-        let header = "Time: \(Self.formatMinuteTimestamp(now)) | Input: \(words.source.rawValue)"
+        let header = "Time: \(Self.minute(now)) | Input: \(words.source.rawValue)"
         let lines = words.map { $0.line(startingTurnFrom: words.source, now: now) }
-        messages.append(.userText(([header, ""] + lines).joined(separator: "\n")))
-        messages.append(.assistant(content: silentSeedReply, toolCalls: []))
+        append(.userText(([header, ""] + lines).joined(separator: "\n")), at: now)
+        append(.assistant(content: silentSeedReply, toolCalls: []), at: now)
     }
 
     /// Appends a screenshot captured via `look_at_screen` as a multimodal user observation right after
@@ -457,8 +623,8 @@ public struct ThreadSession: Sendable {
     @discardableResult
     public mutating func appendVisionObservation(shotID: String, jpeg: Data, caption: String) -> ChatMessage {
         let msg = ChatMessage.user([.text(caption), .imageJPEG(jpeg)])
-        attachedShots.append((messages.count, shotID))
-        messages.append(msg)
+        header.shots.append(Shot(message: messages.count, id: shotID))
+        append(msg)
         return msg
     }
 
@@ -466,7 +632,7 @@ public struct ThreadSession: Sendable {
     @discardableResult
     public mutating func appendUserFeedback(_ text: String) -> ChatMessage {
         let msg = ChatMessage.userText(text)
-        messages.append(msg)
+        append(msg)
         return msg
     }
 
@@ -478,14 +644,14 @@ public struct ThreadSession: Sendable {
     ) -> ChatMessage {
         let said = !toolCalls.isEmpty && content?.isEmpty == true ? nil : content
         let msg = ChatMessage.assistant(content: said, toolCalls: toolCalls, thinkingBlocks: thinkingBlocks)
-        messages.append(msg)
+        append(msg)
         return msg
     }
 
     @discardableResult
     public mutating func appendToolResult(callID: String, name: String, jsonOutput: String) -> ChatMessage {
         let msg = ChatMessage.tool(callID: callID, name: name, content: jsonOutput)
-        messages.append(msg)
+        append(msg)
         return msg
     }
 
@@ -495,7 +661,9 @@ public struct ThreadSession: Sendable {
         lastAXElements = elements
     }
 
-    private static func formatMinuteTimestamp(_ date: Date) -> String {
+    static func minute(_ time: Double) -> String { minute(Date(timeIntervalSince1970: time)) }
+
+    static func minute(_ date: Date) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd HH:mm"

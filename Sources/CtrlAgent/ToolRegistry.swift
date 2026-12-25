@@ -503,7 +503,7 @@ public enum ToolRegistry {
                     ],
                     "description": [
                         "type": "string",
-                        "description": "For action=\"write\": concise 1-line summary shown in the Zone 1 index (max 160 chars).",
+                        "description": "For action=\"write\": concise 1-line summary shown in the skills index (max 160 chars).",
                     ],
                     "category": [
                         "type": "string",
@@ -544,25 +544,29 @@ public enum ToolRegistry {
         ),
         ToolDefinition(
             name: "search_history",
-            description: "Search or browse ctrl's own past sessions and summaries in local SQLite history. Omit `query` (or pass `\"\"`) to list the most recent past sessions; pass `query` for keyword search across summaries and past turns; pass `thread_id` to read the user/assistant messages from a specific past session. Use ONLY to recall prior ctrl tasks/conversations — NEVER to find content inside live apps like chat clients, browsers, Mail, or Finder (use open_app/windows/query_app/get_ax_elements for those).",
+            description: "Look up what you and the user said and did, however long ago: your journal and the full record of every request, tool call and reply. Search by words, by time (`from`, `to`), or both; without words you get the journal of that time. To see what happened around a result, pass its `id` as `read`. This knows nothing about what is in apps, mail or web pages.",
             parameters: [
                 "type": "object",
                 "properties": [
                     "query": [
                         "type": "string",
-                        "description": "Optional keywords to search past ctrl sessions. Omit or pass empty string to list the most recent past sessions.",
+                        "description": "Words to look for. Other forms of a word match too. Results with all the words come first.",
                     ],
-                    "thread_id": [
+                    "from": [
                         "type": "string",
-                        "description": "Optional thread_id from a prior search_history result to read the user/assistant messages from that session.",
+                        "description": "Only from this time on: `2026-12-24` or `2026-12-24 15:00`.",
+                    ],
+                    "to": [
+                        "type": "string",
+                        "description": "Only up to this time. A date without a time includes that whole day.",
+                    ],
+                    "read": [
+                        "type": "string",
+                        "description": "The `id` of a result, such as `j12` or `m480`: reads the record from there on. The other parameters are ignored.",
                     ],
                     "limit": [
                         "type": "integer",
-                        "description": "How many sessions (default 5, max 20) or messages of a session (default 40, the newest) to return.",
-                    ],
-                    "offset": [
-                        "type": "integer",
-                        "description": "With thread_id: skip this many of the newest messages, to read older ones.",
+                        "description": "How many results (default 8, max 50).",
                     ],
                 ],
                 "required": [],

@@ -155,11 +155,13 @@ struct BackgroundTests {
         #expect(busy.flashes.allSatisfy { !$0.contains("Still running") }, "\(busy.flashes)")
     }
 
-    @Test("Work goes on when the agent is replaced, and the new one gets the result")
-    func newAgent() async throws {
+    @Test("Work goes on when the model server is replaced, and the new model gets the result")
+    func newServer() async throws {
         let lab = try await labWithRunningTests()
-        lab.host.rebuildCoordinator()
+        var settings = lab.host.config
+        settings.serverBaseURL = URL(string: "http://localhost:1234/v1")!
+        lab.send(.changeSettings(settings))
         await lab.desktop.holdCommands(false)
-        await eventually("the new agent to be asked") { lab.model.requests.last?.contains("<background_result") == true }
+        await eventually("the new model to be asked") { lab.model.requests.last?.contains("<background_result") == true }
     }
 }

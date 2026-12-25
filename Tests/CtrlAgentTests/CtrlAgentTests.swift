@@ -88,6 +88,12 @@ final class FullConversationBackend: InferenceBackend {
     }
 }
 
+/// The desktops made up for a single test hand out no IDs of their own.
+extension DesktopEnvironment {
+    var lastIDs: DesktopIDs { DesktopIDs() }
+    func continueIDs(after ids: DesktopIDs) {}
+}
+
 private func text(_ message: ChatMessage) -> String {
     switch message {
     case .system(let text), .tool(_, _, let text): text
@@ -100,8 +106,8 @@ private func text(_ message: ChatMessage) -> String {
 struct CtrlAgentTests {
     // MARK: - SQLite Store, Schema Version & Concurrent Open
 
-    @Test("CtrlStore persists profile, rules, hotwords, FTS5 history, traces, and schema user_version")
-    func sqlitePersistenceAndFTS5() throws {
+    @Test("CtrlStore persists profile, rules, hotwords, traces, and schema user_version")
+    func sqlitePersistence() throws {
         let store = try CtrlStore(path: ":memory:")
         #expect(try store.readUserVersion() == CtrlStore.currentSchemaVersion)
 
@@ -120,15 +126,6 @@ struct CtrlAgentTests {
         try store.upsertHotword(term: "sfnx", source: "user", pinned: true)
         let ranked = try store.rankedHotwords(limit: 10)
         #expect(ranked.map(\.term) == ["sfnx", "Qwen4", "Ghostty"])
-
-        try store.insertHistory(HistoryEntryRecord(
-            summary: "Fixed FlashAttention KV cache stall on GPU 2 in sfnx",
-            apps: "Ghostty,Safari",
-            tags: "gpu,sfnx"
-        ))
-        let hits = try store.searchHistory(query: "FlashAttention GPU-2?")
-        #expect(hits.count == 1)
-        #expect(hits[0].summary.contains("sfnx"))
 
         let tr = TraceRecord(threadID: "thr_1", userText: "open ghostty", promptTokens: 300, cachedTokens: 280, ttftMs: 210, totalMs: 310, toolCallsCount: 1, status: "completed")
         try store.recordTrace(tr)
@@ -735,252 +732,6 @@ struct CtrlAgentTests {
         #expect(await coord.thread.screenshotCount == 1)
     }
 
-    // MARK: - Phase 4: Session History Indexing, Search, Transcript Recall & Compaction
-
-    @Test("CtrlStore migrates v1 database cleanly to v2 preserving history_fts and backfilling thread timestamps")
-    func v1ToV2SchemaMigration() throws {
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-mig-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        let dbPath = tmpDir.appendingPathComponent("ctrl.sqlite").path
-
-        var rawDB: OpaquePointer?
-        #expect(sqlite3_open(dbPath, &rawDB) == SQLITE_OK)
-        let v1SQL = """
-        CREATE TABLE profile (id INTEGER PRIMARY KEY CHECK (id = 1), text TEXT NOT NULL, updated_at REAL NOT NULL);
-        CREATE TABLE app_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, bundle_id TEXT, rule_text TEXT NOT NULL, created_at REAL NOT NULL);
-        CREATE TABLE threads (id TEXT PRIMARY KEY, created_at REAL NOT NULL, updated_at REAL NOT NULL, summary TEXT);
-        CREATE TABLE turns (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, tool_calls_json TEXT, tool_call_id TEXT, tool_name TEXT, created_at REAL NOT NULL);
-        CREATE TABLE hotwords (term TEXT PRIMARY KEY COLLATE NOCASE, source TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 1, last_seen REAL NOT NULL, pinned INTEGER NOT NULL DEFAULT 0);
-        CREATE VIRTUAL TABLE history_fts USING fts5(summary, apps, tags, created_at UNINDEXED);
-        CREATE TABLE traces (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, user_text TEXT NOT NULL, front_app TEXT, prompt_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, ttft_ms REAL, total_ms REAL NOT NULL DEFAULT 0, tool_calls_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, detail_json TEXT, created_at REAL NOT NULL);
-        INSERT INTO threads(id, created_at, updated_at, summary) VALUES('thr_old', 1000.0, 1000.0, NULL);
-        INSERT INTO traces(id, thread_id, user_text, front_app, status, created_at) VALUES('tr_1', 'thr_old', 'Check GPU memory', 'Ghostty', 'completed', 2500.0);
-        INSERT INTO history_fts(summary, apps, tags, created_at) VALUES('Legacy migrated entry', 'Safari', 'legacy', 1500.0);
-        PRAGMA user_version = 1;
-        """
-        #expect(sqlite3_exec(rawDB, v1SQL, nil, nil, nil) == SQLITE_OK)
-        sqlite3_close(rawDB)
-
-        let store = try CtrlStore(path: dbPath)
-        #expect(try store.readUserVersion() == CtrlStore.currentSchemaVersion)
-
-        let legacyHits = try store.searchHistory(query: "Legacy")
-        #expect(legacyHits.count == 1)
-        #expect(legacyHits[0].summary == "Legacy migrated entry")
-
-        let indexed = try store.indexUnindexedThreads()
-        #expect(indexed == 1)
-        let gpuHits = try store.searchHistory(query: "GPU memory")
-        #expect(gpuHits.count == 1)
-        #expect(gpuHits[0].threadID == "thr_old")
-        #expect(gpuHits[0].createdAt == 2500.0)
-    }
-
-    @Test("CtrlStore supports empty-query browsing, multi-word OR fallback, turn search, and AX-stripped transcripts")
-    func storeSessionSearchAndTranscriptRecall() throws {
-        let store = try CtrlStore(path: ":memory:")
-        try store.ensureThread(id: "thr_a")
-        try store.recordTrace(TraceRecord(
-            id: "tr_a1", threadID: "thr_a", userText: "Debug sfnx KV cache stall",
-            frontApp: "Ghostty", status: "completed", createdAt: 1000
-        ))
-        try store.appendTurn(StoredTurnRecord(
-            threadID: "thr_a", role: "user",
-            content: "Time: 2026-12-22 22:00 | Frontmost: Ghostty\n\nAX e1 (Ghostty)\n#1 Button \"Close\"\n\nUser: Debug sfnx KV cache stall",
-            createdAt: 1000
-        ))
-        try store.appendTurn(StoredTurnRecord(
-            threadID: "thr_a", role: "assistant",
-            content: "Found the KV cache prefix mismatch in prefill.cu.",
-            createdAt: 1005
-        ))
-
-        try store.ensureThread(id: "thr_b")
-        try store.recordTrace(TraceRecord(
-            id: "tr_b1", threadID: "thr_b", userText: "Open Codex profile settings",
-            frontApp: "Antigravity", status: "completed", createdAt: 2000
-        ))
-
-        // Auto-index both threads
-        let count = try store.indexUnindexedThreads()
-        #expect(count == 2)
-        // Re-running with no new traces is a no-op
-        #expect(try store.indexUnindexedThreads() == 0)
-
-        // Empty query browses newest first
-        let browse = try store.searchHistory(query: "", limit: 10)
-        #expect(browse.count == 2)
-        #expect(browse[0].threadID == "thr_b")
-        #expect(browse[1].threadID == "thr_a")
-
-        // Multi-word natural query where only one token matches falls back to OR cleanly
-        let orHits = try store.searchHistory(query: "nonexistentword Codex", limit: 5)
-        #expect(orHits.count == 1)
-        #expect(orHits[0].threadID == "thr_b")
-
-        // Direct turn search finds assistant reply text
-        let turnHits = try store.searchSessionTurns(query: "prefill.cu", excludingThreadID: nil, limit: 5)
-        #expect(turnHits.count == 1)
-        #expect(turnHits[0].threadID == "thr_a")
-
-        // Transcript loader strips AX table preamble cleanly
-        let transcript = try store.loadSessionTranscript(threadID: "thr_a")
-        #expect(transcript.count == 2)
-        #expect(transcript[0].role == "user")
-        #expect(transcript[0].text == "Debug sfnx KV cache stall")
-        #expect(!transcript[0].text.contains("AX e1"))
-        #expect(transcript[1].role == "assistant")
-        #expect(transcript[1].text.contains("prefill.cu"))
-    }
-
-    @Test("TurnCoordinator search_history browses recent sessions, searches keywords, and loads thread transcripts")
-    func turnCoordinatorSearchHistoryTool() async throws {
-        let store = try CtrlStore(path: ":memory:")
-        try store.ensureThread(id: "thr_prev")
-        try store.recordTrace(TraceRecord(
-            id: "tr_p1", threadID: "thr_prev", userText: "Compare Qwen4 and Claude tool calling",
-            frontApp: "Claude", status: "completed", createdAt: 5000
-        ))
-        try store.appendTurn(StoredTurnRecord(
-            threadID: "thr_prev", role: "user",
-            content: "Time: 2026-12-22 23:00\n\nUser: Compare Qwen4 and Claude tool calling",
-            createdAt: 5000
-        ))
-        try store.appendTurn(StoredTurnRecord(
-            threadID: "thr_prev", role: "assistant",
-            content: "We discussed using a dedicated output tool call.",
-            createdAt: 5002
-        ))
-
-        let browseCall = try ToolCall.parse(id: "h1", name: "search_history", rawArguments: "{}")
-        let keywordCall = try ToolCall.parse(id: "h2", name: "search_history", rawArguments: "{\"query\":\"Qwen4\"}")
-        let transcriptCall = try ToolCall.parse(id: "h3", name: "search_history", rawArguments: "{\"thread_id\":\"thr_prev\"}")
-        let missCall = try ToolCall.parse(id: "h4", name: "search_history", rawArguments: "{\"query\":\"zyxwvut\"}")
-
-        let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "", toolCalls: [browseCall, keywordCall, transcriptCall, missCall], finishReason: "tool_calls"),
-            ChatResponse(content: "{\"speak\":\"Your last session was about comparing Qwen4 and Claude tool calling.\",\"print\":\"\"}", finishReason: "stop"),
-        ])
-        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
-            appName: "Antigravity", bundleID: "com.google.antigravity", elements: []
-        ))
-        let coord = try TurnCoordinator(inference: mock, environment: env, store: store, systemPrompt: "System.")
-        let res = await coord.runTurn(userText: "What was our last conversation?", captureAX: false)
-
-        #expect(res.status == .completed)
-        #expect(res.toolInvocations.count == 4)
-        #expect(res.toolInvocations[0].detail.contains("Listed 1 recent sessions"))
-        #expect(res.toolInvocations[1].detail.contains("Found 1 history entries"))
-        #expect(res.toolInvocations[2].detail.contains("Loaded 2 messages for thr_prev"))
-        #expect(res.toolInvocations[3].detail.contains("Found 0 history entries"))
-
-        // Verify the tool results sent back to the model carry thread_id, messages, and honest miss count
-        let messages = await coord.thread.messages
-        let toolBodies = messages.compactMap { msg -> String? in
-            if case .tool(_, _, let content) = msg { return content }
-            return nil
-        }
-        #expect(toolBodies.count == 4)
-        #expect(toolBodies[0].contains("thr_prev"))
-        #expect(toolBodies[0].contains("Compare Qwen4 and Claude tool calling"))
-        #expect(toolBodies[1].contains("thr_prev"))
-        #expect(toolBodies[2].contains("dedicated output tool call"))
-        #expect(toolBodies[3].contains("\"past_sessions_count\":1"))
-    }
-
-    @Test("TurnCoordinator compactAndReflect persists reflected episodes, hotwords, deduplicated rules, and fails loudly on bad JSON")
-    func compactAndReflectFlowAndFailure() async throws {
-        let store = try CtrlStore(path: ":memory:")
-        let tmpSkills = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-compact-skills-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpSkills) }
-        let skillStore = SkillStore(rootDirectory: tmpSkills)
-
-        let reflectionJSON = """
-        ```json
-        {
-          "thread_summary": "Investigated sfnx prefill stall and tuned Ghostty scroll speed.",
-          "episodic_entries": [
-            {
-              "summary": "Fixed sfnx prefill stall on V100 GPU 2.",
-              "apps": ["Ghostty", "Safari"],
-              "tags": ["sfnx", "gpu"]
-            }
-          ],
-          "learned_hotwords": [
-            {"term": "sfnx", "heard_as": "spin x"}
-          ],
-          "skill_updates": [
-            {
-              "name": "ghostty",
-              "description": "Terminal preferences and shortcuts for Ghostty.",
-              "category": "app",
-              "bundle_ids": ["com.mitchellh.ghostty"],
-              "notes": [
-                "Prefer Ghostty for terminal work",
-                "Prefer Ghostty for terminal work"
-              ]
-            }
-          ]
-        }
-        ```
-        """
-        let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "{\"speak\":\"\",\"print\":\"Done checking.\"}", finishReason: "stop"),
-            ChatResponse(content: reflectionJSON, finishReason: "stop"),
-            ChatResponse(content: "{\"speak\":\"\",\"print\":\"\"}", finishReason: "stop"),
-        ])
-        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
-            appName: "Ghostty", bundleID: "com.mitchellh.ghostty", elements: []
-        ))
-        let coord = try TurnCoordinator(inference: mock, environment: env, store: store, skillStore: skillStore, systemPrompt: "System.")
-        let originalThreadID = await coord.thread.id
-
-        _ = await coord.runTurn(userText: "Check sfnx prefill stall", captureAX: false)
-        let compacted = try await coord.compactAndReflect(reflectionPrompt: "Compact now.", warmNewThread: true)
-        let res = try #require(compacted)
-        #expect(res.oldThreadID == originalThreadID)
-        #expect(res.newThreadID != originalThreadID)
-        #expect(res.episodicEntriesInserted == 1)
-        #expect(res.hotwordsLearned == 1)
-        #expect(res.skillsUpdated == 1)
-
-        // Reflected entry is searchable and NOT overwritten by subsequent auto-indexing
-        #expect(try store.indexUnindexedThreads() == 0)
-        let hits = try store.searchHistory(query: "V100")
-        #expect(hits.count == 1)
-        #expect(hits[0].threadID == originalThreadID)
-        #expect(hits[0].apps == "Ghostty, Safari")
-        #expect(try store.rankedHotwords(limit: 10).contains(where: { $0.term == "sfnx" && $0.source == "learned_stt" }))
-        let ghosttySkill = try skillStore.readSkill(name: "ghostty")
-        #expect(ghosttySkill.metadata.bundleIDs == ["com.mitchellh.ghostty"])
-        #expect(ghosttySkill.body.contains("Prefer Ghostty for terminal work"))
-
-        // New thread carries continuity summary and refreshed Zone 1 skills index (description only, NOT full body!)
-        let newThread = await coord.thread
-        #expect(newThread.id == res.newThreadID)
-        if case .system(let sys) = newThread.systemMessage {
-            #expect(sys.contains("`ghostty`"))
-            #expect(sys.contains("Terminal preferences and shortcuts for Ghostty."))
-            #expect(!sys.contains("Prefer Ghostty for terminal work"))
-        } else {
-            Issue.record("Expected system message")
-        }
-
-        // Malformed JSON reflection fails loudly and leaves the active thread untouched
-        let badMock = ScriptedInferenceBackend([
-            ChatResponse(content: "{\"speak\":\"\",\"print\":\"Replied.\"}", finishReason: "stop"),
-            ChatResponse(content: "not json at all", finishReason: "stop"),
-        ])
-        let coord2 = try TurnCoordinator(inference: badMock, environment: env, store: try CtrlStore(path: ":memory:"), skillStore: skillStore, systemPrompt: "System.")
-        let beforeID = await coord2.thread.id
-        _ = await coord2.runTurn(userText: "Hi", captureAX: false)
-        await #expect(throws: CompactionError.self) {
-            _ = try await coord2.compactAndReflect(reflectionPrompt: "Compact now.", warmNewThread: false)
-        }
-        #expect(await coord2.thread.id == beforeID)
-    }
-
     // MARK: - Adaptive Speech Prompt & Strict Structured JSON Output Enforcement
 
     @Test("TurnCoordinator adapts Zone 1 prompt to ttsEnabled and separates speak vs print")
@@ -1012,16 +763,6 @@ struct CtrlAgentTests {
         #expect(res.printText == "1. Build\n2. Launch")
         #expect(res.answerText == "Here are the two steps.\n\n1. Build\n2. Launch")
 
-        // Flipping ttsEnabled off + resetThread updates frozen Zone 1 to speech OFF
-        onConfig.ttsEnabled = false
-        await coordOn.updateConfig(onConfig)
-        try await coordOn.resetThread()
-        if case .system(let sysOff) = await coordOn.thread.systemMessage {
-            #expect(sysOff.contains("Speech output is **OFF**"))
-            #expect(sysOff.contains("Do NOT include a `\"speak\"` key"))
-        } else {
-            Issue.record("Expected system message after reset")
-        }
     }
 
     @Test("A reply in the wrong format that says something is used at once")
@@ -1135,39 +876,6 @@ struct CtrlAgentTests {
         #expect(saved.body == "- Always use Ghostty.")
     }
 
-    @Test("Compaction keeps the same tools, so the server can reuse what it has already read")
-    func compactionKeepsTools() async throws {
-        let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "{\"speak\":\"Checked.\",\"print\":\"\"}", finishReason: "stop"),
-            ChatResponse(content: "{\"thread_summary\":\"Working on sfnx.\",\"episodic_entries\":[],\"learned_hotwords\":[],\"skill_updates\":[]}", finishReason: "stop"),
-        ])
-        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Ghostty", bundleID: "com.mitchellh.ghostty", elements: []))
-        let coord = try TurnCoordinator(
-            inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.", compactionPrompt: "Compact now."
-        )
-        let firstThreadID = await coord.thread.id
-        _ = await coord.runTurn(userText: "Turn 1", captureAX: false)
-        _ = try await coord.compactAndReflect(warmNewThread: false)
-        #expect(await coord.thread.id != firstThreadID)
-        #expect(!mock.recordedTools[1].isEmpty)
-        #expect(mock.recordedTools[1] == mock.recordedTools[0])
-        #expect(mock.recordedOptions[1].maxTokens == nil)
-    }
-
-    @Test("A long request alone is no reason to forget the conversation, until it takes up a quarter of what the model can read")
-    func longConversationIsKept() async throws {
-        let mock = ScriptedInferenceBackend([50_000, 70_000].map {
-            ChatResponse(content: "{\"speak\":\"Done.\",\"print\":\"\"}", finishReason: "stop", usage: TokenUsage(promptTokens: $0))
-        })
-        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Finder", bundleID: "com.apple.finder", elements: []))
-        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
-        await coord.setContextWindow(262_144)
-        _ = await coord.runTurn(userText: "First", captureAX: false)
-        #expect(await !coord.needsIdleCompaction)
-        _ = await coord.runTurn(userText: "Second", captureAX: false)
-        #expect(await coord.needsIdleCompaction)
-    }
-
     @Test("A request that fills up what the model can read makes room and carries on", arguments: [true, false])
     func makesRoomMidRequest(serverSaysSo: Bool) async throws {
         let long = String(repeating: "x", count: 5_000)
@@ -1202,8 +910,8 @@ struct CtrlAgentTests {
         #expect(calls[9].rawArguments.count > 5_000)
     }
 
-    @Test("resetThread throws CancellationError when cancelled while queued (#23) and FixtureDesktopEnvironment executes ax_set_value (#24)")
-    func resetThreadCancellationAndFixtureAxSetValue() async throws {
+    @Test("FixtureDesktopEnvironment executes ax_set_value (#24)")
+    func fixtureAxSetValue() async throws {
         let setCall = try ToolCall.parse(id: "s1", name: "ax_set_value", rawArguments: "{\"table_id\":\"e1\",\"element_id\":1,\"text\":\"hello\",\"mode\":\"append\",\"submit\":true}")
         let mock = ScriptedInferenceBackend([
             ChatResponse(content: "", toolCalls: [setCall], finishReason: "tool_calls"),
@@ -1219,23 +927,6 @@ struct CtrlAgentTests {
         let setRes = await coord.runTurn(userText: "Type hello", captureAX: true)
         #expect(setRes.status == .completed)
         #expect(await env.executedActions.contains("ax_set_value:e1#1:hello:submit=true:mode=append"))
-
-        // #23: resetThread queued behind a slow turn throws CancellationError when cancelAllTurns runs
-        let slowMock = ScriptedInferenceBackend([
-            ChatResponse(content: "{\"speak\":\"Slow\",\"print\":\"\"}", finishReason: "stop"),
-        ], delayMs: 300)
-        let coord2 = try TurnCoordinator(inference: slowMock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
-        let originalID = await coord2.thread.id
-        let running = Task { await coord2.runTurn(userText: "Slow", captureAX: false) }
-        try await Task.sleep(nanoseconds: 30_000_000)
-        let resetTask = Task { try await coord2.resetThread() }
-        try await Task.sleep(nanoseconds: 30_000_000)
-        await coord2.cancelAllTurns(reason: "Esc Esc")
-        _ = await running.value
-        await #expect(throws: CancellationError.self) {
-            try await resetTask.value
-        }
-        #expect(await coord2.thread.id == originalID)
     }
 
     @Test("key_chord repeat executes multiple presses in one call (#3)")
@@ -1462,7 +1153,7 @@ struct CtrlAgentTests {
 
         // #10 + #9: Whole-bullet dedup allows correction "press Return to send in Slack" even though "Never press Return..." exists,
         // deduplicates intra-batch repeats, preserves `File > Export To > PDF`, and places bullets under `## Learned Notes` (not Pitfalls)!
-        let mergedSlack = try #require(try skillStore.mergeCompactionNotes(
+        let mergedSlack = try #require(try skillStore.mergeNotes(
             name: "slack",
             description: "Slack",
             category: .app,
@@ -1627,7 +1318,7 @@ struct CtrlAgentTests {
         _ = await coordReload.runTurn(userText: "Send in Slack", captureAX: true)
         if case .user(let parts) = mockReload.recordedRequests[2].last, case .text(let body) = parts[0] {
             #expect(body.contains("Matching skill: slack"))
-            #expect(body.contains("edited on disk"))
+            #expect(body.contains("was edited after you read it"))
         } else {
             Issue.record("Expected updated skill notice in Zone 3")
         }
@@ -1636,128 +1327,9 @@ struct CtrlAgentTests {
         try skillStore.deleteSkill(name: "slack")
         _ = await coordReload.runTurn(userText: "One more thing in Slack", captureAX: true)
         if case .user(let parts) = mockReload.recordedRequests[3].last, case .text(let body) = parts[0] {
-            #expect(body.contains("deleted on disk"))
+            #expect(body.contains("These skills were deleted, so stop following them: slack."))
         } else {
             Issue.record("Expected deleted skill notice in Zone 3")
-        }
-    }
-
-    @Test("Compaction shows long skills whole, and does not replace one it was not shown")
-    func compactionKeepsLongSkills() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-compact-long-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let skills = SkillStore(rootDirectory: folder)
-        let long = (1...400).map { "- Preference number \($0)." }.joined(separator: "\n")
-        _ = try skills.writeSkill(name: "habits", description: "Habits.", category: .preference, body: long)
-        _ = try skills.writeSkill(name: "deploys", description: "Deploys.", category: .workflow, body: "- Tag first.")
-        _ = try skills.writeSkill(name: "releases", description: "Releases.", category: .workflow, body: "- Write notes.")
-
-        let reflection = """
-        {"thread_summary":"s","episodic_entries":[],"learned_hotwords":[],"skill_updates":[
-          {"name":"deploys","description":"Deploys.","content":"- Something else entirely."},
-          {"name":"releases","description":"Releases.","content":"- Something else entirely.","notes":["Announce them."]}
-        ]}
-        """
-        let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "{\"speak\":\"Okay.\",\"print\":\"\"}", finishReason: "stop"),
-            ChatResponse(content: reflection, finishReason: "stop"),
-        ])
-        let env = FixtureDesktopEnvironment(initial: .init(appName: "Notes", bundleID: "com.apple.Notes", elements: []))
-        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), skillStore: skills, systemPrompt: "System.")
-        if case .system(let system) = await coord.thread.systemMessage {
-            #expect(system.contains("- Preference number 400."), "every preference is always in force")
-        }
-        _ = await coord.runTurn(userText: "hello", captureAX: false)
-        let result = try #require(try await coord.compactAndReflect(reflectionPrompt: "Compact.", warmNewThread: false))
-
-        let asked = mock.recordedRequests[1].last.map { "\($0)" } ?? ""
-        #expect(asked.contains("- Preference number 400."))
-        #expect(!asked.contains("Tag first."))
-        #expect(try skills.readSkill(name: "deploys").body == "- Tag first.")
-        #expect(result.failedSkillUpdates.contains { $0.contains("deploys") })
-        let releases = try skills.readSkill(name: "releases").body
-        #expect(releases.contains("Write notes.") && releases.contains("Announce them."))
-    }
-
-    @Test("Compaction decodes lenient skill_updates, auto-slugifies, consolidates full content, and carries failed notes without ghost Zone 1 entries (#4,#7,#9)")
-    func compactionLenientConsolidationAndNoGhostEntries() async throws {
-        let fm = FileManager.default
-        let tmp = fm.temporaryDirectory.appendingPathComponent("ctrl-compact-hard-\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: tmp) }
-        let skillStore = SkillStore(rootDirectory: tmp)
-
-        _ = try skillStore.writeSkill(
-            name: "user-preferences",
-            description: "User prefs.",
-            category: .preference,
-            body: "- Old preference to remove."
-        )
-        // Create an unparseable target file at `apps/broken-app.md` to force a write failure for one update (#4).
-        let appsDir = tmp.appendingPathComponent("apps", isDirectory: true)
-        try fm.createDirectory(at: appsDir, withIntermediateDirectories: true)
-        try "not valid frontmatter".write(to: appsDir.appendingPathComponent("broken-app.md"), atomically: true, encoding: .utf8)
-
-        let reflection = """
-        {
-          "thread_summary": "Tuned preferences and Slack shortcuts.",
-          "episodic_entries": [],
-          "learned_hotwords": [],
-          "skill_updates": [
-            {
-              "name": "user_preferences",
-              "description": "",
-              "category": "preference",
-              "content": "- Always reply in French."
-            },
-            {
-              "name": "Slack",
-              "description": "Slack tips.",
-              "category": "app",
-              "bundle_ids": "com.tinyspeck.slackmacgap",
-              "notes": "Press Return to send"
-            },
-            {
-              "name": "broken-app",
-              "description": "Broken app.",
-              "category": "app",
-              "notes": "Remember this note even if file is broken"
-            },
-            {
-              "bad_entry_without_name": true
-            }
-          ]
-        }
-        """
-        let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "{\"speak\":\"Okay.\",\"print\":\"\"}", finishReason: "stop"),
-            ChatResponse(content: reflection, finishReason: "stop"),
-        ])
-        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
-            appName: "Slack", bundleID: "com.tinyspeck.slackmacgap", elements: []
-        ))
-        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), skillStore: skillStore, systemPrompt: "System.")
-        _ = await coord.runTurn(userText: "Always reply in French", captureAX: false)
-
-        let res = try #require(try await coord.compactAndReflect(reflectionPrompt: "Compact.", warmNewThread: false))
-        // #9: Compaction prompt included existing skill text for consolidation!
-        if case .user(let parts) = mock.recordedRequests[1].last, case .text(let promptBody) = parts[0] {
-            #expect(promptBody.contains("<existing_skills_for_consolidation>"))
-            #expect(promptBody.contains("Old preference to remove."))
-        }
-        // #7 + #4: Bad entry & broken-app didn't abort compaction; user_preferences & Slack succeeded!
-        #expect(res.skillsUpdated == 2)
-        #expect(res.failedSkillUpdates.contains(where: { $0.contains("broken-app") }))
-        #expect(res.threadSummary.contains("Remember this note even if file is broken"))
-        #expect((try skillStore.readSkill(name: "user-preferences")).body == "- Always reply in French.")
-        #expect((try skillStore.readSkill(name: "slack")).body.contains("Press Return to send"))
-
-        // #4: New thread Zone 1 has real saved skills and NEVER lists failed `broken-app` as a ghost!
-        if case .system(let sys) = await coord.thread.systemMessage {
-            #expect(sys.contains("Always reply in French."))
-            #expect(sys.contains("`slack`"))
-            #expect(!sys.contains("`broken-app`"))
-        } else {
-            Issue.record("Expected Zone 1 system message")
         }
     }
 
@@ -2495,7 +2067,7 @@ struct CtrlAgentTests {
         #expect(!skillStore.listIndex().skills.contains(where: { $0.name == "sneaky-skill" }))
         #expect(skillStore.listPendingSkills().count == 1)
 
-        // #2: Timer created in an untrusted thread retains taint even after thread reset!
+        // #2: Timer created in an untrusted thread retains taint!
         let taintWatchMgr = WatchManager(filePollIntervalMs: 25, windowPollIntervalMs: 25)
         let (taintStream, taintCont) = AsyncStream<WatchEvent>.makeStream()
         await taintWatchMgr.setEventHandler { taintCont.yield($0) }
@@ -2522,7 +2094,6 @@ struct CtrlAgentTests {
             systemPrompt: "System."
         )
         _ = await coord2.runTurn(userText: "Set a 1 second timer", captureAX: true)
-        try await coord2.resetThread()
         var taintIter = taintStream.makeAsyncIterator()
         let firedTainted = try #require(await taintIter.next())
         #expect(firedTainted.watch.createdInUntrustedThread)
@@ -2806,12 +2377,15 @@ struct CtrlAgentTests {
 
     @Test("A database from before watches could wait for ever keeps its reminders")
     func oldWatchesAreKept() throws {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-old-\(UUID().uuidString).sqlite").path
-        defer { try? FileManager.default.removeItem(atPath: path) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-old-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = folder.appendingPathComponent("ctrl.sqlite").path
         _ = try CtrlStore(path: path)
         var db: OpaquePointer?
         #expect(sqlite3_open(path, &db) == SQLITE_OK)
         let old = """
+            DROP TABLE live_messages; DROP TABLE thread_state; DROP TABLE journal; DROP TABLE recall;
+            CREATE VIRTUAL TABLE history_fts USING fts5(summary, apps, tags, thread_id UNINDEXED, created_at UNINDEXED);
             DROP TABLE watches;
             CREATE TABLE watches (id TEXT PRIMARY KEY, kind TEXT NOT NULL, condition TEXT NOT NULL, label TEXT NOT NULL,
                 target TEXT, pattern TEXT, wakeup TEXT NOT NULL, on_trigger TEXT,

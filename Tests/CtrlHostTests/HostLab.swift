@@ -51,6 +51,10 @@ final class FakeModel: InferenceClient, InferenceBackend, @unchecked Sendable {
         lock.withLock { _replies.append(("", calls)) }
     }
 
+    func journal(_ text: String) {
+        lock.withLock { _replies.append((#"{"journal":"\#(text)","learned_hotwords":[],"skill_updates":[]}"#, [])) }
+    }
+
     /// ctrl rejects a reply with a "speak" field while speech is off.
     private static func json(speak: String?, print: String) -> String {
         String(decoding: try! JSONEncoder().encode(["speak": speak, "print": print].compactMapValues { $0 }), as: UTF8.self)
@@ -139,10 +143,11 @@ final class HostLab {
 
     private final class Front { var app: FrontmostAppInfo? = FrontmostAppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 1) }
     private final class Saved { var add: (HostSettings) -> Void = { _ in } }
-    final class Clock { var date = Date() }
+    final class Clock: @unchecked Sendable { var date = Date() }
     let clock = Clock()
 
-    init(_ change: (inout HostSettings) -> Void = { _ in }) throws {
+    /// - Parameter store: The database of an earlier lab, for a core that is started again.
+    init(store: CtrlStore? = nil, tidyUpSeconds: Double = 180, _ change: (inout HostSettings) -> Void = { _ in }) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-host-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var settings = HostSettings()
@@ -152,7 +157,7 @@ final class HostLab {
         change(&settings)
         model = FakeModel(speechIsOn: settings.ttsEnabled)
 
-        let store = try CtrlStore(path: ":memory:")
+        let store = try store ?? CtrlStore(path: ":memory:")
         let sink = Saved()
         host = AgentHost(settings: settings, services: HostServices(
             openStore: { store },
@@ -166,6 +171,7 @@ final class HostLab {
             engines: [.paradee: voice],
             presence: presence,
             systemPrompt: { "You are ctrl." },
+            journalPrompt: { "Write your journal." },
             makeModel: { [model] _, _ in model },
             makeDesktop: { [desktop] _ in desktop },
             frontmostApp: { [front] in front.app },
@@ -175,6 +181,7 @@ final class HostLab {
             saveSettings: { sink.add($0) },
             now: { [clock] in clock.date },
             followUpPollSeconds: 0.01,
+            tidyUpSeconds: tidyUpSeconds,
             toolWaitSeconds: 0.05
         ))
         sink.add = { [weak self] in self?.saved.append($0) }

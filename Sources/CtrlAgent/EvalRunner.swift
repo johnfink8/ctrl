@@ -42,6 +42,13 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
     private var actionSeconds = 0.0
     private var openedPage: BrowserActionResult?
 
+    public var lastIDs: DesktopIDs { DesktopIDs(table: tableCounter, shot: shotCounter) }
+
+    public func continueIDs(after ids: DesktopIDs) {
+        tableCounter = max(tableCounter, ids.table)
+        shotCounter = max(shotCounter, ids.shot)
+    }
+
     public func holdCommands(_ hold: Bool) { holdsCommands = hold }
     public func setActionSeconds(_ seconds: Double) { actionSeconds = seconds }
     /// What `open_url` finds in the browser.

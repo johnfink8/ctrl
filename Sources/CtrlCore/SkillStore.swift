@@ -226,7 +226,7 @@ public final class SkillStore: Sendable {
         return cleaned
     }
 
-    /// Clamps or defaults a description safely (used by compaction so a slightly long description never drops a note).
+    /// Clamps or defaults a description safely (so that a slightly long description never drops a note).
     public static func clampDescription(_ raw: String?, fallback: String) -> String {
         let candidate = sanitizeMetadataLine(raw ?? "")
         let chosen = candidate.isEmpty ? sanitizeMetadataLine(fallback) : candidate
@@ -471,15 +471,7 @@ public final class SkillStore: Sendable {
     /// Formats the compact Zone 1 skills index (names, categories/bundle_ids, 1-line descriptions ONLY).
     public static func formatZone1Index(_ skills: [SkillMetadata]) -> String {
         guard !skills.isEmpty else { return "" }
-        let lines = skills.map { meta -> String in
-            let tag: String
-            if !meta.bundleIDs.isEmpty {
-                tag = "\(meta.category.rawValue): \(meta.bundleIDs.joined(separator: ", "))"
-            } else {
-                tag = meta.category.rawValue
-            }
-            return "- `\(meta.name)` [\(tag)] — \(meta.description)"
-        }
+        let lines = skills.map(indexLine)
         return """
         ## Available Skills (Read on Demand)
         Call `skill(action="read", name="...")` when a skill matches the active app or workflow. Never guess a skill's contents without reading it.
@@ -487,6 +479,11 @@ public final class SkillStore: Sendable {
         \(lines.joined(separator: "\n"))
         </skills_index>
         """
+    }
+
+    public static func indexLine(_ skill: SkillMetadata) -> String {
+        let tag = skill.bundleIDs.isEmpty ? skill.category.rawValue : "\(skill.category.rawValue): \(skill.bundleIDs.joined(separator: ", "))"
+        return "- `\(skill.name)` [\(tag)] — \(skill.description)"
     }
 
     // MARK: - Writing, Backups, Deleting
@@ -578,7 +575,7 @@ public final class SkillStore: Sendable {
     /// Merges durable reflection notes into a skill (creating it if absent, or appending non-duplicate
     /// notes under `## Learned Notes` using whole-bullet deduplication without clobbering existing playbooks).
     @discardableResult
-    public func mergeCompactionNotes(
+    public func mergeNotes(
         name rawName: String,
         description rawDescription: String,
         category explicitCategory: SkillCategory? = nil,
@@ -900,7 +897,7 @@ public final class SkillStore: Sendable {
         excludedBundleIDs: [String]
     ) -> SkillMigrationResult {
         do {
-            _ = try mergeCompactionNotes(
+            _ = try mergeNotes(
                 name: baseSlug,
                 description: baseDescription,
                 category: category,
