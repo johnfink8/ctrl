@@ -44,11 +44,11 @@ final class CoreAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: core.state.connectionText, action: nil, keyEquivalent: "")
         menu.addItem(withTitle: clientLine, action: nil, keyEquivalent: "")
         menu.addItem(.separator())
-        if core.state.isTurnRunning { add(to: menu, "Stop Current Task", #selector(stopTask), ".") }
-        add(to: menu, "Clients & Permissions…", #selector(showWindow), ",")
-        add(to: menu, "Open Replies Log…", #selector(openReplies), "")
+        if core.state.isTurnRunning { add(to: menu, "Stop Current Task", #selector(stopTask)) }
+        add(to: menu, "Clients & Permissions…", #selector(showWindow))
+        add(to: menu, "Open Replies Log…", #selector(openReplies))
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit ctrl core", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit ctrl core", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }
 
     private var clientLine: String {
@@ -56,8 +56,8 @@ final class CoreAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return core.link.connectedClient.map { "Connected to \($0.name)" } ?? "No client connected"
     }
 
-    private func add(to menu: NSMenu, _ title: String, _ action: Selector, _ key: String) {
-        menu.addItem(withTitle: title, action: action, keyEquivalent: key).target = self
+    private func add(to menu: NSMenu, _ title: String, _ action: Selector) {
+        menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
     }
 
     @objc private func stopTask() { core.stopTask() }

@@ -115,7 +115,7 @@ final class AmbientHUDManager {
                     hide()
                     return
                 }
-            case .listening, .thinking, .acting, .error:
+            case .listening, .thinking, .acting, .error, .rejected:
                 nextLayout = .edgePill
                 size = CGSize(width: 340, height: 34)
                 dismissOnClickAway = false
@@ -302,7 +302,7 @@ private struct AmbientHUDRootView: View {
                     } else {
                         EmptyView()
                     }
-                case .listening, .thinking, .acting, .error:
+                case .listening, .thinking, .acting, .error, .rejected:
                     EdgePillView(controller: controller)
                 }
             }
@@ -418,20 +418,33 @@ struct EdgePillView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .foregroundStyle(.primary)
-            default:
+            case .rejected:
+                RejectedLabel(size: 13)
+            case .idle:
                 EmptyView()
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.ultraThinMaterial, in: Capsule())
+        .background(controller.hudState == .rejected ? AnyShapeStyle(.red) : AnyShapeStyle(.ultraThinMaterial), in: Capsule())
         .overlay(
             Capsule().strokeBorder(
                 isThinking ? Color.purple.opacity(0.45) : Color.primary.opacity(0.12),
                 lineWidth: isThinking ? 1.0 : 0.5
             )
         )
+    }
+}
+
+/// Shown for a moment, on red, when ctrl stops listening because of a shortcut.
+private struct RejectedLabel: View {
+    let size: CGFloat
+
+    var body: some View {
+        Text("Not listening")
+            .font(.system(size: size, weight: .medium))
+            .foregroundStyle(.white)
     }
 }
 
@@ -583,6 +596,8 @@ struct AnswerCardView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .foregroundStyle(.orange)
+            case .rejected:
+                RejectedLabel(size: 11.5)
             case .idle:
                 EmptyView()
             }
@@ -598,7 +613,10 @@ struct AnswerCardView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background(
+            controller.hudState == .rejected ? Color.red : Color.primary.opacity(0.05),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
     }
 
     private static func markdownAttributed(_ text: String) -> AttributedString {

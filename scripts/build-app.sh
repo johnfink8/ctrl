@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Usage: build-app.sh [debug|release] [app|core]
-#   app   ctrl for the machine you talk to
+#   app   ctrl for the machine you talk to: microphone, speaker and hotkeys, and no permission to see or control other apps
 #   core  the agent alone, for the machine it controls: no microphone, speaker or hotkeys
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_CONFIG="${1:-debug}"
@@ -10,15 +10,18 @@ case "${2:-app}" in
   app)
     PRODUCT="CtrlApp"
     APP_NAME="Ctrl"
-    LOCAL_NETWORK_USE="ctrl connects to your local or LAN inference server, and to a ctrl core on another machine."
+    LOCAL_NETWORK_USE="ctrl connects to a ctrl core on another machine, and to your local or LAN speech server."
     MICROPHONE_ENTRY="<key>NSMicrophoneUsageDescription</key>
     <string>ctrl uses your microphone for local on-device voice commands.</string>"
+    APPLE_EVENTS_ENTRY=""
     ;;
   core)
     PRODUCT="CtrlCoreApp"
     APP_NAME="Ctrl Core"
     LOCAL_NETWORK_USE="ctrl connects to your local or LAN inference server, and accepts connections from the devices you talk to."
     MICROPHONE_ENTRY=""
+    APPLE_EVENTS_ENTRY="<key>NSAppleEventsUsageDescription</key>
+    <string>ctrl reads browser tabs and Finder selection on request via read-only Apple Events.</string>"
     ;;
   *)
     echo "ERROR: unknown build '$2', expected app or core" >&2
@@ -43,17 +46,27 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
-echo "==> Updating $APP_DIR in place (preserving bundle inode for macOS TCC / Local Network)..."
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/prompts" "$RESOURCES_DIR/skills"
-cp "$BIN_PATH" "$MACOS_DIR/$PRODUCT"
-rm -f "$RESOURCES_DIR/prompts/"*.md
-cp "$ROOT_DIR/prompts/"*.md "$RESOURCES_DIR/prompts/"
-rm -f "$RESOURCES_DIR/skills/"*.md
-if compgen -G "$ROOT_DIR/skills/*.md" >/dev/null; then
-  cp "$ROOT_DIR/skills/"*.md "$RESOURCES_DIR/skills/"
+if [[ "$PRODUCT" == "CtrlApp" ]]; then
+  IMPORTS="$(nm -u "$BIN_PATH")"
+  if FORBIDDEN="$(grep -E '_(CGEventTapCreate|AXIsProcessTrusted|AXUIElement|CG(Request|Preflight)(ScreenCapture|ListenEvent|PostEvent)Access)' <<<"$IMPORTS")"; then
+    echo "ERROR: the client must not need Accessibility, Input Monitoring or Screen Recording, but it calls:" >&2
+    echo "$FORBIDDEN" >&2
+    exit 1
+  fi
 fi
-rm -rf "$RESOURCES_DIR/speech"
-cp -R "$ROOT_DIR/speech" "$RESOURCES_DIR/speech"
+
+echo "==> Updating $APP_DIR in place (preserving bundle inode for macOS TCC / Local Network)..."
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+cp "$BIN_PATH" "$MACOS_DIR/$PRODUCT"
+rm -rf "$RESOURCES_DIR/prompts" "$RESOURCES_DIR/skills" "$RESOURCES_DIR/speech"
+if [[ "$PRODUCT" == "CtrlCoreApp" ]]; then
+  mkdir "$RESOURCES_DIR/prompts" "$RESOURCES_DIR/skills"
+  cp "$ROOT_DIR/prompts/"*.md "$RESOURCES_DIR/prompts/"
+  if compgen -G "$ROOT_DIR/skills/*.md" >/dev/null; then
+    cp "$ROOT_DIR/skills/"*.md "$RESOURCES_DIR/skills/"
+  fi
+  cp -R "$ROOT_DIR/speech" "$RESOURCES_DIR/speech"
+fi
 
 cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -90,8 +103,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>NSLocalNetworkUsageDescription</key>
     <string>$LOCAL_NETWORK_USE</string>
     $MICROPHONE_ENTRY
-    <key>NSAppleEventsUsageDescription</key>
-    <string>ctrl reads browser tabs and Finder selection on request via read-only Apple Events.</string>
+    $APPLE_EVENTS_ENTRY
 </dict>
 </plist>
 PLIST

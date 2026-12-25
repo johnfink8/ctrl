@@ -3,7 +3,6 @@ import AVFoundation
 import CtrlAudio
 import CtrlCore
 import CtrlLink
-import CtrlSystem
 import SwiftUI
 
 /// Comprehensive 4-pane native macOS Settings window controlling EVERYTHING in `ctrl`.
@@ -515,8 +514,8 @@ private struct InteractionSettingsPane: View {
                         .onSubmit { commitCommandBarShortcut() }
                     Button("Apply") { commitCommandBarShortcut() }
                 }
-                if let shortcutError {
-                    Text(shortcutError)
+                if let problem = shortcutError ?? controller.hotkeysError {
+                    Text(problem)
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
@@ -789,21 +788,7 @@ private struct SafetySettingsPane: View {
 
     var body: some View {
         Form {
-            Section("macOS Permissions") {
-                permissionRow(
-                    title: "Accessibility",
-                    subtitle: "Required for ⌃ Control Push-to-Talk and hotkeys.",
-                    granted: controller.accessibilityGranted,
-                    requestTitle: "Prompt",
-                    onRequest: {
-                        // Registers ctrl in the Accessibility list and pops macOS's native prompt.
-                        _ = AXPermission.check(prompt: true)
-                    },
-                    onOpenSettings: {
-                        openSystemSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-                    }
-                )
-
+            Section("Permissions on This Mac") {
                 permissionRow(
                     title: "Microphone",
                     subtitle: "Required for local on-device voice commands.",
@@ -819,12 +804,12 @@ private struct SafetySettingsPane: View {
                     }
                 )
 
-                LabeledContent("Global Hotkey Tap (⌃ Control)") {
-                    Text(controller.hotkeysActive ? "Active" : (controller.hotkeysError ?? "Waiting for Accessibility…"))
-                        .foregroundStyle(controller.hotkeysActive ? .green : .orange)
+                LabeledContent("Shortcuts") {
+                    Text(controller.hotkeysError ?? "Working")
+                        .foregroundStyle(controller.hotkeysError == nil ? .green : .orange)
                 }
 
-                Text("Permission status updates automatically every 1.5 s while this pane is open.")
+                Text("ctrl needs no Accessibility permission here. It sees only which modifier keys are down, how many keys were pressed, and Esc while there is something to stop.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

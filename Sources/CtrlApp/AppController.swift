@@ -4,7 +4,6 @@ import CtrlAudio
 import CtrlCore
 import CtrlHotkeys
 import CtrlLink
-import CtrlSystem
 import Foundation
 import Observation
 
@@ -14,6 +13,8 @@ public enum HUDState: Equatable {
     case thinking(status: String)
     case acting(status: String)
     case error(String)
+    /// What was held down was a shortcut, so ctrl stopped listening.
+    case rejected
 }
 
 /// The client half of ctrl: microphone, dictation, playback, hotkeys, and what the panels and setup screens show.
@@ -56,13 +57,11 @@ final class AppController {
     var isLiveListening: Bool = false
     /// True when Live Mode is paused via `"pause control"` (ignores all speech except `"resume control"` / `"mute control"`).
     var isLivePaused: Bool = false
-    var isCapturingVoice: Bool { pttActive || liveSessionStarted }
-    var hotkeysActive: Bool = false
-    var hotkeysError: String?
+    var isCapturingVoice: Bool { pttAnnounced || liveSessionStarted }
+    /// Why a shortcut does not work, or nil.
+    private(set) var hotkeysError: String?
 
     // Permissions & hardware state
-    /// Hotkeys need it on this Mac. The core needs it where it runs, to control apps.
-    private(set) var accessibilityGranted = false
     var coreLacksAccessibility: Bool { isCoreConnected && !core.hasAccessibility }
     var micPermission: AVAuthorizationStatus = .notDetermined
     var availableMicrophones: [AudioInputDevice] = []
@@ -73,15 +72,11 @@ final class AppController {
     var hasSTTAPIKey: Bool = false
     var sttKeyError: String?
 
-    /// True when core permissions needed for `⌃ Control` Push-to-Talk are still missing.
-    var needsRequiredPermissions: Bool {
-        !accessibilityGranted || coreLacksAccessibility || micPermission != .authorized
-    }
+    var needsRequiredPermissions: Bool { coreLacksAccessibility || micPermission != .authorized }
 
     /// Human-readable summary of missing required permissions for the `⌃` menu.
     var missingRequiredPermissionsSummary: String? {
         var missing: [String] = []
-        if !accessibilityGranted { missing.append("Accessibility") }
         if coreLacksAccessibility { missing.append("Accessibility on \(coreName)") }
         if micPermission != .authorized { missing.append("Microphone") }
         return missing.isEmpty ? nil : missing.joined(separator: " & ")
@@ -114,11 +109,20 @@ final class AppController {
     private var bargeInDetector = BargeInDetector()
     private let clock = SessionClock()
     private var pillDismissTask: Task<Void, Never>?
+    /// The microphone is in use for the key held to talk, or getting ready.
     private var pttActive = false {
+        didSet { if !pttActive { pttAnnounced = false } }
+    }
+    /// The user can tell that ctrl is about to listen. Until then a press changes nothing else, in case it is a shortcut.
+    private var pttAnnounced = false {
         didSet { capturingVoiceChanged(before: oldValue || liveSessionStarted) }
     }
     private var pttPress: UInt64 = 0
     private var pttStartedAt: Double = 0
+    /// Whether the last press was meant for ctrl, while that is not certain yet.
+    private var pressVerdict: Verdict?
+    /// Tells talking from silence during a press when no words are recognized until its end.
+    private var pttSpeechDetector = LocalEOSDetector()
     /// Starting the microphone can take over a second, so a hold this long without audio means it is not working.
     private static let pttSilentMicSeconds = 3.0
     private var listeningGate = ListeningGate(
@@ -126,7 +130,7 @@ final class AppController {
         silenceLimitSeconds: 1.0
     )
     private var liveSessionStarted = false {
-        didSet { capturingVoiceChanged(before: pttActive || oldValue) }
+        didSet { capturingVoiceChanged(before: pttAnnounced || oldValue) }
     }
     private var liveStartedAt: Double = 0
     private var liveHasTranscript = false
@@ -203,7 +207,8 @@ final class AppController {
             self.showInPanel(prompt: "Spoken reply (audio unavailable)", clean)
         }
         speaker.playIntegratedWAV = { [weak self] data, rate, onFinished in
-            guard let self else { return false }
+            // A press that turns out to be a shortcut stops its microphone, and would cut the sentence off.
+            guard let self, !self.pttActive else { return false }
             return self.mic.playWAVData(data, rate: rate, onFinished: onFinished)
         }
         speaker.stopIntegratedPlayback = { [weak self] in
@@ -217,7 +222,7 @@ final class AppController {
     // MARK: - Lifecycle & Live Settings Apply
 
     func start() {
-        hotkeysActive = inputMonitor.start()
+        inputMonitor.start()
         hotkeysError = inputMonitor.error
         link?.start()
         Task {
@@ -254,17 +259,12 @@ final class AppController {
         saveConfig()
         if old.sttServerURL != config.sttServerURL { refreshSTTKey() }
 
-        // M12: Changing PTT trigger mid-hold cancels active PTT capture so the mic is never stranded.
-        if old.pushToTalkTrigger != config.pushToTalkTrigger && pttActive {
-            cancelVoiceCapture()
-            setHUD(.idle)
-        }
-
         inputMonitor.updateSettings(
             trigger: config.pushToTalkTrigger,
             holdThresholdMs: config.modifierHoldThresholdMs,
             commandBarShortcut: config.commandBarShortcut
         )
+        hotkeysError = inputMonitor.error
         eosDetector.sensitivity = config.vadSensitivity
         eosDetector.silenceTimeoutSeconds = Double(max(200, config.vadSilenceMs)) / 1000.0
         mic.deviceID = resolvedMicrophoneDeviceID()
@@ -316,15 +316,10 @@ final class AppController {
 
     func refreshPermissionsAndDevices() {
         connection.send(.refreshPermissions)
-        accessibilityGranted = AXPermission.trusted
         micPermission = MicStreamer.permission
         availableMicrophones = AudioDeviceCatalog.inputDevices()
         _ = resolvedMicrophoneDeviceID()
         availableTTSVoices = SpeechPlayer.availableAppleVoices(preferredLocaleIdentifier: config.sttLocaleIdentifier)
-        if !hotkeysActive && accessibilityGranted {
-            hotkeysActive = inputMonitor.start()
-            hotkeysError = inputMonitor.error
-        }
     }
 
     func applyProviderPreset(_ preset: APIProviderPreset) {
@@ -919,6 +914,10 @@ final class AppController {
         }
         let samples = pcm.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
         let lvl = AudioLevel.level(samples)
+        if config.sttBackend == .openAICompatible {
+            pttSpeechDetector.vpioActive = mic.voiceProcessingActive
+            if pttSpeechDetector.feed(rms: AudioLevel.rms(samples), at: clock.now()) == .speechStarted { inputMonitor.wordsHeard() }
+        }
         if case .listening(let txt, _, let live) = hudState {
             setHUD(.listening(transcript: txt, level: lvl, liveMode: live))
         }
@@ -1159,21 +1158,32 @@ final class AppController {
         }
     }
 
-    private func handlePTTBeginPreCapture() {
-        // M2: Do NOT start the microphone on initial modifier-down (<180ms hold threshold) so
-        // ordinary `Ctrl+C`, `Ctrl+R`, and `Ctrl+Click` never touch the mic or flash the orange dot.
+    private func handleTalk(_ effect: HoldToTalk.Effect) {
+        switch effect {
+        // Live Mode already has the microphone, and may be hearing something.
+        case .start: if !isLiveListening { preparePTT() }
+        case .announce: announcePTT()
+        case .cancel: cancelPTT()
+        case .reject:
+            guard pttActive else { return }
+            cancelPTT()
+            showRejected()
+        case .finish(let isSure): handlePTTFinishListening(isSure: isSure)
+        case .confirm: settlePress(true)
+        case .rejectFinished: settlePress(false)
+        }
     }
 
-    private func handlePTTCancelPreCapture() {
-        // H7: Also handles slow-chord cancellation (e.g. hold Control > 180ms then press C or click).
+    private func cancelPTT() {
         guard pttActive else { return }
+        let wasAnnounced = pttAnnounced
         cancelVoiceCapture()
+        guard wasAnnounced else { return }
         setHUD(.idle)
         connection.send(.resumeQueue)
     }
 
-    private func handlePTTStartListening() {
-        pttStartedAt = clock.now()
+    private func announcePTT() {
         guard MicStreamer.permission == .authorized else {
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 Task { @MainActor [weak self] in self?.refreshPermissionsAndDevices() }
@@ -1182,6 +1192,29 @@ final class AppController {
             scheduleAutoDismiss(after: 2.5)
             return
         }
+        if isLiveListening, !pttActive { preparePTT() }
+        guard pttActive else { return }
+        pttAnnounced = true
+        onStatusGlyphAccentChanged?(true)
+        pillDismissTask?.cancel()
+        listeningGate.allowChime()
+        setHUD(.acting(status: "Get ready…"))
+        if mic.isReady, listeningGate.micBecameReady(at: clock.now()) { playReadyChime() }
+    }
+
+    private func settlePress(_ wasMeant: Bool) {
+        pressVerdict?.settle(wasMeant)
+        pressVerdict = nil
+    }
+
+    private func showRejected() {
+        setHUD(.rejected)
+        scheduleAutoDismiss(after: 0.3)
+    }
+
+    private func preparePTT() {
+        guard MicStreamer.permission == .authorized else { return }
+        pttStartedAt = clock.now()
 
         // H5: If Live Mode had a partial utterance in flight, cleanly yield the mic to Push-to-Talk.
         if liveSessionStarted {
@@ -1195,14 +1228,12 @@ final class AppController {
         }
 
         configureMicRouter()
+        pttSpeechDetector = LocalEOSDetector(sensitivity: config.vadSensitivity)
         // Speech starts after the ready chime, so audio buffered before it never joins this clip.
         preRoll = AudioPreRollBuffer(maxChunks: 20)
         pttActive = true
-        onStatusGlyphAccentChanged?(true)
-        pillDismissTask?.cancel()
         remoteSTTPCMBuffer.removeAll(keepingCapacity: true)
-        pttPress = listeningGate.arm()
-        setHUD(.acting(status: "Get ready…"))
+        pttPress = listeningGate.arm(mayChime: false)
 
         if config.sttBackend == .appleDictation {
             startStreamingDictation(liveMode: false)
@@ -1228,12 +1259,13 @@ final class AppController {
         }
     }
 
-    private func handlePTTFinishListening() {
+    /// - Parameter isSure: False if the press may still turn out to have been a shortcut, which `settlePress` then tells.
+    private func handlePTTFinishListening(isSure: Bool) {
         guard pttActive else { return }
         guard listeningGate.isOpen else {
             let heldSeconds = clock.now() - pttStartedAt
             let micSilent = listeningGate.isAwaitingAudio && heldSeconds >= Self.pttSilentMicSeconds
-            handlePTTCancelPreCapture()
+            cancelPTT()
             if micSilent {
                 CtrlLogger.shared.error("audio", "Microphone delivered no audio in \(Int(heldSeconds))s of Push-to-Talk")
                 setHUD(.error("The microphone sent no audio."))
@@ -1255,7 +1287,9 @@ final class AppController {
         }
         pttActive = false
         listeningGate.close()
-        finalizeVoiceAndDispatch(liveMode: false, startedAt: pttStartedAt, hadLivePartial: true)
+        let verdict = isSure ? nil : Verdict()
+        pressVerdict = verdict
+        finalizeVoiceAndDispatch(liveMode: false, startedAt: pttStartedAt, hadLivePartial: true, verdict: verdict)
     }
 
     private func cancelVoiceCapture() {
@@ -1288,8 +1322,9 @@ final class AppController {
         ) { [weak self] text, isFinal in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let hasWords = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if !liveMode, hasWords, self.pttActive { self.inputMonitor.wordsHeard() }
                 if liveMode {
-                    let hasWords = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     self.eosDetector.noteTranscriptUpdate(isFinal: isFinal, hasWords: hasWords)
                     if hasWords { self.liveHasTranscript = true }
                     // Immediate deterministic wake/pause/resume reaction on high-confidence streaming partials
@@ -1364,7 +1399,9 @@ final class AppController {
         releaseSpeechOnceQuiet()
     }
 
-    private func finalizeVoiceAndDispatch(liveMode: Bool, startedAt: Double, hadLivePartial: Bool, wasPaused: Bool = false) {
+    private func finalizeVoiceAndDispatch(
+        liveMode: Bool, startedAt: Double, hadLivePartial: Bool, wasPaused: Bool = false, verdict: Verdict? = nil
+    ) {
         let backend = config.sttBackend
         let activeSession = streamingSTT
         let startTask = streamingStartTask
@@ -1421,8 +1458,16 @@ final class AppController {
                 // Wait for any earlier utterance's transcription to submit first so order is strictly preserved.
                 await previousFinalization?.value
 
+                let wasMeant = await verdict?.value ?? true
+
                 // B3: Drop speech that finished finalizing after an `Esc Esc` kill switch!
                 guard !Task.isCancelled && self.voiceGeneration == gen else { return }
+                guard wasMeant else {
+                    CtrlLogger.shared.info("audio", "Dropped a press that turned out to be a shortcut")
+                    if !self.pttActive { self.showRejected() }
+                    self.connection.send(.resumeQueue)
+                    return
+                }
 
                 let text = sttResult.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1498,35 +1543,25 @@ final class AppController {
     // MARK: - Internals
 
     private func wireInputMonitor() {
-        inputMonitor.onPTTBeginPreCapture = { [weak self] in
-            Task { @MainActor [weak self] in self?.handlePTTBeginPreCapture() }
-        }
-        inputMonitor.onPTTCancelPreCapture = { [weak self] in
-            Task { @MainActor [weak self] in self?.handlePTTCancelPreCapture() }
-        }
-        inputMonitor.onPTTStartListening = { [weak self] in
-            Task { @MainActor [weak self] in self?.handlePTTStartListening() }
-        }
-        inputMonitor.onPTTFinishListening = { [weak self] in
-            Task { @MainActor [weak self] in self?.handlePTTFinishListening() }
-        }
-        inputMonitor.onCommandBarToggle = { [weak self] in
-            Task { @MainActor [weak self] in self?.onCommandBarToggle?() }
-        }
+        inputMonitor.onTalk = { [weak self] in self?.handleTalk($0) }
+        inputMonitor.onCommandBarToggle = { [weak self] in self?.onCommandBarToggle?() }
+        inputMonitor.isBusy = { [weak self] in self?.hasSomethingToStop ?? false }
         inputMonitor.onEscape = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.speaker.isSpeaking || self.speaker.hasPendingSpeech {
-                    self.speaker.stop()
-                }
-                if self.answerDeck.isVisible {
-                    self.dismissHUD()
-                }
-            }
+            guard let self else { return }
+            if self.speaker.isSpeaking || self.speaker.hasPendingSpeech { self.speaker.stop() }
+            if self.answerDeck.isVisible { self.dismissHUD() }
         }
         inputMonitor.onKillSwitch = { [weak self] in
-            Task { @MainActor [weak self] in await self?.stopEverything() }
+            guard let self else { return }
+            Task { await self.stopEverything() }
         }
+    }
+
+    /// Whether Esc or Esc Esc would do anything.
+    private var hasSomethingToStop: Bool {
+        core.isTurnRunning || !core.queuedPreview.isEmpty || !core.watches.isEmpty
+            || speaker.isSpeaking || speaker.hasPendingSpeech || answerDeck.isVisible
+            || isLiveListening || isCapturingVoice || !pendingFinalizations.isEmpty
     }
 
     /// Esc Esc: stops the task, everything waiting, watches that would act by themselves, and Live Listening.

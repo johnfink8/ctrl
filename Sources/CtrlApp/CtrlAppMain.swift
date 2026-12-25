@@ -96,7 +96,7 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         statusLineItem.isEnabled = false
         menu.addItem(statusLineItem)
 
-        stopTaskItem = NSMenuItem(title: "Stop Current Task", action: #selector(handleStopTask), keyEquivalent: ".")
+        stopTaskItem = NSMenuItem(title: "Stop Current Task", action: #selector(handleStopTask), keyEquivalent: "")
         stopTaskItem.target = self
         stopTaskItem.isHidden = true
         menu.addItem(stopTaskItem)
@@ -112,25 +112,25 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         commandBarMenuItem.target = self
         menu.addItem(commandBarMenuItem)
 
-        liveToggleItem = NSMenuItem(title: "Toggle Live Listening", action: #selector(handleToggleLive), keyEquivalent: "l")
+        liveToggleItem = NSMenuItem(title: "Toggle Live Listening", action: #selector(handleToggleLive), keyEquivalent: "")
         liveToggleItem.target = self
         menu.addItem(liveToggleItem)
 
-        ttsToggleItem = NSMenuItem(title: "Speak Replies", action: #selector(handleToggleTTS), keyEquivalent: "s")
+        ttsToggleItem = NSMenuItem(title: "Speak Replies", action: #selector(handleToggleTTS), keyEquivalent: "")
         ttsToggleItem.target = self
         menu.addItem(ttsToggleItem)
 
-        let newThreadItem = NSMenuItem(title: "New Thread", action: #selector(handleNewThread), keyEquivalent: "n")
+        let newThreadItem = NSMenuItem(title: "New Thread", action: #selector(handleNewThread), keyEquivalent: "")
         newThreadItem.target = self
         menu.addItem(newThreadItem)
 
         menu.addItem(.separator())
 
-        let tracesItem = NSMenuItem(title: "Traces & Memory…", action: #selector(handleTraces), keyEquivalent: "t")
+        let tracesItem = NSMenuItem(title: "Traces & Memory…", action: #selector(handleTraces), keyEquivalent: "")
         tracesItem.target = self
         menu.addItem(tracesItem)
 
-        reopenAnswerItem = NSMenuItem(title: "Reopen Last Answer", action: #selector(handleReopenLastAnswer), keyEquivalent: "r")
+        reopenAnswerItem = NSMenuItem(title: "Reopen Last Answer", action: #selector(handleReopenLastAnswer), keyEquivalent: "")
         reopenAnswerItem.target = self
         reopenAnswerItem.isHidden = true
         menu.addItem(reopenAnswerItem)
@@ -139,13 +139,13 @@ final class CtrlAppDelegate: NSObject, NSApplicationDelegate {
         repliesLogItem.target = self
         menu.addItem(repliesLogItem)
 
-        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(handleSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(handleSettings), keyEquivalent: "")
         settingsItem.target = self
         menu.addItem(settingsItem)
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "Quit ctrl", action: #selector(handleQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit ctrl", action: #selector(handleQuit), keyEquivalent: "")
         quitItem.target = self
         menu.addItem(quitItem)
 

@@ -2,8 +2,8 @@ import Foundation
 
 /// Pure, clock-injected gate that holds Push-to-Talk audio back until the ready chime has finished playing.
 ///
-/// 1. `arm()` when the microphone starts. The chime starts once `micBecameReady(at:)` says so or a chunk arrives from a
-///    ready microphone, whichever is sooner. A Bluetooth headset sends digital silence until its call link is up, and
+/// 1. `arm(mayChime:)` when the microphone starts. The chime starts once `micBecameReady(at:)` says so or a chunk arrives
+///    from a ready microphone, whichever is sooner, but not before `allowChime()`. A Bluetooth headset sends digital silence until its call link is up, and
 ///    until then it can neither hear the user nor play the chime. A microphone still not ready `silenceLimitSeconds`
 ///    after its first chunk gets `.playChimeDespiteSilence` so the caller can report it.
 /// 2. Chunks are dropped while the chime plays, so nothing captured before the cue reaches dictation.
@@ -36,6 +36,7 @@ public struct ListeningGate: Equatable, Sendable {
     public let silenceLimitSeconds: Double
     private var state: State = .closed
     private var press: UInt64 = 0
+    private var mayChime = false
 
     public init(chimeTimeoutSeconds: Double, silenceLimitSeconds: Double) {
         self.chimeTimeoutSeconds = chimeTimeoutSeconds
@@ -52,7 +53,8 @@ public struct ListeningGate: Equatable, Sendable {
     }
 
     /// Starts a new press and returns its token, which `chimeEnded(press:)` must present.
-    public mutating func arm() -> UInt64 {
+    public mutating func arm(mayChime: Bool = true) -> UInt64 {
+        self.mayChime = mayChime
         press &+= 1
         state = .awaitingMic(deadline: nil)
         return press
@@ -62,10 +64,15 @@ public struct ListeningGate: Equatable, Sendable {
         state = .closed
     }
 
+    /// Lets the chime play for this press. Ask `micBecameReady(at:)` again if the microphone already is.
+    public mutating func allowChime() {
+        mayChime = true
+    }
+
     /// Call when the microphone can hear the user, which can be well before its first chunk arrives.
     /// Returns `true` when the chime should play now.
     public mutating func micBecameReady(at now: Double) -> Bool {
-        guard case .awaitingMic = state else { return false }
+        guard mayChime, case .awaitingMic = state else { return false }
         state = .chiming(deadline: now + chimeTimeoutSeconds, heardAudio: false)
         return true
     }
@@ -77,7 +84,7 @@ public struct ListeningGate: Equatable, Sendable {
             return .drop
         case .awaitingMic(let silenceDeadline):
             let silenceDeadline = silenceDeadline ?? now + silenceLimitSeconds
-            guard micReady || now >= silenceDeadline else {
+            guard mayChime, micReady || now >= silenceDeadline else {
                 state = .awaitingMic(deadline: silenceDeadline)
                 return .drop
             }

@@ -105,7 +105,11 @@ let package = Package(
         ),
         .target(
             name: "CtrlHotkeys",
-            dependencies: ["CtrlCore", "CtrlSystem"]
+            dependencies: ["CtrlCore"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("Carbon"),
+            ]
         ),
         .target(
             name: "MisakiG2P",
@@ -122,7 +126,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "CtrlApp",
-            dependencies: ["CtrlCore", "CtrlLink", "CtrlSystem", "CtrlHotkeys", "CtrlAudio"],
+            dependencies: ["CtrlCore", "CtrlLink", "CtrlHotkeys", "CtrlAudio"],
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("SystemConfiguration")]
         ),
         .executableTarget(

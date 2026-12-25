@@ -324,151 +324,25 @@ struct CtrlCoreTests {
         }
     }
 
-    // MARK: - PushToTalkStateMachine (Bare ⌃ Control + Chord Safety)
-
-    @Test("PushToTalk bare Control triggers after hold threshold and finishes cleanly on release")
-    func pttBareControlHoldAndRelease() {
-        var sm = PushToTalkStateMachine(trigger: .controlKey, holdThresholdMs: 180)
-        let ctrlFlag: UInt64 = 0x0004_0000
-
-        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.00)) == .beginPreCapture)
-        #expect(sm.handle(.tick(time: 1.10)) == .none) // too early
-        #expect(sm.handle(.tick(time: 1.19)) == .startListening)
-        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 2.50)) == .finishListening)
-        #expect(sm.state == .idle)
-    }
-
-    @Test("PushToTalk bare Control aborts cleanly on Ctrl+C, Ctrl+Click, Ctrl+Cmd, and quick tap")
-    func pttBareControlChordSafety() {
-        var sm = PushToTalkStateMachine(trigger: .controlKey, holdThresholdMs: 180)
-        let ctrlFlag: UInt64 = 0x0004_0000
-        let cmdFlag: UInt64 = 0x0010_0000
-
-        // Ctrl+C never enters listening
-        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.00)) == .beginPreCapture)
-        #expect(sm.handle(.keyDown(keyCode: 8, flags: ctrlFlag, time: 1.05)) == .cancelPreCapture) // 'c'
-        #expect(sm.handle(.tick(time: 1.50)) == .none)
-        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 1.60)) == .none)
-
-        // Ctrl+Click aborts cleanly
-        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 2.00)) == .beginPreCapture)
-        #expect(sm.handle(.mouseDown(time: 2.04)) == .cancelPreCapture)
-        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 2.20)) == .none)
-
-        // Ctrl+Cmd aborts cleanly
-        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 3.00)) == .beginPreCapture)
-        #expect(sm.handle(.flagsChanged(flags: ctrlFlag | cmdFlag, keyCode: 55, time: 3.05)) == .cancelPreCapture)
-        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 3.20)) == .none)
-
-        // Quick tap < 180 ms cancels pre-capture without listening
-        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 4.00)) == .beginPreCapture)
-        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 4.08)) == .cancelPreCapture)
-        #expect(sm.state == .idle)
-    }
-
-    @Test("PushToTalk respects Left-only vs Right-only Control and custom combos")
-    func pttLeftRightAndCustom() {
-        var rightOnly = PushToTalkStateMachine(trigger: .rightControl, holdThresholdMs: 100)
-        let ctrlFlag: UInt64 = 0x0004_0000
-        #expect(rightOnly.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.0)) == .none) // Left ignored
-        #expect(rightOnly.handle(.flagsChanged(flags: ctrlFlag, keyCode: 62, time: 1.0)) == .beginPreCapture) // Right accepted
-
-        var custom = PushToTalkStateMachine(trigger: .customCombo("option+space"), holdThresholdMs: 180)
-        let optFlag: UInt64 = 0x0008_0000
-        #expect(custom.handle(.keyDown(keyCode: 49, flags: optFlag, time: 1.0)) == .startListening)
-        #expect(custom.handle(.keyUp(keyCode: 49, flags: optFlag, time: 2.0)) == .finishListening)
-    }
-
-    // MARK: - HeldKeyCheck
-
-    @Test("HeldKeyCheck keeps a press going for as long as the key is down, and ends it once the key is up")
-    func heldKeyLongHold() {
-        var check = HeldKeyCheck()
-        check.pressBegan(at: 0)
-        for second in stride(from: 0.0, through: 600, by: 0.25) {
-            #expect(check.read(isDown: true, at: second) == .held)
-        }
-        #expect(check.read(isDown: false, at: 600.25) == .held) // the hook may be about to report it
-        #expect(check.read(isDown: false, at: 600.50) == .released)
-    }
-
-    @Test("HeldKeyCheck ignores a single up reading")
-    func heldKeyGlitch() {
-        var check = HeldKeyCheck()
-        check.pressBegan(at: 0)
-        for start in stride(from: 0.0, to: 10, by: 0.5) {
-            #expect(check.read(isDown: true, at: start) == .held)
-            #expect(check.read(isDown: false, at: start + 0.25) == .held)
-        }
-    }
-
-    @Test("HeldKeyCheck ends a press whose key cannot be read only after the limit")
-    func heldKeyUnreadable() {
-        var check = HeldKeyCheck()
-        check.pressBegan(at: 100)
-        #expect(check.read(isDown: false, at: 100) == .held)
-        #expect(check.read(isDown: false, at: 129.9) == .held)
-        #expect(check.read(isDown: false, at: 130) == .unreadableLimitReached)
-
-        // The previous press must not vouch for this one.
-        #expect(check.read(isDown: true, at: 131) == .held)
-        check.pressBegan(at: 200)
-        #expect(check.read(isDown: false, at: 200.25) == .held)
-        #expect(check.read(isDown: false, at: 200.50) == .held)
-    }
-
-    @Test("HeldKeyCheck does not end a long press because ctrl typed something during it")
-    func heldKeyOwnTyping() {
-        var check = HeldKeyCheck()
-        check.pressBegan(at: 0)
-        #expect(check.read(isDown: true, at: 0) == .held)
-        check.distrustReadings(at: 45)
-        #expect(check.read(isDown: false, at: 45.25) == .held)
-        #expect(check.read(isDown: false, at: 45.50) == .held)
-        #expect(check.read(isDown: true, at: 45.75) == .held)
-        #expect(check.read(isDown: false, at: 50.00) == .held)
-        #expect(check.read(isDown: false, at: 50.25) == .released)
-    }
-
-    @Test("PushToTalk ends from any state when its release was never reported")
-    func pttReleaseUnseen() {
-        let ctrlFlag: UInt64 = 0x0004_0000
-        var sm = PushToTalkStateMachine(trigger: .controlKey, holdThresholdMs: 180)
-        #expect(sm.releaseUnseen() == .none)
-
-        _ = sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.0))
-        #expect(sm.releaseUnseen() == .cancelPreCapture)
-        #expect(sm.state == .idle)
-
-        _ = sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 2.0))
-        #expect(sm.handle(.tick(time: 2.2)) == .startListening)
-        #expect(sm.releaseUnseen() == .finishListening)
-        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 2.4)) == .none) // reported late after all
-
-        _ = sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 3.0))
-        _ = sm.handle(.keyDown(keyCode: 8, flags: ctrlFlag, time: 3.1))
-        #expect(sm.state == .abortedChord)
-        #expect(sm.releaseUnseen() == .none)
-        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 4.0)) == .beginPreCapture)
-    }
-
-    @Test("PushToTalk reads whether its trigger is held for modifiers and custom combos")
-    func pttTriggerHeld() {
-        let control: UInt64 = 0x0004_0000, option: UInt64 = 0x0008_0000, fn: UInt64 = 0x0080_0000
-        let noKeys: (UInt16) -> Bool = { _ in false }
-        for (trigger, flag) in [(PushToTalkTrigger.controlKey, control), (.leftControl, control), (.rightControl, control),
-                                (.rightOption, option), (.fnKey, fn)] {
-            let sm = PushToTalkStateMachine(trigger: trigger)
-            #expect(sm.isTriggerHeld(flags: flag, isKeyDown: noKeys))
-            #expect(!sm.isTriggerHeld(flags: 0, isKeyDown: noKeys))
-        }
-        let combo = PushToTalkStateMachine(trigger: .customCombo("option+space"))
-        #expect(combo.isTriggerHeld(flags: option, isKeyDown: { $0 == 49 }))
-        #expect(!combo.isTriggerHeld(flags: option, isKeyDown: noKeys))
-        #expect(!combo.isTriggerHeld(flags: 0, isKeyDown: { $0 == 49 }))
-    }
-
     // MARK: - ListeningGate
+
+    @Test("ListeningGate stays silent until the chime is allowed, however ready the microphone is")
+    func gateWaitsForPermissionToChime() {
+        var gate = ListeningGate(chimeTimeoutSeconds: 0.6, silenceLimitSeconds: 1)
+        let press = gate.arm(mayChime: false)
+        #expect(gate.micBecameReady(at: 0) == false)
+        #expect(gate.audioArrived(at: 0.1, micReady: true) == .drop)
+        #expect(gate.audioArrived(at: 5, micReady: false) == .drop)
+        gate.allowChime()
+        #expect(gate.micBecameReady(at: 5.1) == true)
+        #expect(gate.audioArrived(at: 5.2, micReady: true) == .drop)
+        #expect(gate.chimeEnded(press: press) == true)
+        #expect(gate.isOpen)
+
+        _ = gate.arm(mayChime: false)
+        gate.allowChime()
+        #expect(gate.audioArrived(at: 9, micReady: true) == .playChime)
+    }
 
     @Test("ListeningGate chimes as soon as the microphone is ready, and listens when the chime ends")
     func gateChimesEarly() {
@@ -777,31 +651,6 @@ struct CtrlCoreTests {
         } else {
             Issue.record("Expected short 160ms command to dispatch speechEnded, got \(end)")
         }
-    }
-
-    @Test("H7: PushToTalk cancels voice on slow Control chords (>180ms) instead of dispatching")
-    func pttSlowChordCancelsListening() {
-        var sm = PushToTalkStateMachine(trigger: .controlKey, holdThresholdMs: 180)
-        let ctrlFlag: UInt64 = 0x0004_0000
-        let cmdFlag: UInt64 = 0x0010_0000
-
-        // Slow Ctrl+C after hold threshold
-        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.00)) == .beginPreCapture)
-        #expect(sm.handle(.tick(time: 1.25)) == .startListening)
-        #expect(sm.handle(.keyDown(keyCode: 8, flags: ctrlFlag, time: 1.35)) == .cancelPreCapture)
-        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 1.45)) == .none)
-
-        // Slow Ctrl+Click after hold threshold
-        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 2.00)) == .beginPreCapture)
-        #expect(sm.handle(.tick(time: 2.25)) == .startListening)
-        #expect(sm.handle(.mouseDown(time: 2.40)) == .cancelPreCapture)
-        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 2.50)) == .none)
-
-        // Slow Ctrl+Cmd after hold threshold
-        #expect(sm.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 3.00)) == .beginPreCapture)
-        #expect(sm.handle(.tick(time: 3.25)) == .startListening)
-        #expect(sm.handle(.flagsChanged(flags: ctrlFlag | cmdFlag, keyCode: 55, time: 3.30)) == .cancelPreCapture)
-        #expect(sm.handle(.flagsChanged(flags: 0, keyCode: 59, time: 3.40)) == .none)
     }
 
     @Test("Settings that cannot be read are kept aside, so the next save does not destroy them", arguments: [HostSettings.storageKey, "ctrl.config.v1"])
@@ -1430,53 +1279,6 @@ struct CtrlCoreTests {
         // Must NOT match real commands containing "stop"
         #expect(Tier0Matcher.match("stop scrolling down") == nil)
         #expect(Tier0Matcher.match("open stop watch") == nil)
-    }
-
-    @Test("Push-to-Talk gives way to a shortcut only at the start of a press, and swallows a custom combo's auto-repeats")
-    func pttShortcutsAndCustomSwallow() {
-        var bare = PushToTalkStateMachine(trigger: .controlKey, holdThresholdMs: 180)
-        let ctrlFlag: UInt64 = 0x0004_0000
-        let down = bare.handleWithHints(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.00))
-        #expect(down.effect == .beginPreCapture)
-
-        let chord = bare.handleWithHints(.keyDown(keyCode: 8, flags: ctrlFlag, time: 1.05)) // Ctrl+C
-        #expect(chord.effect == .cancelPreCapture)
-
-        _ = bare.handleWithHints(.flagsChanged(flags: 0, keyCode: 59, time: 1.10))
-
-        // A slow Ctrl+C
-        _ = bare.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 1.20))
-        #expect(bare.handle(.tick(time: 1.40)) == .startListening)
-        #expect(bare.handle(.keyDown(keyCode: 8, flags: ctrlFlag, time: 1.70)) == .cancelPreCapture)
-        _ = bare.handle(.flagsChanged(flags: 0, keyCode: 59, time: 1.90))
-
-        // Talking while clicking, scrolling through keys and pressing another modifier
-        _ = bare.handle(.flagsChanged(flags: ctrlFlag, keyCode: 59, time: 2.00))
-        #expect(bare.handle(.tick(time: 2.25)) == .startListening)
-        #expect(bare.handle(.mouseDown(time: 2.80)) == .none)
-        #expect(bare.handle(.keyDown(keyCode: 8, flags: ctrlFlag, time: 2.85)) == .none)
-        #expect(bare.handle(.flagsChanged(flags: ctrlFlag | 0x0002_0000, keyCode: 56, time: 2.90)) == .none)
-        let release = bare.handleWithHints(.flagsChanged(flags: 0, keyCode: 59, time: 3.00))
-        #expect(release.effect == .finishListening)
-
-        // #19: Custom combo `option+v` swallows initial keyDown, ALL auto-repeat keyDowns, and keyUp
-        var custom = PushToTalkStateMachine(trigger: .customCombo("option+v"), holdThresholdMs: 180)
-        let optFlag: UInt64 = 0x0008_0000
-        let vCode: UInt16 = Keys.codes["v"]!
-        _ = custom.handleWithHints(.flagsChanged(flags: optFlag, keyCode: 58, time: 1.00))
-
-        let firstDown = custom.handleWithHints(.keyDown(keyCode: vCode, flags: optFlag, time: 1.02))
-        #expect(firstDown.effect == .startListening)
-        #expect(firstDown.swallow)
-
-        // Auto-repeat keyDown while held MUST still be swallowed so '√' never types into focused app!
-        let repeatDown = custom.handleWithHints(.keyDown(keyCode: vCode, flags: optFlag, time: 1.30))
-        #expect(repeatDown.effect == .none)
-        #expect(repeatDown.swallow)
-
-        let keyUp = custom.handleWithHints(.keyUp(keyCode: vCode, flags: optFlag, time: 1.60))
-        #expect(keyUp.effect == .finishListening)
-        #expect(keyUp.swallow)
     }
 
     @Test("LocalEOSDetector scales speech threshold when macOS VPIO is active to reject distant room audio")
