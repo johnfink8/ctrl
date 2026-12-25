@@ -1086,6 +1086,42 @@ struct CtrlAgentTests {
         }
     }
 
+    @Test("An update replaces a built-in skill only as long as nobody has changed it")
+    func updatesBuiltInSkills() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("ctrl-built-in-\(UUID())", isDirectory: true), shipped = base.appendingPathComponent("shipped")
+        defer { try? fm.removeItem(at: base) }
+        try fm.createDirectory(at: shipped, withIntermediateDirectories: true)
+        let skills = SkillStore(rootDirectory: base.appendingPathComponent("skills"))
+        func ship(_ body: String) throws -> [String] {
+            try "---\nname: learn-app\ndescription: Built-in.\ncategory: workflow\n---\n\n\(body)".write(to: shipped.appendingPathComponent("learn-app.md"), atomically: true, encoding: .utf8)
+            return try skills.seedBuiltInSkills(from: shipped)
+        }
+        #expect(try ship("First.") == ["learn-app"])
+        #expect(try ship("First.").isEmpty)
+        #expect(try ship("Second.") == ["learn-app"])
+        #expect(try skills.readSkill(name: "learn-app").body == "Second.")
+        #expect(try fm.contentsOfDirectory(atPath: base.appendingPathComponent("skills/.history/learn-app").path).count == 1)
+        #expect(skills.listIndex().skills.map(\.name) == ["learn-app"])
+
+        _ = try skills.writeSkill(name: "learn-app", description: "Mine.", category: .workflow, body: "My way.")
+        #expect(try ship("Third.").isEmpty)
+        #expect(try skills.readSkill(name: "learn-app").body == "My way.")
+    }
+
+    @Test("The learn-app of earlier installs, which left no copy behind, is updated too")
+    func updatesEarlierBuiltIn() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("ctrl-built-in-\(UUID())", isDirectory: true), workflows = base.appendingPathComponent("skills/workflows")
+        defer { try? fm.removeItem(at: base) }
+        try fm.createDirectory(at: workflows, withIntermediateDirectories: true)
+        let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        try fm.copyItem(at: project.appendingPathComponent("Tests/CtrlAgentTests/Fixtures/learn-app-december-24.md"), to: workflows.appendingPathComponent("learn-app.md"))
+        let skills = SkillStore(rootDirectory: base.appendingPathComponent("skills"))
+        #expect(try skills.seedBuiltInSkills(from: project.appendingPathComponent("skills")) == ["learn-app"])
+        #expect(try fm.contents(atPath: workflows.appendingPathComponent("learn-app.md").path) == Data(contentsOf: project.appendingPathComponent("skills/learn-app.md")))
+    }
+
     @Test("Skill review fixes: inline preferences, safe seeding, isolated backups, menu arrows, whole-bullet dedup, symlinks, read cap, chunked migration (#2,#3,#5,#8,#10,#11,#12,#15,#16)")
     func skillStoreHardeningAllReviewFindings() throws {
         let fm = FileManager.default

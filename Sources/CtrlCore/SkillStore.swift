@@ -786,34 +786,52 @@ public final class SkillStore: Sendable {
 
     // MARK: - Seeding & Resilient Legacy SQLite Migration (#3, #16)
 
-    /// Seeds bundled default skills (such as `learn-app.md`) into `rootDirectory` ONLY when neither
-    /// a skill with the same slug NOR any file at the target path (even if unparseable or renamed) already exists!
+    /// `learn-app` as it was put into skill folders before ctrl kept a copy of what it put there.
+    private static let shippedWithoutCopy: Set<String> = [
+        "d6435bfc3c50641516997254c8352609fe064e732928a23e22bd770cef2eeb9d",
+        "84ddfed06db027e9532520e4e1edf644c7c075e13be10e7237eefc3834ea8cd9",
+        "0ef813147adad83091bdb0b6194ef6121ef54946e4c1300831c6f2f68783934a",
+    ]
+
+    /// Adds the built-in skills that are missing, and updates those that are still exactly as ctrl put them there.
+    /// One that the user or ctrl has changed stays as it is, and so does anything else in its place, even a file that cannot be parsed.
     @discardableResult
     public func seedBuiltInSkills(from directory: URL) throws -> [String] {
         let fm = FileManager.default
-        let resolvedSrc = directory.resolvingSymlinksInPath()
-        guard fm.fileExists(atPath: resolvedSrc.path) else { return [] }
-        let items = try fm.contentsOfDirectory(at: resolvedSrc, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        let source = directory.resolvingSymlinksInPath()
+        guard fm.fileExists(atPath: source.path) else { return [] }
+        let builtIns = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
             .filter { $0.pathExtension.lowercased() == "md" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
 
-        let existingNames = Set(listIndex().skills.map(\.name))
-        let existingFilenames = Set(discoverMarkdownFiles(in: resolvedRootDirectory).files.map { $0.lastPathComponent.lowercased() })
+        let names = Set(listIndex().skills.map(\.name))
+        let files = discoverMarkdownFiles(in: resolvedRootDirectory).files
+        let copies = resolvedRootDirectory.appendingPathComponent(".built-in", isDirectory: true)
         var seeded: [String] = []
-        for src in items {
-            let doc = try parseFile(at: src)
-            let slug = doc.metadata.name
-            let dst = defaultFileURL(for: slug, category: doc.metadata.category)
-            // #3: Refuse to overwrite if slug already exists OR target file exists OR `<slug>.md` already sits anywhere in skills!
-            if existingNames.contains(slug)
-                || fm.fileExists(atPath: dst.path)
-                || existingFilenames.contains("\(slug).md") {
-                continue
+        for builtIn in builtIns {
+            let metadata = try parseFile(at: builtIn).metadata, slug = metadata.name
+            let new = try Data(contentsOf: builtIn)
+            let copy = copies.appendingPathComponent("\(slug).md")
+            var target = defaultFileURL(for: slug, category: metadata.category)
+            if let installed = files.first(where: { $0.lastPathComponent.lowercased() == "\(slug).md" }) {
+                let now = try Data(contentsOf: installed)
+                if now != new {
+                    let untouched = fm.fileExists(atPath: copy.path)
+                        ? try Data(contentsOf: copy) == now
+                        : Self.shippedWithoutCopy.contains(SHA256.hash(data: now).map { String(format: "%02x", $0) }.joined())
+                    guard untouched else { continue }
+                    try backupExistingFile(at: installed, slug: slug)
+                    seeded.append(slug)
+                }
+                target = installed.resolvingSymlinksInPath()
+            } else {
+                guard !names.contains(slug), !fm.fileExists(atPath: target.path) else { continue }
+                seeded.append(slug)
             }
-            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let raw = try String(contentsOf: src, encoding: .utf8)
-            try raw.write(to: dst, atomically: true, encoding: .utf8)
-            seeded.append(slug)
+            for (url, folder) in [(target, target.deletingLastPathComponent()), (copy, copies)] where fm.contents(atPath: url.path) != new {
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                try new.write(to: url, options: .atomic)
+            }
         }
         return seeded
     }

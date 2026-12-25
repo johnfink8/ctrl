@@ -171,6 +171,7 @@ let package = Package(
         .testTarget(
             name: "CtrlAgentTests",
             dependencies: ["CtrlCore", "CtrlSystem", "CtrlInference", "CtrlAgent"],
+            exclude: ["Fixtures"],
             swiftSettings: testSwiftSettings,
             linkerSettings: testLinkerSettings
         ),
