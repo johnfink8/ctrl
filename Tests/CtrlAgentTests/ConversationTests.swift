@@ -316,7 +316,7 @@ struct ConversationTests {
 
     // MARK: - The Journal
 
-    @Test("The journal is written with the same tools, keeps what was learned, and leaves the conversation alone")
+    @Test("The journal is written with the same tools and thinking, keeps what was learned, and leaves the conversation alone")
     func writesJournal() async throws {
         let lab = try Lab()
         let model = ScriptedInferenceBackend([
@@ -343,6 +343,7 @@ struct ConversationTests {
         #expect(try lab.skills.readSkill(name: "ghostty").metadata.bundleIDs == ["com.mitchellh.ghostty"])
 
         #expect(model.recordedTools[1] == model.recordedTools[0])
+        #expect(model.recordedOptions[1].enableThinking && model.recordedOptions[0].enableThinking)
         #expect(model.recordedOptions[1].maxTokens == nil)
         #expect(Self.text(model.recordedRequests[1].last).contains("Write your journal since 20"))
         #expect(try await agent.tidyUp() == nil, "nothing happened since")

@@ -259,9 +259,9 @@ extension TurnCoordinator {
         let instructions = try (journalPrompt ?? PromptLoader.load("journal.md"))
             .replacingOccurrences(of: "{since}", with: ThreadSession.minute(start))
         thread.prepare(for: modelIdentity)
-        // The tools stay the same, so that the server can reuse what it has already read.
+        // Tools and thinking stay as they are in the conversation, or the server cannot reuse what it has already read.
         var messages = thread.fullMessages + [.userText([skillsText, instructions].filter { !$0.isEmpty }.joined(separator: "\n\n"))]
-        let options = ChatRequestOptions(model: config.modelID, enableThinking: false, silenceLimitSeconds: silenceLimit)
+        let options = ChatRequestOptions(model: config.modelID, enableThinking: config.thinkingMode == .on, silenceLimitSeconds: silenceLimit)
         var response = try await collectStream(messages: messages, options: options, onEvent: nil)
         try Task.checkCancellation()
         hasBeenRead = true
