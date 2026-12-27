@@ -58,6 +58,7 @@ fi
 echo "==> Updating $APP_DIR in place (preserving bundle inode for macOS TCC / Local Network)..."
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$PRODUCT"
+cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/NOTICE" "$ROOT_DIR/THIRD-PARTY-NOTICES.md" "$RESOURCES_DIR/"
 rm -rf "$RESOURCES_DIR/prompts" "$RESOURCES_DIR/skills" "$RESOURCES_DIR/speech"
 if [[ "$PRODUCT" == "CtrlCoreApp" ]]; then
   mkdir "$RESOURCES_DIR/prompts" "$RESOURCES_DIR/skills"
