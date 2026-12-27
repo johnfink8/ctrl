@@ -447,8 +447,8 @@ struct CtrlAgentTests {
         #expect(results[9].contains("this exact call 5 times"))
     }
 
-    @Test("Tier 0 stop command releases held input immediately")
-    func tier0StopReleasesHeldInput() async throws {
+    @Test("Saying stop releases held input immediately")
+    func stopReleasesHeldInput() async throws {
         let mock = ScriptedInferenceBackend([])
         let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Finder", bundleID: "com.apple.finder", elements: []))
         let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")

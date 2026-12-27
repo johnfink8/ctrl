@@ -182,7 +182,6 @@ final class ConnectCommand {
                 return
             }
             heard(answer.speech)
-        case .instant(let status): print(status)
         case .ignored: note("Ignored.")
         case .cancelled(let reason):
             note("Stopped (\(reason.rawValue)).")

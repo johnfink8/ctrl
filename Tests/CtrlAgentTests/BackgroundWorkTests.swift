@@ -206,7 +206,7 @@ struct BackgroundWorkTests {
         await lab.desktop.setActionSeconds(0.2)
         async let stopped = lab.agent.runTurn(userText: "open Safari", captureAX: false)
         for _ in 0..<400 where lab.model.recordedRequests.isEmpty { try await Task.sleep(for: .milliseconds(1)) }
-        await lab.agent.cancelCurrentTurn(reason: "Tier 0 stop command")
+        await lab.agent.cancelCurrentTurn(reason: "the user said stop")
         #expect(await stopped.status == .cancelled)
         #expect(!lab.asked[0].contains(note))
 

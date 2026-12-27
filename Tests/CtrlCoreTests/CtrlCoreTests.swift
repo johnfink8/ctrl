@@ -700,7 +700,7 @@ struct CtrlCoreTests {
         #expect(LiveVoiceCommand.match("Hide control") == .dismissHUD)
         #expect(LiveVoiceCommand.match("dismiss ctrl") == .dismissHUD)
         #expect(LiveVoiceCommand.match("clear control") == .dismissHUD)
-        // Must not fire inside normal sentences or bare "mute" (which is Tier 0 system audio mute)
+        // Must not fire inside normal sentences or bare "mute" (which means the sound)
         #expect(LiveVoiceCommand.match("mute") == nil)
         #expect(LiveVoiceCommand.match("can you pause control of the window") == nil)
         #expect(LiveVoiceCommand.match("open Claude and show me the review") == nil)
@@ -1267,7 +1267,7 @@ struct CtrlCoreTests {
         #expect((firedAt ?? 99) <= 0.36)
     }
 
-    @Test("LocalEOSDetector.forceStartSpeaking preserves short barge-in interrupts and Tier0Matcher catches punctuated stops (#6)")
+    @Test("LocalEOSDetector.forceStartSpeaking preserves short barge-in interrupts and StopCommand catches punctuated stops (#6)")
     func forceStartSpeakingAndInterruptPhrases() {
         var eos = LocalEOSDetector(sensitivity: 0.5, silenceTimeoutMs: 600, minSpeechDurationMs: 120)
         eos.forceStartSpeaking(at: 1.00, priorSpeechSeconds: 0.12)
@@ -1281,21 +1281,24 @@ struct CtrlCoreTests {
             Issue.record("Expected short barge-in utterance to finish as speechEnded, got \(end)")
         }
 
-        #expect(Tier0Matcher.match("stop talking") == .cancel)
-        #expect(Tier0Matcher.match("Be quiet!") == .cancel)
-        #expect(Tier0Matcher.match("shut up") == .cancel)
-        #expect(Tier0Matcher.match("stop speaking") == .cancel)
-        #expect(Tier0Matcher.match("quiet") == .cancel)
+        #expect(StopCommand.matches("stop talking"))
+        #expect(StopCommand.matches("Be quiet!"))
+        #expect(StopCommand.matches("shut up"))
+        #expect(StopCommand.matches("stop speaking"))
+        #expect(StopCommand.matches("quiet"))
         // #6: Punctuated / comma / repeated spoken stops from Apple dictation
-        #expect(Tier0Matcher.match("OK, stop.") == .cancel)
-        #expect(Tier0Matcher.match("Okay, stop.") == .cancel)
-        #expect(Tier0Matcher.match("Okay, stop there.") == .cancel)
-        #expect(Tier0Matcher.match("Stop, stop!") == .cancel)
-        #expect(Tier0Matcher.match("Stop it.") == .cancel)
-        #expect(Tier0Matcher.match("OK, stop, stop there!") == .cancel)
+        #expect(StopCommand.matches("OK, stop."))
+        #expect(StopCommand.matches("Okay, stop."))
+        #expect(StopCommand.matches("Okay, stop there."))
+        #expect(StopCommand.matches("Stop, stop!"))
+        #expect(StopCommand.matches("Stop it."))
+        #expect(StopCommand.matches("OK, stop, stop there!"))
         // Must NOT match real commands containing "stop"
-        #expect(Tier0Matcher.match("stop scrolling down") == nil)
-        #expect(Tier0Matcher.match("open stop watch") == nil)
+        #expect(!StopCommand.matches("stop scrolling down"))
+        #expect(!StopCommand.matches("open stop watch"))
+        for request in ["back", "scroll down", "next tab", "mute", "volume up"] {
+            #expect(!StopCommand.matches(request), "\(request) is for the model")
+        }
     }
 
     @Test("LocalEOSDetector scales speech threshold when macOS VPIO is active to reject distant room audio")

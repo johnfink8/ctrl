@@ -391,7 +391,7 @@ final class AppController {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         // The core tells the model how much of it was heard. Saying the rest now would talk past what the user just said.
-        let saidStop = Tier0Matcher.match(text) == .cancel
+        let saidStop = StopCommand.matches(text)
         let unheard = source == .commandBar ? [] : speaker.stop(userSpoke: !saidStop)
 
         // Instant local voice recourse (works in both Live Mode and Push-to-Talk).
@@ -600,9 +600,6 @@ final class AppController {
         case .ignored:
             // Non-ctrl room audio in Live Mode: disappear invisibly with zero "Done" flash, speech, or panel.
             if !isCapturingVoice { setHUD(.idle) }
-        case .instant(let status):
-            setHUD(.acting(status: status))
-            scheduleAutoDismiss(after: 0.9)
         case .cancelled(let reason):
             if reason == .listeningPaused || isLivePaused {
                 setHUD(.acting(status: isLiveListening ? "Paused — say \"resume control\"" : "Paused"))

@@ -1,15 +1,7 @@
 import Foundation
 
-/// Tier 0 deterministic local instant command (0 ms, zero LLM roundtrip).
-/// Exact-match only so compound utterances ("scroll down and click Submit") always route to Tier 1 LLM.
-public enum Tier0Action: Equatable, Sendable {
-    case cancel
-    /// Responsive viewport-relative page scroll (`direction`: `+1` down, `-1` up; `fraction`: e.g. `0.85`; `pages`: repeat count).
-    case scrollPage(direction: Int, fraction: Double = 0.85, pages: Int = 1)
-    case keyChord(String)
-}
-
-public enum Tier0Matcher {
+/// The user telling ctrl to stop, which works at once and without the model. Everything else they say is for the model to understand.
+public enum StopCommand {
     private static let stopCoreWords: Set<String> = ["stop", "cancel", "abort", "quiet", "hush"]
     private static let stopFillerWords: Set<String> = [
         "ok", "okay", "hey", "ctrl", "control", "stop", "cancel", "abort",
@@ -17,52 +9,27 @@ public enum Tier0Matcher {
         "there", "it", "now", "please", "wait", "hold", "on", "never", "mind", "nevermind",
     ]
 
-    public static func match(_ rawInput: String) -> Tier0Action? {
+    public static func matches(_ rawInput: String) -> Bool {
         // Strip ALL punctuation (including internal commas from Apple dictation like "OK, stop.")
         // and collapse whitespace so spoken interrupts match reliably.
         let words = rawInput
             .lowercased()
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
-        guard !words.isEmpty else { return nil }
+        guard !words.isEmpty else { return false }
         let normalized = words.joined(separator: " ")
 
         switch normalized {
         case "stop", "cancel", "abort", "never mind", "nevermind",
              "quiet", "be quiet", "shut up", "stop talking", "stop speaking", "hush",
              "stop it", "stop there", "ok stop", "okay stop", "ok stop there", "okay stop there":
-            return .cancel
-        case "scroll down", "page down":
-            return .scrollPage(direction: 1, fraction: 0.85, pages: 1)
-        case "scroll up", "page up":
-            return .scrollPage(direction: -1, fraction: 0.85, pages: 1)
-        case "scroll all the way down", "scroll to bottom", "scroll to the bottom", "go to bottom":
-            return .scrollPage(direction: 1, fraction: 1.0, pages: 12)
-        case "scroll all the way up", "scroll to top", "scroll to the top", "go to top":
-            return .scrollPage(direction: -1, fraction: 1.0, pages: 12)
-        case "next tab":
-            return .keyChord("control+tab")
-        case "previous tab", "prev tab", "last tab":
-            return .keyChord("control+shift+tab")
-        case "go back", "back":
-            return .keyChord("cmd+[")
-        case "go forward", "forward":
-            return .keyChord("cmd+]")
-        case "mute", "unmute", "toggle mute":
-            return .keyChord("mute")
-        case "volume up":
-            return .keyChord("volumeup")
-        case "volume down":
-            return .keyChord("volumedown")
+            return true
         default:
             // Catch repeated / conversational spoken interrupts ("stop, stop", "ok, stop stop there", "please stop it")
             // without matching real commands that contain action words ("stop scrolling", "open stop").
-            if words.count <= 6,
-               words.contains(where: { stopCoreWords.contains($0) }),
-               words.allSatisfy({ stopFillerWords.contains($0) }) {
-                return .cancel
-            }
-            return nil
+            return words.count <= 6
+                && words.contains { stopCoreWords.contains($0) }
+                && words.allSatisfy { stopFillerWords.contains($0) }
         }
     }
 }

@@ -1550,7 +1550,6 @@ public enum TurnStatus: String, Codable, Equatable, Sendable {
     case completed
     /// `live-mic` utterance classified as background audio / not addressed to `ctrl` (zero tools, zero output, rolled back from Zone 2).
     case ignored
-    case tier0Executed = "tier0"
     case cancelled
     case failed
 }
@@ -1628,8 +1627,8 @@ public struct AgentLimits: Sendable {
 
 // MARK: - Serialized TurnCoordinator Actor
 
-/// Strictly serialized coordinator owning the conversation, which it picks up where it was left, Tier 0 matcher,
-/// Tier 1 tool loop, real-frontmost-app `SafetyGate`, focus-drift guard, `Esc Esc` killswitch hook,
+/// Strictly serialized coordinator owning the conversation, which it picks up where it was left, the tool loop,
+/// real-frontmost-app `SafetyGate`, focus-drift guard, `Esc Esc` killswitch hook,
 /// and SQLite trace recording.
 public actor TurnCoordinator {
     public internal(set) var inference: InferenceBackend
@@ -1822,20 +1821,20 @@ public actor TurnCoordinator {
     ) async -> TurnResult {
         let userText = words.text
         let inputSource = words.source
-        // Tier 0 `"stop"` / `"cancel"` preempts any running turn immediately without waiting in the queue!
-        if inputSource.isUser && Tier0Matcher.match(userText) == .cancel {
-            await cancelCurrentTurn(reason: "Tier 0 stop command")
+        // Stopping doesn't wait for the running turn.
+        if inputSource.isUser && StopCommand.matches(userText) {
+            await cancelCurrentTurn(reason: "the user said stop")
             let traceID = Self.newTraceID()
             recordTraceSafe(
                 traceID: traceID, userText: userText, frontApp: nil,
                 promptTokens: 0, cachedTokens: 0, completionTokens: 0,
                 ttftMs: 0, totalMs: 0,
-                toolInvocations: [RecordedToolInvocation(name: "tier0", rawArguments: userText, ok: true, detail: "Stopped.")],
+                toolInvocations: [RecordedToolInvocation(name: "stop", rawArguments: userText, ok: true, detail: "Stopped.")],
                 status: .cancelled, error: nil
             )
             return TurnResult(
                 traceID: traceID, status: .cancelled, answerText: "Stopped.",
-                toolInvocations: [RecordedToolInvocation(name: "tier0", rawArguments: userText, ok: true, detail: "Stopped.")],
+                toolInvocations: [RecordedToolInvocation(name: "stop", rawArguments: userText, ok: true, detail: "Stopped.")],
                 steps: 0, promptTokens: 0, cachedTokens: 0,
                 completionTokens: 0, firstTTFTMs: 0, totalMs: 0, error: nil, hadPreToolNarration: false
             )
@@ -1882,7 +1881,7 @@ public actor TurnCoordinator {
         midTurnInbox.removeAll()
         if result.status == .cancelled { stoppedRequest = cancelReason != nil && !isShuttingDown }
         if !isShuttingDown { requestUnderWay = nil }
-        if result.status != .tier0Executed { await save() }
+        await save()
         return result
     }
 
@@ -1922,26 +1921,6 @@ public actor TurnCoordinator {
         await environment.resetCancellation()
         let tStart = DispatchTime.now().uptimeNanoseconds
         let traceID = Self.newTraceID()
-
-        // 1. Tier 0 deterministic instant commands (0 ms, zero LLM call), only for what the user said
-        if inputSource.isUser, let tier0 = Tier0Matcher.match(userText) {
-            let outcome = await executeTier0(tier0)
-            let totalMs = elapsedMs(since: tStart)
-            let inv = RecordedToolInvocation(name: "tier0", rawArguments: userText, ok: outcome.ok, detail: outcome.detail)
-            recordTraceSafe(
-                traceID: traceID, userText: userText, frontApp: nil,
-                promptTokens: 0, cachedTokens: 0, completionTokens: 0,
-                ttftMs: 0, totalMs: totalMs, toolInvocations: [inv],
-                status: .tier0Executed, error: outcome.ok ? nil : outcome.detail
-            )
-            return TurnResult(
-                traceID: traceID, status: .tier0Executed, answerText: outcome.detail,
-                toolInvocations: [inv], steps: 0,
-                promptTokens: 0, cachedTokens: 0, completionTokens: 0,
-                firstTTFTMs: 0, totalMs: totalMs, error: outcome.ok ? nil : outcome.detail,
-                hadPreToolNarration: false
-            )
-        }
 
         await wakeUp()
         let finishedWork = await background?.takeFinished(startingTurn: true) ?? []
@@ -2177,7 +2156,7 @@ public actor TurnCoordinator {
         var lastStepHadFailure = false
         var step = 0
 
-        // 3. Tier 1 loop: the model decides when it is done.
+        // The model decides when it is done.
         while true {
             step += 1
             let thisStep = step
@@ -3780,18 +3759,6 @@ public actor TurnCoordinator {
             readSensitive: sensitive,
             visionAttachment: (fresh.shotID, fresh.jpeg, caption, fresh.frameHash)
         )
-    }
-
-    private func executeTier0(_ action: Tier0Action) async -> ToolExecutionResult {
-        switch action {
-        case .cancel:
-            await environment.releaseHeldInput()
-            return ToolExecutionResult(ok: true, detail: "Stopped.", via: "tier0")
-        case .scrollPage(let direction, let fraction, let pages):
-            return await environment.scrollPage(direction: direction, fraction: fraction, pages: pages)
-        case .keyChord(let combo):
-            return await environment.keyChord(combo, repeatCount: 1)
-        }
     }
 
     /// Asks the model for its next step, making room first if the conversation has filled up what it can read.

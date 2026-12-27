@@ -97,8 +97,6 @@ public enum TurnOutcome: Codable, Equatable, Sendable {
     case answered(Answer)
     /// Room noise that was not meant for ctrl.
     case ignored
-    /// A simple command, such as "scroll down", done without the model.
-    case instant(String)
     case cancelled(Cancellation)
     case failed(String)
 }

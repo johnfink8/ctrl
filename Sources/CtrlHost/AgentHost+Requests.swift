@@ -12,13 +12,13 @@ extension AgentHost {
         guard !text.isEmpty else { return }
 
         // "Stop" always works, ahead of every other check.
-        if Tier0Matcher.match(text) == .cancel {
+        if StopCommand.matches(text) {
             if stopBackgroundWorkIfQuiet() { return dropWaiting() }
             let flash = stoppedFlash()
             dropWaiting()
             speech.stop()
             if let coordinator {
-                Task { await coordinator.cancelCurrentTurn(reason: "Tier 0 stop command") }
+                Task { await coordinator.cancelCurrentTurn(reason: "the user said stop") }
             }
             send(.flash(flash))
             return
@@ -239,8 +239,6 @@ extension AgentHost {
             ))))
         case .ignored:
             send(.turnEnded(.ignored))
-        case .tier0Executed:
-            send(.turnEnded(.instant(result.answerText)))
         case .cancelled:
             let reason = cancellation(result)
             send(.turnEnded(.cancelled(reason)))

@@ -87,7 +87,7 @@ struct TracesInspectorView: View {
 
     private func statusColor(_ status: String) -> Color {
         switch status {
-        case "completed", "tier0": return .green
+        case "completed": return .green
         case "awaiting_confirmation": return .orange
         case "cancelled": return .secondary
         default: return .red
