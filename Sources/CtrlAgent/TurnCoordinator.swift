@@ -614,6 +614,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
 
         let captureScope: CaptureScope
         var cropNorm1000: NormalizedCropRect? = nil
+        var cropRect: CGRect? = nil
 
         switch scope {
         case "window":
@@ -634,13 +635,14 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 captureScope = .appWindow(pid: targetApp.processIdentifier)
                 cropNorm1000 = crop
             } else if let sid = explicitShotID, let shot = resolveShot(sid) {
+                let tl = shot.mapping.norm1000ToGlobal(crop.x, crop.y)
+                let br = shot.mapping.norm1000ToGlobal(crop.x + crop.w, crop.y + crop.h)
+                let rect = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
                 if shot.cropped, let pid = shot.targetPID {
                     captureScope = .appWindow(pid: pid)
-                    cropNorm1000 = crop
+                    cropRect = rect
                 } else {
-                    let tl = shot.mapping.norm1000ToGlobal(crop.x, crop.y)
-                    let br = shot.mapping.norm1000ToGlobal(crop.x + crop.w, crop.y + crop.h)
-                    captureScope = .region(CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y))
+                    captureScope = .region(rect)
                 }
             } else {
                 let mapping = Displays.mapping(for: Displays.main)
@@ -661,26 +663,10 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 return ToolExecutionResult(ok: false, errorCode: "invalid_crop", detail: "Element #\(entry.info.n ?? 0) has no valid on-screen bounding box.", via: "none")
             }
             let padded = frame.insetBy(dx: -paddingPt, dy: -paddingPt)
-            // If the element sits inside its app's active window, capture that window directly and crop
-            // so occluded windows still capture cleanly without switching focus away from Antigravity.
-            if let win = Apps.activeWindowBounds(pid: entry.snapshot.pid), win.w > 2, win.h > 2 {
-                let winRect = CGRect(x: win.x, y: win.y, width: win.w, height: win.h)
-                if winRect.insetBy(dx: -2, dy: -2).contains(frame) {
-                    let clipped = padded.intersection(winRect)
-                    if !clipped.isNull, clipped.width >= 2, clipped.height >= 2 {
-                        captureScope = .appWindow(pid: entry.snapshot.pid)
-                        cropNorm1000 = NormalizedCropRect(
-                            x: Double((clipped.minX - winRect.minX) / winRect.width) * 1000.0,
-                            y: Double((clipped.minY - winRect.minY) / winRect.height) * 1000.0,
-                            w: Double(clipped.width / winRect.width) * 1000.0,
-                            h: Double(clipped.height / winRect.height) * 1000.0
-                        )
-                    } else {
-                        captureScope = .region(padded)
-                    }
-                } else {
-                    captureScope = .region(padded)
-                }
+            // From its window if it is in there, so that it shows even where another app covers it.
+            if let window = Apps.windowInUse(pid: entry.snapshot.pid), window.area.insetBy(dx: -2, dy: -2).contains(frame) {
+                captureScope = .appWindow(pid: entry.snapshot.pid)
+                cropRect = padded
             } else {
                 captureScope = .region(padded)
             }
@@ -695,6 +681,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 maxEdge: maxEdge,
                 format: .png,
                 cropNorm1000: cropNorm1000,
+                cropRect: cropRect,
                 redactSecureFields: true
             )
             guard let pngData = captured.png, !pngData.isEmpty else {

@@ -9,9 +9,9 @@ import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 public enum CaptureScope: Equatable, Sendable {
-    /// Crop to the frontmost non-self app's windows (fallback to main display if none).
+    /// The window in use in the frontmost app that isn't ctrl, with its pop-ups and whatever covers it (the main display if there is none).
     case frontmostWindow
-    /// Crop to a specific running app's windows.
+    /// The window in use in this app, with its pop-ups, even where another app covers it.
     case appWindow(pid: pid_t)
     /// Whole display (nil = main display).
     case display(CGDirectDisplayID?)
@@ -130,12 +130,124 @@ public final class ScreenCapturer: @unchecked Sendable {
         return CGRect(x: px, y: py, width: pw, height: ph)
     }
 
+    /// What a picture shows, and the area of the screen that is.
+    private struct View {
+        var filter: SCContentFilter
+        var area: DisplayGeometry
+        var cropped: Bool
+        var targetPID: pid_t?
+        /// `area` within the display, or nil if the filter shows exactly `area` by itself.
+        var part: CGRect?
+
+        func configuration(maxEdge: Int?) -> SCStreamConfiguration {
+            let cfg = SCStreamConfiguration()
+            (cfg.width, cfg.height) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: maxEdge)
+            if let part {
+                cfg.sourceRect = part
+            } else {
+                // Otherwise macOS shrinks the picture to fit an open menu in, and positions in it are wrong.
+                cfg.includeChildWindows = false
+            }
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA
+            return cfg
+        }
+    }
+
+    private static func view(of scope: CaptureScope) async throws -> View {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+
+        var targetPID: pid_t?
+        var place: CGRect?
+        var displayID = CGMainDisplayID()
+        switch scope {
+        case .frontmostWindow:
+            if let front = Apps.frontmost, front.processIdentifier != ownPID { targetPID = front.processIdentifier }
+        case .appWindow(let pid):
+            targetPID = pid
+        case .display(let id):
+            if let id { displayID = id }
+        case .region(let rect):
+            guard rect.width >= 2, rect.height >= 2,
+                  rect.origin.x.isFinite, rect.origin.y.isFinite,
+                  rect.width.isFinite, rect.height.isFinite else {
+                throw CaptureError.invalidCrop("Region rect must be at least 2x2 pt.")
+            }
+            place = rect
+        }
+
+        let window = targetPID.flatMap { Apps.windowInUse(pid: $0) }
+        if let place = place ?? window?.frame,
+           let there = content.displays.first(where: { $0.frame.contains(CGPoint(x: place.midX, y: place.midY)) })
+               ?? content.displays.first(where: { $0.frame.intersects(place) }) {
+            displayID = there.displayID
+        }
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
+            throw CaptureError.noDisplay
+        }
+        let whole = Displays.geometry(for: display.displayID)
+        let bounds = CGRect(x: whole.x, y: whole.y, width: whole.widthPt, height: whole.heightPt)
+
+        func part(_ rect: CGRect, _ filter: SCContentFilter) -> View {
+            View(
+                filter: filter,
+                area: DisplayGeometry(
+                    id: whole.id, x: rect.minX, y: rect.minY, widthPt: rect.width, heightPt: rect.height, scale: whole.scale
+                ),
+                cropped: rect != bounds, targetPID: targetPID, part: rect.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+            )
+        }
+
+        if case .appWindow(let pid) = scope {
+            // Only the app's own windows, so that it shows even where another app covers it.
+            if let window, bounds.contains(window.frame) {
+                let shown = content.windows.filter { window.numbers.contains($0.windowID) }
+                if shown.contains(where: { $0.windowID == window.number }) {
+                    return part(window.area.intersection(bounds), SCContentFilter(display: display, including: shown))
+                }
+            }
+            // Partly outside the display, or not on the screen at all, where only the window itself can be captured.
+            let theirs = content.windows.filter {
+                $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width > 50 && $0.frame.height > 50
+            }
+            guard let found = theirs.first(where: { $0.windowID == window?.number }) ?? theirs.first(where: \.isOnScreen) ?? theirs.first else {
+                throw CaptureError.noAppWindow(pid)
+            }
+            return View(
+                filter: SCContentFilter(desktopIndependentWindow: found),
+                area: DisplayGeometry(
+                    id: whole.id, x: found.frame.minX, y: found.frame.minY,
+                    widthPt: found.frame.width, heightPt: found.frame.height, scale: whole.scale
+                ),
+                cropped: true, targetPID: pid, part: nil
+            )
+        }
+
+        let own = content.applications.filter { $0.processID == ownPID }
+        let everything = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
+        if let place {
+            let shown = place.intersection(bounds)
+            guard !shown.isNull, shown.width >= 2, shown.height >= 2 else {
+                throw CaptureError.invalidCrop("Requested region does not intersect the active display.")
+            }
+            return part(shown, everything)
+        }
+        if let area = window?.area, let crop = CaptureGeometry.cropRegion(
+            windows: [(x: area.minX, y: area.minY, w: area.width, h: area.height)], display: whole, pad: 8
+        ) {
+            return part(CGRect(x: crop.x, y: crop.y, width: crop.widthPt, height: crop.heightPt), everything)
+        }
+        return part(bounds, everything)
+    }
+
+    /// `cropNorm1000` is a part of the picture, `cropRect` a part of the screen.
     public func capture(
         scope: CaptureScope = .frontmostWindow,
         maxEdge: Int? = nil,
         format: CaptureFormat = .jpeg,
         jpegQuality: Double = 0.78,
         cropNorm1000: NormalizedCropRect? = nil,
+        cropRect: CGRect? = nil,
         redactSecureFields: Bool = true,
         showsPointer: Bool = false
     ) async throws -> ScreenCaptureResult {
@@ -145,120 +257,21 @@ public final class ScreenCapturer: @unchecked Sendable {
         }
         let start = DispatchTime.now().uptimeNanoseconds
 
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-
-        var targetPID: pid_t?
-        var requestedDisplayID: CGDirectDisplayID = CGMainDisplayID()
-        var explicitRegionRect: CGRect?
-
-        switch scope {
-        case .frontmostWindow:
-            if let front = Apps.frontmost, front.processIdentifier != ownPID {
-                targetPID = front.processIdentifier
-            }
-        case .appWindow(let pid):
-            targetPID = pid
-        case .display(let id):
-            if let id { requestedDisplayID = id }
-        case .region(let rect):
-            guard rect.width >= 2, rect.height >= 2,
-                  rect.origin.x.isFinite, rect.origin.y.isFinite,
-                  rect.width.isFinite, rect.height.isFinite else {
-                throw CaptureError.invalidCrop("Region rect must be at least 2x2 pt.")
-            }
-            explicitRegionRect = rect
-            let center = CGPoint(x: rect.midX, y: rect.midY)
-            if let d = content.displays.first(where: { $0.frame.contains(center) }) ??
-                       content.displays.first(where: { $0.frame.intersects(rect) }) {
-                requestedDisplayID = d.displayID
-            }
-        }
-
-        // If targeting an app, locate the display containing its frontmost normal window.
-        if let pid = targetPID,
-           let w = content.windows.first(where: { $0.owningApplication?.processID == pid && $0.isOnScreen && $0.windowLayer == 0 }),
-           let d = content.displays.first(where: { $0.frame.contains(CGPoint(x: w.frame.midX, y: w.frame.midY)) }) {
-            requestedDisplayID = d.displayID
-        }
-
-        guard let scDisplay = content.displays.first(where: { $0.displayID == requestedDisplayID }) ?? content.displays.first else {
-            throw CaptureError.noDisplay
-        }
-
-        let fullDisplay = Displays.geometry(for: scDisplay.displayID)
-        var area = fullDisplay
-        var cropped = false
-        let filter: SCContentFilter
-        var useSourceRect = false
-
-        // #12: When capturing a specific named app window, use `SCContentFilter(desktopIndependentWindow:)`
-        // so we capture that app's own window buffer even if another window currently covers it on screen.
-        if case .appWindow(let pid) = scope {
-            let candidateWin = content.windows.first {
-                $0.owningApplication?.processID == pid && $0.isOnScreen && $0.windowLayer == 0 &&
-                $0.frame.width > 50 && $0.frame.height > 50
-            } ?? content.windows.first {
-                $0.owningApplication?.processID == pid && $0.windowLayer == 0 &&
-                $0.frame.width > 50 && $0.frame.height > 50
-            }
-            guard let scWin = candidateWin else {
-                throw CaptureError.noAppWindow(pid)
-            }
-            area = DisplayGeometry(
-                id: fullDisplay.id,
-                x: Double(scWin.frame.origin.x),
-                y: Double(scWin.frame.origin.y),
-                widthPt: Double(scWin.frame.size.width),
-                heightPt: Double(scWin.frame.size.height),
-                scale: fullDisplay.scale
+        let view = try await Self.view(of: scope)
+        let area = view.area
+        let cropNorm1000 = cropNorm1000 ?? cropRect.map { rect in
+            let shown = rect.intersection(CGRect(x: area.x, y: area.y, width: area.widthPt, height: area.heightPt))
+            return NormalizedCropRect(
+                x: (shown.minX - area.x) / area.widthPt * 1000, y: (shown.minY - area.y) / area.heightPt * 1000,
+                w: shown.width / area.widthPt * 1000, h: shown.height / area.heightPt * 1000
             )
-            cropped = true
-            filter = SCContentFilter(desktopIndependentWindow: scWin)
-        } else {
-            if let rect = explicitRegionRect {
-                let displayRect = CGRect(x: fullDisplay.x, y: fullDisplay.y, width: fullDisplay.widthPt, height: fullDisplay.heightPt)
-                let clipped = rect.intersection(displayRect)
-                guard !clipped.isNull, clipped.width >= 2, clipped.height >= 2 else {
-                    throw CaptureError.invalidCrop("Requested region does not intersect the active display.")
-                }
-                area = DisplayGeometry(
-                    id: fullDisplay.id,
-                    x: Double(clipped.origin.x),
-                    y: Double(clipped.origin.y),
-                    widthPt: Double(clipped.width),
-                    heightPt: Double(clipped.height),
-                    scale: fullDisplay.scale
-                )
-                cropped = true
-                useSourceRect = true
-            } else if let pid = targetPID {
-                // Finding #10: Crop strictly to the app's frontmost active window (not the union of all windows).
-                if let activeWin = Apps.activeWindowBounds(pid: pid),
-                   let crop = CaptureGeometry.cropRegion(windows: [activeWin], display: fullDisplay, pad: 8) {
-                    area = crop
-                    cropped = (area != fullDisplay)
-                    useSourceRect = cropped
-                }
-            }
-
-            let own = content.applications.filter { $0.processID == ownPID }
-            filter = SCContentFilter(display: scDisplay, excludingApplications: own, exceptingWindows: [])
         }
-
-        let cfg = SCStreamConfiguration()
-        let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: maxEdge)
-        cfg.width = w
-        cfg.height = h
-        if useSourceRect {
-            cfg.sourceRect = CGRect(x: area.x - fullDisplay.x, y: area.y - fullDisplay.y, width: area.widthPt, height: area.heightPt)
-        }
-        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        let cfg = view.configuration(maxEdge: maxEdge)
         cfg.showsCursor = showsPointer
 
         let sampleBuffer: CMSampleBuffer
         do {
-            sampleBuffer = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg)
+            sampleBuffer = try await SCScreenshotManager.captureSampleBuffer(contentFilter: view.filter, configuration: cfg)
         } catch {
             throw CaptureError.captureFailed(error.localizedDescription)
         }
@@ -274,8 +287,8 @@ public final class ScreenCapturer: @unchecked Sendable {
         // Best-effort secure field redaction when Accessibility is granted.
         var secureRects: [CGRect] = []
         if redactSecureFields && AXPermission.trusted {
-            let scanPID = targetPID ?? Apps.frontmost?.processIdentifier
-            if let scanPID, scanPID != ownPID {
+            let scanPID = view.targetPID ?? Apps.frontmost?.processIdentifier
+            if let scanPID, scanPID != ProcessInfo.processInfo.processIdentifier {
                 secureRects = AXSearch.secureFieldFrames(pid: scanPID)
             }
         }
@@ -292,7 +305,7 @@ public final class ScreenCapturer: @unchecked Sendable {
         var finalW = pbW
         var finalH = pbH
         var finalArea = area
-        var finalCropped = cropped
+        var finalCropped = view.cropped
         if let cropNorm1000 {
             let pxRect = try Self.cropNormalizedRect(imageWidth: cgImage.width, imageHeight: cgImage.height, crop: cropNorm1000)
             guard let sub = cgImage.cropping(to: pxRect) else {
@@ -366,103 +379,15 @@ public final class ScreenCapturer: @unchecked Sendable {
 
     private func captureGrid(scope: CaptureScope, maxEdge: Int, cols: Int, rows: Int) async -> ScreenReaction.Look? {
         guard Self.hasPermission else { return nil }
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
-            return nil
-        }
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        var targetPID: pid_t?
-        var requestedDisplayID: CGDirectDisplayID = CGMainDisplayID()
-        var explicitRegionRect: CGRect?
-
-        switch scope {
-        case .frontmostWindow:
-            if let front = Apps.frontmost, front.processIdentifier != ownPID {
-                targetPID = front.processIdentifier
-            }
-        case .appWindow(let pid):
-            targetPID = pid
-        case .display(let id):
-            if let id { requestedDisplayID = id }
-        case .region(let rect):
-            explicitRegionRect = rect
-            let center = CGPoint(x: rect.midX, y: rect.midY)
-            if let d = content.displays.first(where: { $0.frame.contains(center) }) ??
-                       content.displays.first(where: { $0.frame.intersects(rect) }) {
-                requestedDisplayID = d.displayID
-            }
-        }
-
-        if let pid = targetPID,
-           let w = content.windows.first(where: { $0.owningApplication?.processID == pid && $0.isOnScreen && $0.windowLayer == 0 }),
-           let d = content.displays.first(where: { $0.frame.contains(CGPoint(x: w.frame.midX, y: w.frame.midY)) }) {
-            requestedDisplayID = d.displayID
-        }
-        guard let scDisplay = content.displays.first(where: { $0.displayID == requestedDisplayID }) ?? content.displays.first else {
-            return nil
-        }
-
-        let fullDisplay = Displays.geometry(for: scDisplay.displayID)
-        var area = fullDisplay
-        var useSourceRect = false
-        let filter: SCContentFilter
-
-        if case .appWindow(let pid) = scope {
-            let candidateWin = content.windows.first {
-                $0.owningApplication?.processID == pid && $0.isOnScreen && $0.windowLayer == 0 &&
-                $0.frame.width > 50 && $0.frame.height > 50
-            } ?? content.windows.first {
-                $0.owningApplication?.processID == pid && $0.windowLayer == 0 &&
-                $0.frame.width > 50 && $0.frame.height > 50
-            }
-            guard let scWin = candidateWin else { return nil }
-            area = DisplayGeometry(
-                id: fullDisplay.id,
-                x: Double(scWin.frame.origin.x),
-                y: Double(scWin.frame.origin.y),
-                widthPt: Double(scWin.frame.size.width),
-                heightPt: Double(scWin.frame.size.height),
-                scale: fullDisplay.scale
-            )
-            filter = SCContentFilter(desktopIndependentWindow: scWin)
-        } else {
-            if let rect = explicitRegionRect {
-                let displayRect = CGRect(x: fullDisplay.x, y: fullDisplay.y, width: fullDisplay.widthPt, height: fullDisplay.heightPt)
-                let clipped = rect.intersection(displayRect)
-                guard !clipped.isNull, clipped.width >= 2, clipped.height >= 2 else { return nil }
-                area = DisplayGeometry(
-                    id: fullDisplay.id,
-                    x: Double(clipped.origin.x),
-                    y: Double(clipped.origin.y),
-                    widthPt: Double(clipped.width),
-                    heightPt: Double(clipped.height),
-                    scale: fullDisplay.scale
-                )
-                useSourceRect = true
-            } else if let pid = targetPID,
-                      let activeWin = Apps.activeWindowBounds(pid: pid),
-                      let crop = CaptureGeometry.cropRegion(windows: [activeWin], display: fullDisplay, pad: 8) {
-                area = crop
-                useSourceRect = (area != fullDisplay)
-            }
-            let own = content.applications.filter { $0.processID == ownPID }
-            filter = SCContentFilter(display: scDisplay, excludingApplications: own, exceptingWindows: [])
-        }
-
-        let cfg = SCStreamConfiguration()
-        let (w, h) = Mapping.frameSize(widthPt: area.widthPt, heightPt: area.heightPt, scale: area.scale, maxEdge: max(256, maxEdge))
-        cfg.width = w
-        cfg.height = h
-        if useSourceRect {
-            cfg.sourceRect = CGRect(x: area.x - fullDisplay.x, y: area.y - fullDisplay.y, width: area.widthPt, height: area.heightPt)
-        }
-        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        guard let view = try? await Self.view(of: scope) else { return nil }
+        let cfg = view.configuration(maxEdge: max(256, maxEdge))
         cfg.showsCursor = false
 
-        guard let sampleBuffer = try? await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg),
+        guard let sampleBuffer = try? await SCScreenshotManager.captureSampleBuffer(contentFilter: view.filter, configuration: cfg),
               let pb = sampleBuffer.imageBuffer else {
             return nil
         }
-        return Self.lumaGrid(from: pb, cols: cols, rows: rows).map { ScreenReaction.Look(cells: $0, area: area) }
+        return Self.lumaGrid(from: pb, cols: cols, rows: rows).map { ScreenReaction.Look(cells: $0, area: view.area) }
     }
 
     public static func lumaGrid(

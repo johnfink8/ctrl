@@ -101,8 +101,39 @@ public struct Mapping: Equatable, Sendable {
     }
 }
 
+/// One of an app's windows on the screen.
+public struct AppWindow: Equatable, Sendable {
+    public var frame: CGRect
+    public var layer: Int
+    public var title: String
+
+    public init(frame: CGRect, layer: Int = 0, title: String = "") {
+        self.frame = frame
+        self.layer = layer
+        self.title = title
+    }
+}
+
 /// Pure geometry helpers for window cropping, masking, and stacking checks.
 public enum CaptureGeometry {
+    /// Which of an app's windows, front to back, is the one in use, and which are menus and pop-ups over it.
+    /// `focus` is the frame of the window with the focus, if known. Pop-ups have no title, so without it the first window with one is taken.
+    public static func windowInUse(_ windows: [AppWindow], focus: CGRect?) -> (window: Int, popUps: [Int])? {
+        let normal = windows.indices.filter { windows[$0].layer == 0 }
+        let real = normal.filter { windows[$0].frame.width >= 64 && windows[$0].frame.height >= 64 }
+        func near(_ a: CGRect, _ b: CGRect) -> Bool {
+            abs(a.minX - b.minX) <= 2 && abs(a.minY - b.minY) <= 2 && abs(a.width - b.width) <= 2 && abs(a.height - b.height) <= 2
+        }
+        guard let main = focus.flatMap({ focus in normal.first { near(windows[$0].frame, focus) } })
+            ?? real.first(where: { !windows[$0].title.isEmpty }) ?? real.first ?? normal.first else { return nil }
+        let popUps = windows.indices.filter { other in
+            let window = windows[other]
+            return other != main && window.frame.intersects(windows[main].frame)
+                && (window.layer > 0 || (other < main && window.title.isEmpty))
+        }
+        return (main, popUps)
+    }
+
     /// Bounding box of an app's windows grown by `pad` points, rounded outward and clipped to `display`.
     public static func cropRegion(
         windows: [(x: Double, y: Double, w: Double, h: Double)],

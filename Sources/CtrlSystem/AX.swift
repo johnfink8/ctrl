@@ -328,11 +328,41 @@ public enum Apps {
         }
     }
 
-    /// Frontmost real normal window (layer 0, >= 64x64 pt) for a given PID, in Quartz global points.
-    /// Avoids unioning multiple side-by-side windows of the same app into a giant full-screen crop.
-    public static func activeWindowBounds(pid: pid_t) -> (x: Double, y: Double, w: Double, h: Double)? {
-        let all = windowBounds(pid: pid)
-        return all.first(where: { $0.w >= 64 && $0.h >= 64 }) ?? all.first
+    /// The window in use in an app, and the menus and pop-ups open over it.
+    public struct WindowInUse: Sendable {
+        public var number: CGWindowID
+        public var frame: CGRect
+        public var popUps: [(number: CGWindowID, frame: CGRect)]
+
+        public var numbers: Set<CGWindowID> { Set(popUps.map(\.number) + [number]) }
+        public var area: CGRect { popUps.reduce(frame) { $0.union($1.frame) } }
+    }
+
+    /// The window with the focus. The first one in the window list won't do: Safari's suggestions under a field, for one, are a normal
+    /// window as far as macOS is concerned.
+    public static func windowInUse(pid: pid_t) -> WindowInUse? {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let theirs = info.compactMap { w -> (number: CGWindowID, window: AppWindow)? in
+            guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (w[kCGWindowAlpha as String] as? Double) != 0,
+                  let number = w[kCGWindowNumber as String] as? CGWindowID,
+                  let bounds = w[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
+            return (number, AppWindow(
+                frame: frame, layer: w[kCGWindowLayer as String] as? Int ?? 0, title: w[kCGWindowName as String] as? String ?? ""
+            ))
+        }
+        var focus: CGRect?
+        if AXPermission.trusted {
+            let app = AXNode.application(pid: pid, timeout: 0.04)
+            focus = (app.node(kAXFocusedWindowAttribute) ?? app.node(kAXMainWindowAttribute))?.frame
+        }
+        guard let found = CaptureGeometry.windowInUse(theirs.map(\.window), focus: focus) else { return nil }
+        return WindowInUse(
+            number: theirs[found.window].number, frame: theirs[found.window].window.frame,
+            popUps: found.popUps.map { (theirs[$0].number, theirs[$0].window.frame) }
+        )
     }
 
     /// Bounds and `CGWindowNumber` of the frontmost real normal window for a given PID.

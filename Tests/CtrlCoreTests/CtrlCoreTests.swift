@@ -31,6 +31,26 @@ struct CtrlCoreTests {
         #expect(mapping.globalToNorm1000(0, 0) == nil)
     }
 
+    @Test("The window in use is the one with the focus, and menus and untitled windows over it are its pop-ups")
+    func windowInUse() {
+        let suggestions = AppWindow(frame: CGRect(x: 431, y: 643, width: 390, height: 95))
+        let menu = AppWindow(frame: CGRect(x: 774, y: 359, width: 352, height: 446), layer: 101)
+        let page = AppWindow(frame: CGRect(x: 156, y: 30, width: 1201, height: 643), title: "Book a table")
+        let behind = AppWindow(frame: CGRect(x: 200, y: 60, width: 900, height: 600), title: "Downloads")
+        let statusItem = AppWindow(frame: CGRect(x: 900, y: 0, width: 40, height: 30), layer: 25)
+
+        for focus in [page.frame, nil] {
+            let found = CaptureGeometry.windowInUse([statusItem, menu, suggestions, page, behind], focus: focus)
+            #expect(found?.window == 3)
+            #expect(found?.popUps == [1, 2])
+        }
+        let untitled = AppWindow(frame: CGRect(x: 100, y: 40, width: 700, height: 500))
+        #expect(CaptureGeometry.windowInUse([untitled, behind], focus: untitled.frame)?.window == 0)
+        #expect(CaptureGeometry.windowInUse([untitled], focus: nil)?.window == 0)
+        #expect(CaptureGeometry.windowInUse([page, behind], focus: page.frame)?.popUps == [])
+        #expect(CaptureGeometry.windowInUse([statusItem], focus: nil) == nil)
+    }
+
     @Test("CaptureGeometry.cropRegion clips and pads window bounds")
     func cropRegion() {
         let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
