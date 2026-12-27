@@ -2508,6 +2508,31 @@ struct CtrlAgentTests {
         #expect(finalRes.unheardWords.map(\.text) == ["also open Safari"])
     }
 
+    @Test("Nothing the user says is lost while a request ends: words that are taken in are either answered or handed back")
+    func wordsWhileATurnEnds() async throws {
+        let coord = try TurnCoordinator(
+            inference: ScriptedInferenceBackend([ChatResponse(content: "{\"speak\":\"Hi.\",\"print\":\"\"}", finishReason: "stop")]),
+            environment: FixtureDesktopEnvironment(initial: .init(appName: "Finder", bundleID: "com.apple.finder", elements: [])),
+            store: try CtrlStore(path: ":memory:"),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-ending-\(UUID().uuidString)")),
+            systemPrompt: "System."
+        )
+        let talking = Task {
+            var taken: [String] = []
+            var count = 0
+            while !Task.isCancelled {
+                count += 1
+                if await coord.hear(UserWords("words \(count)")) { taken.append("words \(count)") }
+            }
+            return taken
+        }
+        let result = await coord.runTurn(userText: "Say hi", captureAX: false)
+        talking.cancel()
+        let taken = await talking.value
+        #expect(!taken.isEmpty)
+        #expect(result.unheardWords.map(\.text) == taken)
+    }
+
     @Test("Wider AX exposure: UTF-16 text range resolution, ax_text dispatch, and HID navigation key flags")
     func widerAXExposureAndKeyboardNavigation() async throws {
         // 1. UTF-16 line & substring range resolution (including emoji surrogate pairs & blank lines)

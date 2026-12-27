@@ -1633,12 +1633,13 @@ public actor TurnCoordinator {
         activeWorkTask = workTask
 
         var result = await workTask.value
-        // Whatever the user said too late for the model to hear goes back to the caller, however the turn ended.
-        result.unheardWords = midTurnInbox
-        midTurnInbox.removeAll()
         if result.status == .cancelled { stoppedRequest = cancelReason != nil && !isShuttingDown }
         if !isShuttingDown { requestUnderWay = nil }
         await save()
+        // Whatever the user said too late for the model to hear goes back to the caller, however the turn ended.
+        // Nothing may be awaited from here on: words are taken in until the turn is over, and would be left behind.
+        result.unheardWords = midTurnInbox
+        midTurnInbox.removeAll()
         return result
     }
 
