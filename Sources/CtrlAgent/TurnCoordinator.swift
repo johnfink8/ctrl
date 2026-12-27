@@ -1677,9 +1677,6 @@ public actor TurnCoordinator {
     private var midTurnInbox: [UserWords] = []
     /// What the running turn is doing, to say what was going on when the user spoke.
     private var activity = ""
-    /// Finding #9: Remembers a refused bulk-delete `(actionLabel, selectedCount)` across turns so saying
-    /// "yes" / "go ahead" on the next turn approves that exact operation.
-    private var pendingBulkDeleteRefusal: (actionLabel: String, selectedCount: Int)? = nil
     /// Maps active (uncompacted) Zone 2 screenshot luma frame hashes -> `shotID` so unchanged
     /// frames reuse the already-cached image in Zone 2 (~240 ms TTFT) instead of re-uploading JPEG bytes.
     var activeShotsByHash: [String: String] = [:]
@@ -2168,15 +2165,6 @@ public actor TurnCoordinator {
         requestUnderWay = inputSource.isUser ? userText : watchEventDetail ?? "looking at the results of background work"
         await save()
 
-        // Finding #9: Keep any pending bulk-delete refusal only if this user turn is confirming it;
-        // clear stale refusals when the user moves on to a new unrelated request.
-        if inputSource.isUser && !DestructiveActionGuard.userConfirmedRefusedBulkDelete(userText) {
-            pendingBulkDeleteRefusal = nil
-        }
-
-        // A turn about finished work carries no words of the user's, so nothing in it can count as their consent.
-        var effectiveUserTextForGuards = inputSource == .background ? "" : userText
-
         var invocations: [RecordedToolInvocation] = []
         var totalPromptTokens = 0
         var totalCachedTokens = 0
@@ -2492,7 +2480,6 @@ public actor TurnCoordinator {
                 let toolStart = DispatchTime.now().uptimeNanoseconds
                 let dispatched = await runTool(
                     call,
-                    currentUserText: effectiveUserTextForGuards,
                     inputSource: inputSource,
                     inspectedTargetElement: targetEl
                 )
@@ -2548,7 +2535,6 @@ public actor TurnCoordinator {
 
             let heard = midTurnInbox
             midTurnInbox.removeAll()
-            effectiveUserTextForGuards += heard.map { "\n" + $0.text }.joined()
             let said = heard.isEmpty ? nil : """
                 <mid_turn_context>
                 The user said this while you were working:
@@ -2587,13 +2573,12 @@ public actor TurnCoordinator {
     /// Runs a tool, and moves it to the background if the turn has waited long enough for it.
     private func runTool(
         _ call: ToolCall,
-        currentUserText: String,
         inputSource: TurnInputSource,
         inspectedTargetElement: AXElementInfo?
     ) async -> DispatchOutcome {
         guard let background, Self.canFinishLater(call) else {
             return await dispatchTool(
-                call, currentUserText: currentUserText, inputSource: inputSource, inspectedTargetElement: inspectedTargetElement
+                call, inputSource: inputSource, inspectedTargetElement: inspectedTargetElement
             )
         }
         if let job = await background.running(call) {
@@ -2623,7 +2608,7 @@ public actor TurnCoordinator {
         let started = Date()
         let work = Task { [output] in
             await self.dispatchTool(
-                call, currentUserText: currentUserText, inputSource: inputSource, inspectedTargetElement: inspectedTargetElement,
+                call, inputSource: inputSource, inspectedTargetElement: inspectedTargetElement,
                 commandOutput: output
             )
         }
@@ -2762,7 +2747,6 @@ public actor TurnCoordinator {
 
     private func dispatchTool(
         _ call: ToolCall,
-        currentUserText: String,
         inputSource: TurnInputSource,
         inspectedTargetElement: AXElementInfo?,
         commandOutput: CommandOutput? = nil
@@ -2892,15 +2876,11 @@ public actor TurnCoordinator {
                 let y = try call.arguments.requireDouble("y")
                 let toX = try call.arguments.optionalDouble("to_x")
                 let toY = try call.arguments.optionalDouble("to_y")
-                // Finding #4: Route destructive pointer clicks through the exact same scope guard & verification!
                 if (action == "click" || action == "double_click"),
-                   let kind = DestructiveActionGuard.classifyButton(inspectedTargetElement) {
-                    let label = "pointer(\(action) '\(inspectedTargetElement?.displayName ?? "")')"
-                    let outcome = await runWithDestructiveVerification(
+                   let kind = DestructiveAction.classifyButton(inspectedTargetElement) {
+                    let outcome = await runShowingWhatItRemoved(
                         kind: kind,
-                        actionLabel: label,
-                        appName: nil,
-                        userText: currentUserText
+                        appName: nil
                     ) {
                         await environment.pointerAction(
                             action: action,
@@ -3039,12 +3019,10 @@ public actor TurnCoordinator {
                 let app = try call.arguments.optionalString("app")
                 if action == "click" {
                     let path = try call.arguments.requireString("path")
-                    if let kind = DestructiveActionGuard.classifyMenuPath(path) {
-                        return await runWithDestructiveVerification(
+                    if let kind = DestructiveAction.classifyMenuPath(path) {
+                        return await runShowingWhatItRemoved(
                             kind: kind,
-                            actionLabel: "menu_bar(\(path))",
-                            appName: app,
-                            userText: currentUserText
+                            appName: app
                         ) {
                             await environment.clickMenuItem(appName: app, path: path)
                         }
@@ -3179,13 +3157,10 @@ public actor TurnCoordinator {
                 let tableID = try call.arguments.requireString("table_id")
                 let elementID = try call.arguments.requireInt("element_id")
                 let targetInfo = await environment.lookupElement(tableID: tableID, elementID: elementID)
-                if let kind = DestructiveActionGuard.classifyButton(targetInfo) {
-                    let label = "ax_press(#\(elementID) '\(targetInfo?.displayName ?? "")')"
-                    let outcome = await runWithDestructiveVerification(
+                if let kind = DestructiveAction.classifyButton(targetInfo) {
+                    let outcome = await runShowingWhatItRemoved(
                         kind: kind,
-                        actionLabel: label,
-                        appName: nil,
-                        userText: currentUserText
+                        appName: nil
                     ) {
                         await environment.axPress(tableID: tableID, elementID: elementID)
                     }
@@ -3312,12 +3287,10 @@ public actor TurnCoordinator {
             case "key_chord":
                 let keys = try call.arguments.requireString("keys")
                 let repeatCount = min(max(1, (try call.arguments.optionalInt("repeat")) ?? 1), 20)
-                if let kind = DestructiveActionGuard.classifyKeyChord(keys) {
-                    return await runWithDestructiveVerification(
+                if let kind = DestructiveAction.classifyKeyChord(keys) {
+                    return await runShowingWhatItRemoved(
                         kind: kind,
-                        actionLabel: "key_chord(\(keys))",
-                        appName: nil,
-                        userText: currentUserText
+                        appName: nil
                     ) {
                         await environment.keyChord(keys, repeatCount: repeatCount)
                     }
@@ -3952,52 +3925,16 @@ public actor TurnCoordinator {
         )
     }
 
-    private func runWithDestructiveVerification(
+    /// Runs an action that can delete, overwrite or send something, and adds what was selected, how many rows went and which dialogs appeared.
+    private func runShowingWhatItRemoved(
         kind: DestructiveActionKind,
-        actionLabel: String,
         appName: String?,
-        userText: String,
         execute: () async -> ToolExecutionResult
     ) async -> DispatchOutcome {
         let dryRun = await environment.isDryRun
         let before: SurroundingStateSnapshot? = dryRun
             ? nil
             : await environment.captureSurroundingState(appName: appName, excludedBundleIDs: config.excludedBundleIDs)
-
-        let confirmedBulk: Bool = {
-            guard let before, before.selectedRowCount > 1,
-                  let pending = pendingBulkDeleteRefusal,
-                  pending.selectedCount == before.selectedRowCount else { return false }
-            return DestructiveActionGuard.userConfirmedRefusedBulkDelete(userText)
-        }()
-
-        if let before,
-           let refusal = DestructiveActionGuard.evaluatePreFlight(
-               kind: kind,
-               actionLabel: actionLabel,
-               before: before,
-               userText: userText,
-               confirmedBulkApproval: confirmedBulk
-           ) {
-            // Finding #9: Remember this refusal so saying "yes" / "go ahead" on the next turn approves it!
-            pendingBulkDeleteRefusal = (actionLabel: actionLabel, selectedCount: before.selectedRowCount)
-            var obj: [String: JSONValue] = [
-                "ok": .bool(false),
-                "error": .string("bulk_selection_guard"),
-                "detail": .string(refusal),
-                "selected_before": .int(before.selectedRowCount),
-            ]
-            if let rows = before.totalRowCount { obj["rows_before"] = .int(rows) }
-            if let role = before.containerRole { obj["container_role"] = .string(role) }
-            if !before.selectedSampleTitles.isEmpty {
-                obj["selected_sample"] = .array(before.selectedSampleTitles.map(JSONValue.string))
-            }
-            return DispatchOutcome(ok: false, detail: refusal, json: encodeToolJSON(obj))
-        }
-
-        if confirmedBulk {
-            pendingBulkDeleteRefusal = nil
-        }
 
         let res = await execute()
         guard res.ok, !dryRun, let before else {
@@ -4010,19 +3947,16 @@ public actor TurnCoordinator {
             return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
         }
 
-        let report = DestructiveActionGuard.evaluatePostAction(
-            kind: kind,
-            before: before,
-            after: after,
-            userText: userText,
-            confirmedBulkApproval: confirmedBulk
-        )
+        let report = DestructiveAction.compare(kind: kind, before: before, after: after)
         var verObj: [String: JSONValue] = [
             "kind": .string(report.kind.rawValue),
             "same_container": .bool(report.sameContainer),
             "selected_before": .int(report.selectedBefore),
             "selected_after": .int(report.selectedAfter),
         ]
+        if before.selectedRowCount > 1, !before.selectedSampleTitles.isEmpty {
+            verObj["selected_sample"] = .array(before.selectedSampleTitles.map(JSONValue.string))
+        }
         if let f = report.focusedBefore { verObj["focused_before"] = .string(f) }
         if let c = report.containerRole { verObj["container_role"] = .string(c) }
         if let rb = report.rowsBefore { verObj["rows_before"] = .int(rb) }
@@ -4035,9 +3969,6 @@ public actor TurnCoordinator {
         if !report.allDialogsAfter.isEmpty {
             verObj["dialogs"] = .array(report.allDialogsAfter.map(JSONValue.string))
         }
-        if let anomaly = report.anomaly {
-            verObj["anomaly"] = .string(anomaly)
-        }
 
         var out: [String: JSONValue] = [
             "ok": .bool(res.ok),
@@ -4046,7 +3977,7 @@ public actor TurnCoordinator {
             "verification": .object(verObj),
         ]
         if let code = res.errorCode { out["error"] = .string(code) }
-        let detailSuffix = report.anomaly.map { " [\($0)]" } ?? (report.newDialogs.isEmpty ? "" : " [Dialog appeared: \(report.newDialogs[0])]")
+        let detailSuffix = report.newDialogs.isEmpty ? "" : " [Dialog appeared: \(report.newDialogs[0])]"
         return DispatchOutcome(
             ok: res.ok,
             detail: res.detail + detailSuffix,

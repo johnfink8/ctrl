@@ -2566,7 +2566,7 @@ struct CtrlAgentTests {
         #expect(throws: WatchError.self) { try WatchTime.date("tomorrow at nine", now: now) }
     }
 
-    // MARK: - Roadmap #6, #7, #8: Mid-Turn Injection, Destructive Verification, Wider AX Exposure
+    // MARK: - Roadmap #6, #7, #8: Mid-Turn Injection, What a Delete Took, Wider AX Exposure
 
     @Test("What the user says during a turn reaches the model before its next step, with when it was said, or goes back to the caller")
     func midTurnContextInjectionAndFreshness() async throws {
@@ -2631,20 +2631,16 @@ struct CtrlAgentTests {
         #expect(finalRes.unheardWords.map(\.text) == ["also open Safari"])
     }
 
-    @Test("Destructive action guard blocks bulk multi-row delete (59-notes incident), verifies row_delta, anomalies, and new dialogs")
-    func destructiveActionGuardAndSurroundingVerification() async throws {
-        // Pure unit tests of classifier & bulk intent
-        #expect(DestructiveActionGuard.classifyMenuPath("Edit > Delete") == .delete)
-        #expect(DestructiveActionGuard.classifyMenuPath("File > Move to Trash") == .delete)
-        #expect(DestructiveActionGuard.classifyMenuPath("Edit > Cut") == .cut)
-        #expect(DestructiveActionGuard.classifyMenuPath("Message > Send") == .send)
-        #expect(DestructiveActionGuard.classifyMenuPath("File > New Note") == nil)
-        #expect(DestructiveActionGuard.classifyKeyChord("cmd+backspace") == .delete)
-        #expect(DestructiveActionGuard.classifyKeyChord("cmd+x") == .cut)
-        #expect(DestructiveActionGuard.classifyKeyChord("cmd+c") == nil)
-        #expect(!DestructiveActionGuard.userExplicitlyRequestedBulk("Delete the grocery list note"))
-        #expect(DestructiveActionGuard.userExplicitlyRequestedBulk("Delete all 59 notes"))
-        #expect(DestructiveActionGuard.userExplicitlyRequestedBulk("Empty the trash"))
+    @Test("A delete that takes a whole selected list goes ahead, and the model is told what was selected and how many are gone")
+    func deletingShowsWhatWent() async throws {
+        #expect(DestructiveAction.classifyMenuPath("Edit > Delete") == .delete)
+        #expect(DestructiveAction.classifyMenuPath("File > Move to Trash") == .delete)
+        #expect(DestructiveAction.classifyMenuPath("Edit > Cut") == .cut)
+        #expect(DestructiveAction.classifyMenuPath("Message > Send") == .send)
+        #expect(DestructiveAction.classifyMenuPath("File > New Note") == nil)
+        #expect(DestructiveAction.classifyKeyChord("cmd+backspace") == .delete)
+        #expect(DestructiveAction.classifyKeyChord("cmd+x") == .cut)
+        #expect(DestructiveAction.classifyKeyChord("cmd+c") == nil)
 
         // Scripted DesktopEnvironment that simulates Notes' 59-note sidebar!
         actor MockNotesEnv: DesktopEnvironment {
@@ -2676,62 +2672,38 @@ struct CtrlAgentTests {
             }
         }
 
-        // 1. 59 notes selected in Notes, user asked to delete ONE note -> REFUSED BEFORE CLICKING!
-        let bulkSelected = SurroundingStateSnapshot(
+        let before = SurroundingStateSnapshot(
             appName: "Notes", focusedRole: "AXOutline", containerRole: "AXOutline",
-            totalRowCount: 59, selectedRowCount: 59, selectedSampleTitles: ["Grocery List", "Tax Notes", "Ideas"]
+            totalRowCount: 60, selectedRowCount: 59, selectedSampleTitles: ["Grocery List", "Tax Notes", "Ideas"]
         )
-        let mockEnvBulk = MockNotesEnv(states: [bulkSelected])
+        let after = SurroundingStateSnapshot(
+            appName: "Notes", focusedRole: "AXOutline", containerRole: "AXOutline",
+            totalRowCount: 1, selectedRowCount: 0,
+            dialogs: ["Deleted notes are moved to the Recently Deleted folder. [Buttons: OK]"]
+        )
+        let env = MockNotesEnv(states: [before, after])
         let menuDelete = try ToolCall.parse(id: "md1", name: "menu_bar", rawArguments: "{\"action\":\"click\",\"path\":\"Edit > Delete\"}")
-        let coordBulk = try TurnCoordinator(
-            inference: ScriptedInferenceBackend([
-                ChatResponse(content: "", toolCalls: [menuDelete], finishReason: "tool_calls"),
-                ChatResponse(content: "{\"speak\":\"Stopped before deleting 59 notes.\",\"print\":\"\"}", finishReason: "stop"),
-            ]),
-            environment: mockEnvBulk,
-            store: try CtrlStore(path: ":memory:"),
-            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-dest1-\(UUID().uuidString)")),
-            systemPrompt: "System."
-        )
-        let rBulk = await coordBulk.runTurn(userText: "Delete the Grocery List note", captureAX: false)
-        #expect(rBulk.status == .completed)
-        #expect(!rBulk.toolInvocations[0].ok)
-        #expect(rBulk.toolInvocations[0].detail.contains("59 of 59"))
-        #expect(await mockEnvBulk.menuClicks == 0)
-
-        // 2. Single item selected, but post-action rows unexpectedly drop 59 -> 0 AND a dialog appears -> flags anomaly + dialog!
-        let beforeSingle = SurroundingStateSnapshot(
-            appName: "Notes", focusedRole: "AXRow", containerRole: "AXOutline",
-            totalRowCount: 59, selectedRowCount: 1, selectedSampleTitles: ["Grocery List"], dialogs: []
-        )
-        let afterDisaster = SurroundingStateSnapshot(
-            appName: "Notes", focusedRole: "AXOutline", containerRole: "AXOutline",
-            totalRowCount: 0, selectedRowCount: 0,
-            dialogs: ["Moved 59 notes to Recently Deleted [Buttons: OK]"]
-        )
-        let mockEnvAnomaly = MockNotesEnv(states: [beforeSingle, afterDisaster])
-        let anomalyBackend = ScriptedInferenceBackend([
+        let backend = ScriptedInferenceBackend([
             ChatResponse(content: "", toolCalls: [menuDelete], finishReason: "tool_calls"),
-            ChatResponse(content: "{\"speak\":\"Undoing!\",\"print\":\"\"}", finishReason: "stop"),
+            ChatResponse(content: "{\"speak\":\"That took 59 notes, undoing it.\",\"print\":\"\"}", finishReason: "stop"),
         ])
-        let coordAnomaly = try TurnCoordinator(
-            inference: anomalyBackend,
-            environment: mockEnvAnomaly,
+        let coord = try TurnCoordinator(
+            inference: backend,
+            environment: env,
             store: try CtrlStore(path: ":memory:"),
-            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-dest2-\(UUID().uuidString)")),
+            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-delete-\(UUID().uuidString)")),
             systemPrompt: "System."
         )
-        let rAnom = await coordAnomaly.runTurn(userText: "Delete the Grocery List note", captureAX: false)
-        #expect(rAnom.status == .completed)
-        #expect(await mockEnvAnomaly.menuClicks == 1)
-        #expect(rAnom.toolInvocations[0].detail.contains("ALERT: 59 items disappeared"))
-        // Verify the tool response sent back to the model included row_delta=-59, dialog_appeared, and anomaly!
-        if case .tool(_, _, let toolContent) = anomalyBackend.recordedRequests[1].last {
-            #expect(toolContent.contains("\"row_delta\":-59"))
-            #expect(toolContent.contains("\"dialog_appeared\":true"))
-            #expect(toolContent.contains("\"anomaly\""))
-        } else {
-            Issue.record("Expected tool result with verification report")
+        let result = await coord.runTurn(userText: "Delete the Grocery List note", captureAX: false)
+        #expect(result.status == .completed)
+        #expect(result.toolInvocations[0].ok)
+        #expect(await env.menuClicks == 1)
+        guard case .tool(_, _, let told) = backend.recordedRequests[1].last else {
+            Issue.record("Expected the result of the click")
+            return
+        }
+        for fact in [#""selected_before":59"#, #""selected_sample":["Grocery List","Tax Notes","Ideas"]"#, #""rows_before":60"#, #""rows_after":1"#, #""row_delta":-59"#, #""dialog_appeared":true"#] {
+            #expect(told.contains(fact), "missing \(fact)")
         }
     }
 
@@ -2843,7 +2815,7 @@ struct CtrlAgentTests {
         #expect(rText.toolInvocations[1].detail.contains("## Section 1"))
     }
 
-    @Test("Mid-turn review fixes: non-completed exit handoff (#1,#10), strict bulk intent/container/pointer/yes-confirm (#2,#3,#4,#9), CRLF/line-break/ambiguity (#5,#11,#14), and run_command sandbox/loops/ps/protected-config (#6,#7,#8,#14)")
+    @Test("Mid-turn review fixes: non-completed exit handoff (#1,#10), lists compared only with themselves (#3), CRLF/line-break/ambiguity (#5,#11,#14), and run_command sandbox/loops/ps/protected-config (#6,#7,#8,#14)")
     func midTurnAndHardeningReviewRegressions() async throws {
         // #1 & #10: Mid-turn context injected during an `.ignored` live-mic turn MUST be returned in `unheardWords` (not leaked into the next turn!)
         let envSimple = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
@@ -2874,27 +2846,7 @@ struct CtrlAgentTests {
             #expect(!body.contains("OPEN SLACK PLEASE"))
         }
 
-        // #2: Numbers & "all" in ordinary note titles MUST NOT bypass the bulk-delete guard!
-        for singleRequest in [
-            "Delete the note about 2024 taxes",
-            "Delete the note from December 23",
-            "Delete the all-hands note",
-            "Delete that note, that's all",
-            "Delete the selected note",
-        ] {
-            #expect(DestructiveActionGuard.parseBulkIntent(singleRequest) == .single, "Expected .single for: \(singleRequest)")
-        }
-        #expect(DestructiveActionGuard.parseBulkIntent("Delete the last three notes") == .explicitCount(3))
-        #expect(DestructiveActionGuard.parseBulkIntent("Delete my old drafts") == .unboundedBulk)
-        #expect(DestructiveActionGuard.parseBulkIntent("Delete all notes") == .unboundedBulk)
-        // Count mismatch (asked for 3, 59 selected) MUST still refuse!
-        let fiftyNine = SurroundingStateSnapshot(
-            appName: "Notes", focusedRole: "AXOutline", containerRole: "AXOutline",
-            containerID: "com.apple.Notes|Notes|AXOutline|id:notes-list", totalRowCount: 59, selectedRowCount: 59
-        )
-        #expect(DestructiveActionGuard.evaluatePreFlight(kind: .delete, actionLabel: "menu_bar(Edit > Delete)", before: fiftyNine, userText: "Delete the last three notes") != nil)
-
-        // #3: Mismatched containerID must NOT raise false Undo anomaly, and sidebar "Trash" row is NOT a delete button!
+        // #3: Two different lists are never compared, and sidebar "Trash" row is NOT a delete button!
         let inboxSnap = SurroundingStateSnapshot(
             appName: "Mail", containerRole: "AXTable", containerID: "com.apple.mail|Inbox|AXTable|pos:260,80",
             totalRowCount: 500, selectedRowCount: 1
@@ -2903,69 +2855,16 @@ struct CtrlAgentTests {
             appName: "Mail", containerRole: "AXOutline", containerID: "com.apple.mail|Inbox|AXOutline|pos:0,80",
             totalRowCount: 8, selectedRowCount: 1
         )
-        let crossListReport = DestructiveActionGuard.evaluatePostAction(kind: .delete, before: inboxSnap, after: folderSidebarSnap, userText: "Delete this email")
+        let crossListReport = DestructiveAction.compare(kind: .delete, before: inboxSnap, after: folderSidebarSnap)
         #expect(!crossListReport.sameContainer)
         #expect(crossListReport.rowDelta == nil)
-        #expect(crossListReport.anomaly == nil)
-        #expect(DestructiveActionGuard.classifyButton(AXElementInfo(role: "AXRow", title: "Trash", x: 0, y: 0, w: 100, h: 20)) == nil)
-        #expect(DestructiveActionGuard.classifyButton(AXElementInfo(role: "AXButton", title: "Clear search", x: 0, y: 0, w: 20, h: 20)) == nil)
-        #expect(DestructiveActionGuard.classifyMenuPath("View > Reset Zoom") == nil)
-        #expect(DestructiveActionGuard.classifyMenuPath("Edit > Remove Link") == nil)
+        #expect(DestructiveAction.classifyButton(AXElementInfo(role: "AXRow", title: "Trash", x: 0, y: 0, w: 100, h: 20)) == nil)
+        #expect(DestructiveAction.classifyButton(AXElementInfo(role: "AXButton", title: "Clear search", x: 0, y: 0, w: 20, h: 20)) == nil)
+        #expect(DestructiveAction.classifyMenuPath("View > Reset Zoom") == nil)
+        #expect(DestructiveAction.classifyMenuPath("Edit > Remove Link") == nil)
 
-        // #4: Finder `cmd+option+delete` is guarded, and `pointer(click)` on a Delete button is guarded!
-        #expect(DestructiveActionGuard.classifyKeyChord("cmd+option+delete") == .delete)
-        #expect(DestructiveActionGuard.classifyKeyChord("option+delete") == nil) // word-delete in editor
-
-        // #4 & #9: Pointer click on Delete button refused on 59 selected rows, then plain "yes" on next turn confirms and executes!
-        actor MockBulkConfirmEnv: DesktopEnvironment {
-            var isDryRun: Bool { false }
-            var pointerClicks = 0
-            let snap: SurroundingStateSnapshot
-            init(snap: SurroundingStateSnapshot) { self.snap = snap }
-            func frontmostApp() -> FrontmostAppInfo? { FrontmostAppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 42) }
-            func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
-            func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
-            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
-            func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
-            func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
-            func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
-            func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
-            func scrollAtPointer(dyPx: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
-            func releaseHeldInput() {}
-            func inspectPoint(shotID: String?, x: Double, y: Double, coordinateSpace: CoordinateSpace) -> PointInspection? {
-                PointInspection(appName: "Notes", bundleID: "com.apple.Notes", element: AXElementInfo(role: "AXButton", title: "Delete", x: 10, y: 10, w: 40, h: 20))
-            }
-            func pointerAction(action: String, shotID: String?, x: Double, y: Double, toX: Double?, toY: Double?, coordinateSpace: CoordinateSpace, excludedBundleIDs: [String]) -> ToolExecutionResult {
-                pointerClicks += 1
-                return ToolExecutionResult(ok: true, detail: "Clicked Delete", via: "mock-pointer")
-            }
-            func captureSurroundingState(appName: String?, excludedBundleIDs: [String]) -> SurroundingStateSnapshot? { snap }
-        }
-        let confirmEnv = MockBulkConfirmEnv(snap: fiftyNine)
-        let ptrDelete = try ToolCall.parse(id: "pd1", name: "pointer", rawArguments: "{\"action\":\"click\",\"x\":500,\"y\":500}")
-        let confirmCoord = try TurnCoordinator(
-            inference: ScriptedInferenceBackend([
-                ChatResponse(content: "", toolCalls: [ptrDelete], finishReason: "tool_calls"),
-                ChatResponse(content: "{\"speak\":\"59 notes are selected. Delete all 59?\",\"print\":\"\"}", finishReason: "stop"),
-                ChatResponse(content: "", toolCalls: [ptrDelete], finishReason: "tool_calls"),
-                ChatResponse(content: "{\"speak\":\"Deleted.\",\"print\":\"\"}", finishReason: "stop"),
-            ]),
-            environment: confirmEnv,
-            store: try CtrlStore(path: ":memory:"),
-            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-rev49-\(UUID().uuidString)")),
-            systemPrompt: "System."
-        )
-        let firstPtr = await confirmCoord.runTurn(userText: "Delete the note about 2024 taxes", captureAX: false)
-        #expect(!firstPtr.toolInvocations[0].ok) // refused!
-        #expect(await confirmEnv.pointerClicks == 0)
-        let yesPtr = await confirmCoord.runTurn(userText: "Yes, go ahead", captureAX: false)
-        #expect(yesPtr.toolInvocations[0].ok) // confirmed!
-        #expect(await confirmEnv.pointerClicks == 1)
+        #expect(DestructiveAction.classifyKeyChord("cmd+option+delete") == .delete)
+        #expect(DestructiveAction.classifyKeyChord("option+delete") == nil) // word-delete in editor
 
         // #5, #11, #14: CRLF expected-text check, line selection excludes trailing newline (never merges lines), and occurrence count detects ambiguity!
         let crlfDoc = "line 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\nline 6\r\nline 7"
