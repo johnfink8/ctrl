@@ -127,7 +127,7 @@ public enum ToolRegistry {
         ),
         tool(
             "key_chord",
-            "Press a keyboard shortcut or a single key, e.g. `cmd+l`, `cmd+shift+t`, `option+left`, `shift+home`, `return`, `escape`, `up`, `home`, `end`, `pageup`, `pagedown`, `forwarddelete`.",
+            "Press a keyboard shortcut or a single key, e.g. `cmd+l`, `cmd+shift+t`, `option+left`, `shift+home`, `return`, `escape`, `up`, `home`, `end`, `pageup`, `pagedown`, `forwarddelete`, `volumeup`, `volumedown`, `mute`.",
             ["keys": string("The keys, joined by `+`."), "repeat": integer("How often to press it (1 to 20, default 1).")],
             required: ["keys"]
         ),
