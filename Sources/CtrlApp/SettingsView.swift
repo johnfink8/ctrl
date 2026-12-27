@@ -827,7 +827,6 @@ private struct InteractionSettingsPane: View {
 
 private struct SafetySettingsPane: View {
     let controller: AppController
-    @State private var newExcludedBundle = ""
     @State private var pollTask: Task<Void, Never>?
 
     var body: some View {
@@ -873,40 +872,11 @@ private struct SafetySettingsPane: View {
             }
 
             Section("Takeover & Safety Policy") {
-                Text("Excluded Apps, password fields, system lock/logout chords, and URL secret leaks are blocked silently. " + takeover)
+                Text("Password fields, system lock/logout chords, and URL secret leaks are blocked silently. " + takeover)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            if let core = controller.coreSettings {
-                Section("Excluded Apps (Never Read or Controlled)") {
-                    ForEach(core.excludedBundleIDs, id: \.self) { bid in
-                        HStack {
-                            Text(bid).font(.system(.body, design: .monospaced))
-                            Spacer()
-                            Button(role: .destructive) {
-                                controller.changeCoreSettings { $0.excludedBundleIDs.removeAll { $0 == bid } }
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    HStack {
-                        TextField("Add bundle ID (e.g. com.example.vault)", text: $newExcludedBundle)
-                            .textFieldStyle(.roundedBorder)
-                        Button("Add") {
-                            let clean = newExcludedBundle.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !clean.isEmpty else { return }
-                            controller.changeCoreSettings {
-                                if !$0.excludedBundleIDs.contains(clean) { $0.excludedBundleIDs.append(clean) }
-                            }
-                            newExcludedBundle = ""
-                        }
-                    }
-                }
-                .disabled(!controller.isCoreConnected)
-            }
         }
         .formStyle(.grouped)
         .onAppear {

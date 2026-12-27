@@ -34,10 +34,9 @@ public struct WindowInfo: Codable, Equatable, Sendable {
 /// list and switch between multiple windows of the same app (even across macOS Spaces).
 public enum WindowInspector {
     /// Lists open windows (for one app if `appName` is provided, or across all normal running apps).
-    /// Always filters out `Ctrl.app` itself and any `excludedBundleIDs`.
+    /// Always filters out `Ctrl.app` itself.
     public static func listWindows(
         appName: String? = nil,
-        excludedBundleIDs: [String] = [],
         messagingTimeout: Float = 0.08
     ) -> [WindowInfo] {
         let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -75,9 +74,6 @@ public enum WindowInspector {
             let pid = app.processIdentifier
             let name = app.localizedName ?? app.bundleIdentifier ?? "pid:\(pid)"
             let bid = app.bundleIdentifier
-            if SafetyGate.isExcluded(bundleID: bid, appName: name, excludedBundleIDs: excludedBundleIDs) {
-                continue
-            }
 
             var seenTitles = Set<String>()
             if axTrusted {

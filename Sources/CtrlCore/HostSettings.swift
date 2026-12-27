@@ -4,13 +4,6 @@ import Foundation
 public struct HostSettings: StoredSettings {
     public static let storageKey = "ctrl.core.settings.v1"
 
-    public static let defaultExcludedBundleIDs: [String] = [
-        "com.1password.1password",
-        "com.agilebits.onepassword7",
-        "com.apple.keychainaccess",
-        "com.apple.Passwords",
-    ]
-
     /// Whether macOS starts the core when its user logs in.
     public var startsAtLogin = true
     public var apiProtocol = APIProtocol.openAICompatible
@@ -21,8 +14,6 @@ public struct HostSettings: StoredSettings {
     public var thinkingMode = ThinkingMode.on
     public var thinkingParameterStyle = ThinkingParameterStyle.auto
     public var coordinateSpace = CoordinateSpace.norm1000
-    /// Bundle IDs of apps ctrl never reads or controls, such as password managers.
-    public var excludedBundleIDs = HostSettings.defaultExcludedBundleIDs
     /// Model servers shrink big pictures themselves, so most get them at their real size. Where positions are pixels they would then be those
     /// of a picture ctrl doesn't have, so it sends one that is small enough to be left alone. Claude reads at most 2576 pixels, and refuses
     /// a conversation with more than 20 pictures if one of them is longer than 3000.
@@ -55,7 +46,6 @@ public struct HostSettings: StoredSettings {
         try saved.read(.thinkingMode, into: &thinkingMode)
         try saved.read(.thinkingParameterStyle, into: &thinkingParameterStyle)
         try saved.read(.coordinateSpace, into: &coordinateSpace)
-        try saved.read(.excludedBundleIDs, into: &excludedBundleIDs)
         try saved.read(.jpegQuality, into: &jpegQuality)
         try saved.read(.ttsEnabled, into: &ttsEnabled)
         try saved.read(.ttsBackend, into: &ttsBackend)

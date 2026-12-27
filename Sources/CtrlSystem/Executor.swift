@@ -1551,7 +1551,7 @@ public final class DesktopExecutor: @unchecked Sendable {
     }
 
     /// Opens a file or folder in `app`, or in the app macOS opens it with.
-    public func openFile(_ rawPath: String, app: String?, excludedBundleIDs: [String]) -> ToolExecutionResult {
+    public func openFile(_ rawPath: String, app: String?) -> ToolExecutionResult {
         let path = ((rawPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath as NSString).standardizingPath
         guard path.hasPrefix("/") else {
             return ToolExecutionResult(ok: false, errorCode: "open_not_found", detail: "Give the full path of '\(rawPath)'.", via: "none")
@@ -1573,10 +1573,6 @@ public final class DesktopExecutor: @unchecked Sendable {
                 return ToolExecutionResult(ok: false, errorCode: "open_failed", detail: "No app is set to open \(path). Name one with app.", via: "none")
             }
             opener = usual
-        }
-        let name = opener.deletingPathExtension().lastPathComponent
-        if SafetyGate.isExcluded(bundleID: Bundle(url: opener)?.bundleIdentifier, appName: name, excludedBundleIDs: excludedBundleIDs) {
-            return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "\(path) would open in \(name), which is in Excluded Apps.", via: "none")
         }
         let target: OpenTarget = opener == file ? .app(path: path) : .file(path: path, app: opener.path)
         if dryRun {

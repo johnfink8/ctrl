@@ -139,9 +139,6 @@ final class HostLab {
     /// Plays each sentence as soon as its audio arrives. Turn off to leave ctrl talking.
     var playsSpeech = true
     private var lastExpected = 0
-    private let front = Front()
-
-    private final class Front { var app: FrontmostAppInfo? = FrontmostAppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 1) }
     private final class Saved { var add: (HostSettings) -> Void = { _ in } }
     final class Clock: @unchecked Sendable { var date = Date() }
     let clock = Clock()
@@ -177,7 +174,6 @@ final class HostLab {
             journalPrompt: { "Write your journal." },
             makeModel: { [model] _, _ in model },
             makeDesktop: { [desktop] _ in desktop },
-            frontmostApp: { [front] in front.app },
             permissions: { (accessibility: true, screenRecording: false) },
             askForScreenRecording: {},
             startAtLogin: { [loginItems] on in
@@ -202,10 +198,6 @@ final class HostLab {
     func reattach() {
         received.removeAll()
         host.attach { [weak self] in self?.take($0) }
-    }
-
-    func bringToFront(_ name: String, _ bundleID: String) {
-        front.app = FrontmostAppInfo(name: name, bundleID: bundleID, pid: 2)
     }
 
     func send(_ message: ClientMessage) {

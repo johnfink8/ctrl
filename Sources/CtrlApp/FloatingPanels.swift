@@ -697,7 +697,7 @@ final class CommandBarManager {
     }
 
     /// H2: Restores focus to the previous app and waits up to 200 ms for macOS activation
-    /// before dispatching the turn so AX capture and Excluded Apps see the real target app.
+    /// before dispatching the turn so ctrl sees the app the user was in.
     private func submitRestoringPreviousApp(_ text: String) {
         let target = previousApp
         panel?.orderOut(nil)

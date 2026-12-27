@@ -83,7 +83,7 @@ public enum ToolRegistry {
         tool(
             "capture_image",
             """
-            Take a sharp PNG screenshot for the user or another app. Excluded Apps and password fields never show in it. \
+            Take a sharp PNG screenshot for the user or another app. Password fields never show in it. \
             To send one to Antigravity, Claude, Slack, Mail or Notes: deliver `both`, focus the app's message field, paste with `key_chord("cmd+v")`, add the user's words, submit, and check that it arrived. \
             For an agent in a terminal, or if pasting does not attach it, send the `file_path`. To see the screen yourself, use `look_at_screen`.
             """,

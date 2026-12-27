@@ -141,16 +141,6 @@ extension AgentHost {
 
     func startTurn(_ words: [UserWords], followUp: WatchFollowUp? = nil, coordinator: TurnCoordinator) {
         let text = words.text
-        if let name = excludedAppInFront() {
-            if let followUp {
-                followUps.insert(followUp, at: 0)
-                waitToFollowUp()
-            } else {
-                send(.flash(StatusFlash("Paused: \(name) is in Excluded Apps.", isError: true, seconds: 2.5)))
-            }
-            return
-        }
-
         cancelTidying()
         activeTurns += 1
         send(.turnStarted(status: followUp.map { "Watch: \($0.label)" } ?? text))
@@ -188,14 +178,6 @@ extension AgentHost {
             activeTurns = max(0, activeTurns - 1)
             runWaitingIfReady()
         }
-    }
-
-    /// The name of the app in front, if ctrl must leave it alone.
-    func excludedAppInFront() -> String? {
-        guard let front = services.frontmostApp(), let bundleID = front.bundleID,
-              SafetyGate.isExcluded(bundleID: bundleID, appName: front.name, excludedBundleIDs: config.excludedBundleIDs)
-        else { return nil }
-        return front.name ?? bundleID
     }
 
     private func report(_ event: TurnEvent) {

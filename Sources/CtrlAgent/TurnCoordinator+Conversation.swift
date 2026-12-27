@@ -355,10 +355,6 @@ extension TurnCoordinator {
         for skill in learned {
             let existing = known[skill.name]
             let notes = skill.notes.isEmpty ? String((skill.content ?? "").prefix(160)) : skill.notes.joined(separator: "; ")
-            if let app = skill.bundleIDs.first(where: { SafetyGate.isExcluded(bundleID: $0, appName: nil, excludedBundleIDs: config.excludedBundleIDs) }) {
-                failed.append(FailedSkill(name: skill.name, notes: notes, problem: "Skipped skill '\(skill.name)', which is about the excluded app \(app)."))
-                continue
-            }
             let description = SkillStore.description(existing?.description ?? skill.description, fallback: "Learned notes for \(skill.name).")
             do {
                 let mayReplace = existing == nil || shown.contains(skill.name)
@@ -367,12 +363,12 @@ extension TurnCoordinator {
                     _ = try skillStore.writeSkill(
                         name: skill.name, description: description, category: skill.category ?? existing?.category,
                         bundleIDs: skill.bundleIDs.isEmpty ? nil : Set((existing?.bundleIDs ?? []) + skill.bundleIDs).sorted(),
-                        body: content, excludedBundleIDs: config.excludedBundleIDs
+                        body: content
                     )
                     saved += 1
                 } else if try skillStore.mergeNotes(
                     name: skill.name, description: description, category: skill.category, bundleIDs: skill.bundleIDs,
-                    notes: skill.notes, excludedBundleIDs: config.excludedBundleIDs
+                    notes: skill.notes
                 ) != nil {
                     saved += 1
                 }

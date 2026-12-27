@@ -137,8 +137,7 @@ public final class ScreenCapturer: @unchecked Sendable {
         jpegQuality: Double = 0.78,
         cropNorm1000: NormalizedCropRect? = nil,
         redactSecureFields: Bool = true,
-        showsPointer: Bool = false,
-        excludedBundleIDs: [String] = []
+        showsPointer: Bool = false
     ) async throws -> ScreenCaptureResult {
         guard Self.hasPermission else { throw CaptureError.noPermission }
         if let cropNorm1000 {
@@ -243,15 +242,8 @@ public final class ScreenCapturer: @unchecked Sendable {
                 }
             }
 
-            let excludedApps = content.applications.filter { app in
-                if app.processID == ownPID { return true }
-                return SafetyGate.isExcluded(
-                    bundleID: app.bundleIdentifier,
-                    appName: app.applicationName,
-                    excludedBundleIDs: excludedBundleIDs
-                )
-            }
-            filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+            let own = content.applications.filter { $0.processID == ownPID }
+            filter = SCContentFilter(display: scDisplay, excludingApplications: own, exceptingWindows: [])
         }
 
         let cfg = SCStreamConfiguration()
@@ -360,20 +352,19 @@ public final class ScreenCapturer: @unchecked Sendable {
     /// for sub-25ms visual staleness verification before executing `pointer` clicks.
     public func captureLumaGrid(
         scope: CaptureScope,
-        maxEdge: Int = 320,
-        excludedBundleIDs: [String] = []
+        maxEdge: Int = 320
     ) async -> [UInt8]? {
         await captureGrid(
-            scope: scope, maxEdge: maxEdge, cols: ShotFreshnessGuard.defaultGridCols, rows: ShotFreshnessGuard.defaultGridRows, excludedBundleIDs: excludedBundleIDs
+            scope: scope, maxEdge: maxEdge, cols: ShotFreshnessGuard.defaultGridCols, rows: ShotFreshnessGuard.defaultGridRows
         )?.cells
     }
 
     /// Like `captureLumaGrid`, but finer and with the area it shows, to tell whether a click had an effect.
-    public func captureLook(scope: CaptureScope, excludedBundleIDs: [String]) async -> ScreenReaction.Look? {
-        await captureGrid(scope: scope, maxEdge: 640, cols: ScreenReaction.columns, rows: ScreenReaction.rows, excludedBundleIDs: excludedBundleIDs)
+    public func captureLook(scope: CaptureScope) async -> ScreenReaction.Look? {
+        await captureGrid(scope: scope, maxEdge: 640, cols: ScreenReaction.columns, rows: ScreenReaction.rows)
     }
 
-    private func captureGrid(scope: CaptureScope, maxEdge: Int, cols: Int, rows: Int, excludedBundleIDs: [String]) async -> ScreenReaction.Look? {
+    private func captureGrid(scope: CaptureScope, maxEdge: Int, cols: Int, rows: Int) async -> ScreenReaction.Look? {
         guard Self.hasPermission else { return nil }
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
             return nil
@@ -453,11 +444,8 @@ public final class ScreenCapturer: @unchecked Sendable {
                 area = crop
                 useSourceRect = (area != fullDisplay)
             }
-            let excludedApps = content.applications.filter { app in
-                if app.processID == ownPID { return true }
-                return SafetyGate.isExcluded(bundleID: app.bundleIdentifier, appName: app.applicationName, excludedBundleIDs: excludedBundleIDs)
-            }
-            filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+            let own = content.applications.filter { $0.processID == ownPID }
+            filter = SCContentFilter(display: scDisplay, excludingApplications: own, exceptingWindows: [])
         }
 
         let cfg = SCStreamConfiguration()

@@ -206,14 +206,12 @@ public struct WatchRestoreReport: Equatable, Sendable {
 public enum WatchError: Error, CustomStringConvertible, Equatable, Sendable {
     case invalidArguments(String)
     case notFound(String)
-    case excludedApp(String)
     case targetNotFound(String)
 
     public var description: String {
         switch self {
         case .invalidArguments(let msg): return "Invalid watch arguments: \(msg)"
         case .notFound(let id): return "No active watch with id '\(id)'."
-        case .excludedApp(let app): return "Refused watch targeting Excluded App '\(app)'."
         case .targetNotFound(let msg): return msg
         }
     }
@@ -273,14 +271,14 @@ public actor WatchManager {
     private let filePollIntervalNanos: UInt64
     private let fileSettleIntervalNanos: UInt64
     private let windowPollIntervalNanos: UInt64
-    private let windowProbe: (@Sendable (_ app: String, _ excludedBundleIDs: [String]) -> WindowWatchSnapshot?)?
+    private let windowProbe: (@Sendable (_ app: String) -> WindowWatchSnapshot?)?
 
     public init(
         store: CtrlStore? = nil,
         filePollIntervalMs: Int = 500,
         fileSettleIntervalMs: Int? = nil,
         windowPollIntervalMs: Int = 1500,
-        windowProbe: (@Sendable (_ app: String, _ excludedBundleIDs: [String]) -> WindowWatchSnapshot?)? = nil
+        windowProbe: (@Sendable (_ app: String) -> WindowWatchSnapshot?)? = nil
     ) {
         self.store = store
         let clampedFilePoll = max(20, filePollIntervalMs)
@@ -299,12 +297,8 @@ public actor WatchManager {
         active.values.map(\.summary).sorted { $0.createdAt < $1.createdAt }
     }
 
-    /// Validates watch arguments and Excluded Apps without starting any OS resources.
-    public static func validateSchema(
-        _ req: WatchRequest,
-        excludedBundleIDs: [String] = [],
-        resolvedTargetBundleID: String? = nil
-    ) throws -> WatchCondition {
+    /// Validates watch arguments without starting any OS resources.
+    public static func validateSchema(_ req: WatchRequest) throws -> WatchCondition {
         let label = req.label.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !label.isEmpty else {
             throw WatchError.invalidArguments("label cannot be empty.")
@@ -364,13 +358,6 @@ public actor WatchManager {
             guard let rawTarget = req.target?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTarget.isEmpty else {
                 throw WatchError.invalidArguments("window watch requires target app name or bundle ID (e.g. \"Claude\", \"Antigravity\").")
             }
-            if SafetyGate.isExcluded(
-                bundleID: resolvedTargetBundleID ?? rawTarget,
-                appName: rawTarget,
-                excludedBundleIDs: excludedBundleIDs
-            ) {
-                throw WatchError.excludedApp(rawTarget)
-            }
             let condition = req.condition ?? .axIdle
             guard [.titleContains, .titleChanges, .axContains, .axDisappears, .axIdle].contains(condition) else {
                 throw WatchError.invalidArguments("window watch condition must be title_contains, title_changes, ax_contains, ax_disappears, or ax_idle.")
@@ -383,16 +370,8 @@ public actor WatchManager {
         }
     }
 
-    public func createWatch(
-        _ req: WatchRequest,
-        excludedBundleIDs: [String] = [],
-        resolvedTargetBundleID: String? = nil
-    ) throws -> WatchSummary {
-        let condition = try Self.validateSchema(
-            req,
-            excludedBundleIDs: excludedBundleIDs,
-            resolvedTargetBundleID: resolvedTargetBundleID
-        )
+    public func createWatch(_ req: WatchRequest) throws -> WatchSummary {
+        let condition = try Self.validateSchema(req)
         func trimmed(_ text: String?) -> String? {
             let text = text?.trimmingCharacters(in: .whitespacesAndNewlines)
             return text?.isEmpty == false ? text : nil
@@ -447,11 +426,8 @@ public actor WatchManager {
             baseline.processName = match.name
 
         case .window:
-            guard let initial = (windowProbe ?? Self.defaultWindowProbe)(target, excludedBundleIDs) else {
+            guard let initial = (windowProbe ?? Self.defaultWindowProbe)(target) else {
                 throw WatchError.targetNotFound("App '\(target)' is not currently running.")
-            }
-            if SafetyGate.isExcluded(bundleID: initial.bundleID, appName: initial.appName, excludedBundleIDs: excludedBundleIDs) {
-                throw WatchError.excludedApp(initial.appName)
             }
             if [.axContains, .axDisappears, .axIdle].contains(condition) && !initial.axAvailable {
                 throw WatchError.invalidArguments("Cannot read Accessibility UI for '\(initial.appName)' (grant Accessibility permission or use title_contains/title_changes).")
@@ -469,17 +445,17 @@ public actor WatchManager {
             }
         }
 
-        start(summary, baseline, excludedBundleIDs: excludedBundleIDs)
+        start(summary, baseline)
         persistWatchSafe(summary, baseline)
         return summary
     }
 
-    private func start(_ summary: WatchSummary, _ baseline: WatchBaseline, excludedBundleIDs: [String]) {
+    private func start(_ summary: WatchSummary, _ baseline: WatchBaseline) {
         switch summary.kind {
         case .timer: startTimer(summary)
         case .file: startFileWatch(summary, baseline)
         case .process: startProcessWatch(summary, pid: baseline.pid ?? 0)
-        case .window: startWindowWatch(summary, baseline, excludedBundleIDs: excludedBundleIDs)
+        case .window: startWindowWatch(summary, baseline)
         }
     }
 
@@ -587,12 +563,12 @@ public actor WatchManager {
         })
     }
 
-    private func startWindowWatch(_ summary: WatchSummary, _ baseline: WatchBaseline, excludedBundleIDs: [String]) {
+    private func startWindowWatch(_ summary: WatchSummary, _ baseline: WatchBaseline) {
         let poll = windowPollIntervalNanos
         let probe = windowProbe ?? Self.defaultWindowProbe
         let task = Task { [weak self] in
             let event = await Self.watchWindow(
-                summary, baseline: baseline, pollNanos: poll, excludedBundleIDs: excludedBundleIDs, probe: probe,
+                summary, baseline: baseline, pollNanos: poll, probe: probe,
                 onPatternSeen: { [weak self] in
                     var baseline = baseline
                     baseline.sawPattern = true
@@ -605,7 +581,7 @@ public actor WatchManager {
     }
 
     /// Carries on with the watches that were active when ctrl last stopped, and reports what happened in between.
-    public func restorePersistedWatches(excludedBundleIDs: [String] = []) -> WatchRestoreReport {
+    public func restorePersistedWatches() -> WatchRestoreReport {
         guard let store else { return WatchRestoreReport() }
         let rows: [StoredWatchRecord]
         do {
@@ -626,7 +602,7 @@ public actor WatchManager {
                 deletePersistedWatchSafe(id: summary.id)
                 report.events.append(event)
             } else {
-                start(summary, baseline ?? WatchBaseline(), excludedBundleIDs: excludedBundleIDs)
+                start(summary, baseline ?? WatchBaseline())
                 report.restored.append(summary)
             }
         }
@@ -1027,21 +1003,11 @@ public actor WatchManager {
 
     // MARK: - Window / AX Watch Loop
 
-    private static let defaultWindowProbe: @Sendable (_ app: String, _ excludedBundleIDs: [String]) -> WindowWatchSnapshot? = { appName, excluded in
+    private static let defaultWindowProbe: @Sendable (_ app: String) -> WindowWatchSnapshot? = { appName in
         guard let running = Apps.find(appName) else {
             return nil
         }
-        if SafetyGate.isExcluded(bundleID: running.bundleIdentifier, appName: running.localizedName, excludedBundleIDs: excluded) {
-            return WindowWatchSnapshot(
-                appName: running.localizedName ?? appName,
-                bundleID: running.bundleIdentifier,
-                windowTitles: [],
-                axText: "",
-                axTableHash: nil,
-                axAvailable: false
-            )
-        }
-        let windows = WindowInspector.listWindows(appName: running.localizedName ?? appName, excludedBundleIDs: excluded)
+        let windows = WindowInspector.listWindows(appName: running.localizedName ?? appName)
         let titles = windows.map(\.title).filter { !$0.isEmpty }
         var axText = ""
         var axHash: String? = nil
@@ -1070,8 +1036,7 @@ public actor WatchManager {
         _ summary: WatchSummary,
         baseline: WatchBaseline,
         pollNanos: UInt64,
-        excludedBundleIDs: [String],
-        probe: @Sendable (_ app: String, _ excludedBundleIDs: [String]) -> WindowWatchSnapshot?,
+        probe: @Sendable (_ app: String) -> WindowWatchSnapshot?,
         onPatternSeen: @Sendable () async -> Void
     ) async -> WatchEvent? {
         let deadline = deadline(of: summary)
@@ -1094,7 +1059,7 @@ public actor WatchManager {
 
             // Reading a slow app also slows the app down, so it is left alone for most of the time.
             let started = DispatchTime.now().uptimeNanoseconds
-            let snapshot = probe(baseline.app ?? app, excludedBundleIDs)
+            let snapshot = probe(baseline.app ?? app)
             wait = max(pollNanos, (DispatchTime.now().uptimeNanoseconds &- started) * 4)
             guard let snap = snapshot else {
                 consecutiveNilProbes += 1
@@ -1108,14 +1073,6 @@ public actor WatchManager {
                 continue
             }
             consecutiveNilProbes = 0
-
-            if SafetyGate.isExcluded(bundleID: snap.bundleID, appName: snap.appName, excludedBundleIDs: excludedBundleIDs) {
-                return WatchEvent(
-                    watch: summary,
-                    kind: .failed,
-                    detail: "Cancelled watch: '\(snap.appName)' is in Excluded Apps."
-                )
-            }
 
             switch condition {
             case .titleContains:

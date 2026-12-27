@@ -102,18 +102,6 @@ public struct CapturedScreenContext: Sendable {
     }
 }
 
-public struct PointInspection: Sendable {
-    public var appName: String?
-    public var bundleID: String?
-    public var element: AXElementInfo?
-
-    public init(appName: String? = nil, bundleID: String? = nil, element: AXElementInfo? = nil) {
-        self.appName = appName
-        self.bundleID = bundleID
-        self.element = element
-    }
-}
-
 public enum ScreenCaptureOutcome: Sendable {
     case captured(CapturedScreenContext)
     case failed(String)
@@ -131,12 +119,11 @@ public protocol DesktopEnvironment: Sendable {
         scope: String,
         appName: String?,
         maxEdge: Int?,
-        jpegQuality: Double,
-        excludedBundleIDs: [String]
+        jpegQuality: Double
     ) async -> ScreenCaptureOutcome
     /// What the screen shows once the last pointer action has had its effect, with the mouse pointer in it: the whole display if the action was
     /// aimed at a picture of that, else the window in front.
-    func captureAfterPointer(maxEdge: Int?, jpegQuality: Double, excludedBundleIDs: [String]) async -> ScreenCaptureOutcome
+    func captureAfterPointer(maxEdge: Int?, jpegQuality: Double) async -> ScreenCaptureOutcome
     func captureAndDeliverImage(
         scope: String,
         appName: String?,
@@ -146,15 +133,15 @@ public protocol DesktopEnvironment: Sendable {
         elementID: Int?,
         paddingPt: Double,
         deliver: String,
-        maxEdge: Int,
-        excludedBundleIDs: [String]
+        maxEdge: Int
     ) async -> ToolExecutionResult
-    func inspectPoint(
+    /// The control at a point of a screenshot.
+    func elementAt(
         shotID: String?,
         x: Double,
         y: Double,
         coordinateSpace: CoordinateSpace
-    ) async -> PointInspection?
+    ) async -> AXElementInfo?
     func pointerAction(
         action: String,
         shotID: String?,
@@ -162,8 +149,7 @@ public protocol DesktopEnvironment: Sendable {
         y: Double,
         toX: Double?,
         toY: Double?,
-        coordinateSpace: CoordinateSpace,
-        excludedBundleIDs: [String]
+        coordinateSpace: CoordinateSpace
     ) async -> ToolExecutionResult
     func lookupElement(tableID: String, elementID: Int) async -> AXElementInfo?
     func axPress(tableID: String, elementID: Int) async -> ToolExecutionResult
@@ -174,13 +160,13 @@ public protocol DesktopEnvironment: Sendable {
     func axReplaceSelection(tableID: String, elementID: Int, text: String) async -> ToolExecutionResult
     func axCopyElementText(tableID: String, elementID: Int, entireField: Bool, toClipboard: Bool) async -> ToolExecutionResult
     func axPasteElementText(tableID: String, elementID: Int, explicitText: String?) async -> ToolExecutionResult
-    func captureSurroundingState(appName: String?, excludedBundleIDs: [String]) async -> SurroundingStateSnapshot?
+    func captureSurroundingState(appName: String?) async -> SurroundingStateSnapshot?
     func keyChord(_ combo: String, repeatCount: Int) async -> ToolExecutionResult
     func typeText(_ text: String) async -> ToolExecutionResult
     func openApp(_ name: String) async -> ToolExecutionResult
-    func openFile(_ path: String, app: String?, excludedBundleIDs: [String]) async -> ToolExecutionResult
+    func openFile(_ path: String, app: String?) async -> ToolExecutionResult
     func appName(ofTable tableID: String, elementID: Int) async -> String?
-    func openURL(_ url: String, excludedBundleIDs: [String]) async -> OpenedLink
+    func openURL(_ url: String) async -> OpenedLink
     func queryApp(_ app: String) async -> AppQueryResult
     func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int?, output: CommandOutput?) async -> CommandRunResult
     func readClipboard() async -> ToolExecutionResult
@@ -190,10 +176,10 @@ public protocol DesktopEnvironment: Sendable {
     func scrollPage(direction: Int, fraction: Double, pages: Int) async -> ToolExecutionResult
     func listMenuItems(appName: String?, filter: String?, limit: Int) async -> (appName: String, items: [MenuItemInfo], truncated: Bool)?
     func clickMenuItem(appName: String?, path: String) async -> ToolExecutionResult
-    func listWindows(appName: String?, excludedBundleIDs: [String]) async -> [WindowInfo]
+    func listWindows(appName: String?) async -> [WindowInfo]
     func focusWindow(appName: String, titleContains: String) async -> ToolExecutionResult
     func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?, offset: Int) async -> BrowserActionResult
-    func runningAppNames(excluding excludedBundleIDs: [String]) async -> [String]
+    func runningAppNames() async -> [String]
     func touchShot(id: String) async -> Bool
     func touchShot(id: String, refreshedFrom freshID: String?) async -> Bool
     func controlSession(action: SessionControlAction, reason: String?) async -> ToolExecutionResult
@@ -202,8 +188,6 @@ public protocol DesktopEnvironment: Sendable {
     var lastIDs: DesktopIDs { get async }
     /// Hands out only IDs after these.
     func continueIDs(after ids: DesktopIDs) async
-    func resolveBundleID(for appName: String) async -> String?
-    func resolveAppNames(forBundleIDs bundleIDs: [String]) async -> [String]
 }
 
 public struct OpenedLink: Sendable {
@@ -219,8 +203,6 @@ public struct OpenedLink: Sendable {
 
 public extension DesktopEnvironment {
     var hasScreenCapturePermission: Bool { false }
-    func resolveBundleID(for appName: String) async -> String? { nil }
-    func resolveAppNames(forBundleIDs bundleIDs: [String]) async -> [String] { [] }
     func touchShot(id: String) async -> Bool { true }
     func touchShot(id: String, refreshedFrom freshID: String?) async -> Bool {
         await touchShot(id: id)
@@ -229,7 +211,7 @@ public extension DesktopEnvironment {
         ToolExecutionResult(ok: true, detail: "Session control: \(action.rawValue)", via: "stub", data: ["action": action.rawValue])
     }
     func resetCancellation() async {}
-    func openFile(_ path: String, app: String?, excludedBundleIDs: [String]) async -> ToolExecutionResult {
+    func openFile(_ path: String, app: String?) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "open_unavailable", detail: "Opening files unavailable in this environment.", via: "none")
     }
     func appName(ofTable tableID: String, elementID: Int) async -> String? { nil }
@@ -240,12 +222,11 @@ public extension DesktopEnvironment {
         scope: String,
         appName: String?,
         maxEdge: Int?,
-        jpegQuality: Double,
-        excludedBundleIDs: [String]
+        jpegQuality: Double
     ) async -> ScreenCaptureOutcome {
         .failed("Screen capture unavailable in this environment.")
     }
-    func captureAfterPointer(maxEdge: Int?, jpegQuality: Double, excludedBundleIDs: [String]) async -> ScreenCaptureOutcome {
+    func captureAfterPointer(maxEdge: Int?, jpegQuality: Double) async -> ScreenCaptureOutcome {
         .failed("Screen capture unavailable in this environment.")
     }
     func captureAndDeliverImage(
@@ -257,20 +238,19 @@ public extension DesktopEnvironment {
         elementID: Int?,
         paddingPt: Double,
         deliver: String,
-        maxEdge: Int,
-        excludedBundleIDs: [String]
+        maxEdge: Int
     ) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "capture_unavailable", detail: "Image capture unavailable in this environment.", via: "none")
     }
     func writeClipboardImageFile(path: String) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "clipboard_unavailable", detail: "Clipboard image writing unavailable in this environment.", via: "none")
     }
-    func inspectPoint(
+    func elementAt(
         shotID: String?,
         x: Double,
         y: Double,
         coordinateSpace: CoordinateSpace
-    ) async -> PointInspection? { nil }
+    ) async -> AXElementInfo? { nil }
     func pointerAction(
         action: String,
         shotID: String?,
@@ -278,15 +258,14 @@ public extension DesktopEnvironment {
         y: Double,
         toX: Double?,
         toY: Double?,
-        coordinateSpace: CoordinateSpace,
-        excludedBundleIDs: [String]
+        coordinateSpace: CoordinateSpace
     ) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "pointer_unavailable", detail: "Pointer actions unavailable in this environment.", via: "none")
     }
     func browserAction(action: String, app: String?, tabIndex: Int?, titleContains: String?, filter: String?, offset: Int) async -> BrowserActionResult {
         BrowserActionResult(ok: false, app: app ?? "frontmost", output: "", error: "Browser tool unavailable in this environment.")
     }
-    func runningAppNames(excluding excludedBundleIDs: [String]) async -> [String] { [] }
+    func runningAppNames() async -> [String] { [] }
     func scrollPage(direction: Int, fraction: Double, pages: Int) async -> ToolExecutionResult {
         var last = ToolExecutionResult(ok: true, detail: "Scrolled", via: "stub")
         for _ in 0..<max(1, pages) {
@@ -298,7 +277,7 @@ public extension DesktopEnvironment {
     func clickMenuItem(appName: String?, path: String) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "menu_unavailable", detail: "Menu bar access unavailable in this environment.", via: "none")
     }
-    func listWindows(appName: String?, excludedBundleIDs: [String]) async -> [WindowInfo] { [] }
+    func listWindows(appName: String?) async -> [WindowInfo] { [] }
     func focusWindow(appName: String, titleContains: String) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "window_unavailable", detail: "Window focus unavailable in this environment.", via: "none")
     }
@@ -323,7 +302,7 @@ public extension DesktopEnvironment {
     func axPasteElementText(tableID: String, elementID: Int, explicitText: String?) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "ax_text_unavailable", detail: "ax_text unavailable in this environment.", via: "none")
     }
-    func captureSurroundingState(appName: String?, excludedBundleIDs: [String]) async -> SurroundingStateSnapshot? { nil }
+    func captureSurroundingState(appName: String?) async -> SurroundingStateSnapshot? { nil }
 }
 
 /// Live macOS desktop environment backed by `AXSearch`, `ScreenCapturer`, `DesktopExecutor`, `Apps`, and `AppQuery`.
@@ -412,46 +391,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         )
     }
 
-    public func resolveBundleID(for appName: String) -> String? {
-        if let running = Apps.find(appName), let bid = running.bundleIdentifier {
-            return bid
-        }
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appName),
-           let bundle = Bundle(url: url), let bid = bundle.bundleIdentifier {
-            return bid
-        }
-        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
-        for dir in ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications"] {
-            let candidate = "\(dir)/\(trimmed.hasSuffix(".app") ? trimmed : "\(trimmed).app")"
-            if let bundle = Bundle(path: candidate), let bid = bundle.bundleIdentifier {
-                return bid
-            }
-        }
-        return nil
-    }
-
-    public func resolveAppNames(forBundleIDs bundleIDs: [String]) -> [String] {
-        var names = Set<String>()
-        for bid in bundleIDs {
-            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first,
-               let name = running.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-                names.insert(name)
-            }
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
-                let stem = url.deletingPathExtension().lastPathComponent
-                if !stem.isEmpty { names.insert(stem) }
-                if let bundle = Bundle(url: url) {
-                    for key in ["CFBundleDisplayName", "CFBundleName"] {
-                        if let val = bundle.object(forInfoDictionaryKey: key) as? String, !val.isEmpty {
-                            names.insert(val)
-                        }
-                    }
-                }
-            }
-        }
-        return names.sorted()
-    }
-
     /// A quick look, for what the model gets without asking.
     public func captureFrontmostAX(limit: Int) async -> CapturedAXContext? {
         await listControls(of: nil, limit: limit, filter: nil, seconds: 0.45)
@@ -494,19 +433,19 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
     /// The view the last click or drag that went through was made in, and how it looked just before, with the pointer already in place.
     private var pointed: (display: Bool, before: ScreenReaction.Look?)?
 
-    public func captureAfterPointer(maxEdge: Int?, jpegQuality: Double, excludedBundleIDs: [String]) async -> ScreenCaptureOutcome {
+    public func captureAfterPointer(maxEdge: Int?, jpegQuality: Double) async -> ScreenCaptureOutcome {
         guard let pointed else { return .failed("Nothing was clicked yet.") }
         let reaction: ScreenReaction.Outcome
         do {
             reaction = try await ScreenReaction.wait(from: pointed.before) {
-                await capturer.captureLook(scope: pointed.display ? .display(nil) : .frontmostWindow, excludedBundleIDs: excludedBundleIDs)
+                await capturer.captureLook(scope: pointed.display ? .display(nil) : .frontmostWindow)
             }
         } catch {
             return .failed("ctrl was stopped before it was taken.")
         }
         if reaction == .unknown { CtrlLogger.shared.warn("pointer", "could not tell whether the click changed anything") }
         let look = await takePicture(
-            scope: pointed.display ? "display" : "window", appName: nil, maxEdge: maxEdge, jpegQuality: jpegQuality, showsPointer: true, excludedBundleIDs: excludedBundleIDs
+            scope: pointed.display ? "display" : "window", appName: nil, maxEdge: maxEdge, jpegQuality: jpegQuality, showsPointer: true
         )
         guard case .captured(var shot) = look else { return look }
         shot.reaction = reaction
@@ -517,10 +456,9 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         scope: String,
         appName: String?,
         maxEdge: Int?,
-        jpegQuality: Double,
-        excludedBundleIDs: [String]
+        jpegQuality: Double
     ) async -> ScreenCaptureOutcome {
-        await takePicture(scope: scope, appName: appName, maxEdge: maxEdge, jpegQuality: jpegQuality, showsPointer: false, excludedBundleIDs: excludedBundleIDs)
+        await takePicture(scope: scope, appName: appName, maxEdge: maxEdge, jpegQuality: jpegQuality, showsPointer: false)
     }
 
     private func takePicture(
@@ -528,8 +466,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         appName: String?,
         maxEdge: Int?,
         jpegQuality: Double,
-        showsPointer: Bool,
-        excludedBundleIDs: [String]
+        showsPointer: Bool
     ) async -> ScreenCaptureOutcome {
         guard ScreenCapturer.hasPermission else {
             return .failed("Screen Recording permission is not granted. Open ctrl Settings → Safety & Permissions to enable Screen Recording.")
@@ -542,18 +479,12 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             guard let found = BrowserInspector.findRunningBrowserApp(appName) ?? Apps.find(appName) else {
                 return .failed("Running app '\(appName)' not found.")
             }
-            if SafetyGate.isExcluded(bundleID: found.bundleIdentifier, appName: found.localizedName, excludedBundleIDs: excludedBundleIDs) {
-                return .failed("App '\(found.localizedName ?? appName)' is in Excluded Apps (never captured).")
-            }
             targetApp = found
             scope = .appWindow(pid: found.processIdentifier)
         } else if rawScope.lowercased() == "display" {
             scope = .display(nil)
         } else {
             if let front = Apps.frontmost, front.processIdentifier != own {
-                if SafetyGate.isExcluded(bundleID: front.bundleIdentifier, appName: front.localizedName, excludedBundleIDs: excludedBundleIDs) {
-                    return .failed("Frontmost app '\(front.localizedName ?? front.bundleIdentifier ?? "excluded")' is in Excluded Apps (never captured).")
-                }
                 targetApp = front
             }
             scope = .frontmostWindow
@@ -565,8 +496,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 maxEdge: maxEdge,
                 jpegQuality: max(0.3, min(jpegQuality, 0.95)),
                 redactSecureFields: true,
-                showsPointer: showsPointer,
-                excludedBundleIDs: excludedBundleIDs
+                showsPointer: showsPointer
             )
             let pointer = Displays.pointer
             shotCounter += 1
@@ -622,8 +552,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         elementID: Int?,
         paddingPt: Double,
         deliver rawDeliver: String,
-        maxEdge: Int,
-        excludedBundleIDs: [String]
+        maxEdge: Int
     ) async -> ToolExecutionResult {
         let scope = rawScope.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let deliver = rawDeliver.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -647,15 +576,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         let trimmedShotID = shotID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitShotID = (trimmedShotID?.isEmpty == false) ? trimmedShotID : nil
 
-        // Validate scope-specific parameters and Excluded Apps BEFORE checking dryRun so invalid
-        // arguments and policy violations always fail loudly.
-        if let explicitApp {
-            let bid = await resolveBundleID(for: explicitApp)
-            if SafetyGate.isExcluded(bundleID: bid, appName: explicitApp, excludedBundleIDs: excludedBundleIDs) {
-                return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "App '\(explicitApp)' is in Excluded Apps (never captured).", via: "none")
-            }
-        }
-
+        // Checked before `dryRun`, so invalid arguments always fail loudly.
         if scope == "region" {
             guard let crop else {
                 return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "capture_image(scope=\"region\") requires x, y, w, and h in norm1000 (0..1000).", via: "none")
@@ -678,10 +599,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             }
             guard let entry = tables.lookup(table: tid, n: eid) else {
                 return ToolExecutionResult(ok: false, errorCode: "stale_target", detail: "Unknown table_id '\(tid)' or element #\(eid).", via: "none")
-            }
-            if let owningApp = NSRunningApplication(processIdentifier: entry.snapshot.pid),
-               SafetyGate.isExcluded(bundleID: owningApp.bundleIdentifier, appName: owningApp.localizedName, excludedBundleIDs: excludedBundleIDs) {
-                return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "Element #\(eid) belongs to Excluded App '\(owningApp.localizedName ?? owningApp.bundleIdentifier ?? "excluded")'.", via: "none")
             }
             elementEntry = entry
         }
@@ -714,9 +631,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             guard let found = BrowserInspector.findRunningBrowserApp(explicitApp) ?? Apps.find(explicitApp) else {
                 return ToolExecutionResult(ok: false, errorCode: "app_not_found", detail: "Running app '\(explicitApp)' not found.", via: "none")
             }
-            if SafetyGate.isExcluded(bundleID: found.bundleIdentifier, appName: found.localizedName, excludedBundleIDs: excludedBundleIDs) {
-                return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "App '\(found.localizedName ?? explicitApp)' is in Excluded Apps (never captured).", via: "none")
-            }
             targetApp = found
         }
 
@@ -728,10 +642,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             if let targetApp {
                 captureScope = .appWindow(pid: targetApp.processIdentifier)
             } else {
-                if let front = Apps.frontmost, front.processIdentifier != own,
-                   SafetyGate.isExcluded(bundleID: front.bundleIdentifier, appName: front.localizedName, excludedBundleIDs: excludedBundleIDs) {
-                    return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "Frontmost app '\(front.localizedName ?? front.bundleIdentifier ?? "excluded")' is in Excluded Apps (never captured).", via: "none")
-                }
                 captureScope = .frontmostWindow
             }
 
@@ -746,9 +656,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 captureScope = .appWindow(pid: targetApp.processIdentifier)
                 cropNorm1000 = crop
             } else if let sid = explicitShotID, let shot = resolveShot(sid) {
-                if SafetyGate.isExcluded(bundleID: shot.bundleID, appName: shot.appName, excludedBundleIDs: excludedBundleIDs) {
-                    return ToolExecutionResult(ok: false, errorCode: "safety_denied", detail: "Shot '\(sid)' belongs to an Excluded App (never captured).", via: "none")
-                }
                 if shot.cropped, let pid = shot.targetPID {
                     captureScope = .appWindow(pid: pid)
                     cropNorm1000 = crop
@@ -810,8 +717,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 maxEdge: maxEdge,
                 format: .png,
                 cropNorm1000: cropNorm1000,
-                redactSecureFields: true,
-                excludedBundleIDs: excludedBundleIDs
+                redactSecureFields: true
             )
             guard let pngData = captured.png, !pngData.isEmpty else {
                 return ToolExecutionResult(ok: false, errorCode: "png_encode_failed", detail: "PNG capture produced empty image data.", via: "none")
@@ -859,25 +765,15 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         }
     }
 
-    public func inspectPoint(
+    public func elementAt(
         shotID: String?,
         x: Double,
         y: Double,
         coordinateSpace: CoordinateSpace
-    ) -> PointInspection? {
-        let shot = resolveShot(shotID)
-        let mapping = shot?.mapping ?? Displays.mapping(for: Displays.main)
+    ) -> AXElementInfo? {
+        let mapping = resolveShot(shotID)?.mapping ?? Displays.mapping(for: Displays.main)
         let pt = coordinateSpace == .pixels ? mapping.toGlobal(x, y) : mapping.norm1000ToGlobal(x, y)
         let cgPt = CGPoint(x: pt.x, y: pt.y)
-
-        let own = ProcessInfo.processInfo.processIdentifier
-        var ownerName: String? = shot?.appName
-        var ownerBundleID: String? = shot?.bundleID
-        if let pid = Apps.pidAt(cgPt, excluding: [own]),
-           let app = NSRunningApplication(processIdentifier: pid) {
-            ownerName = app.localizedName
-            ownerBundleID = app.bundleIdentifier
-        }
 
         var elementInfo: AXElementInfo? = nil
         if AXPermission.trusted, let rawNode = AXNode.systemWide.element(at: cgPt) {
@@ -911,7 +807,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 layer: layerName
             )
         }
-        return PointInspection(appName: ownerName, bundleID: ownerBundleID, element: elementInfo)
+        return elementInfo
     }
 
     private func nearestActionableNode(from leaf: AXNode) -> AXNode {
@@ -965,8 +861,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         y: Double,
         toX: Double?,
         toY: Double?,
-        coordinateSpace: CoordinateSpace,
-        excludedBundleIDs: [String]
+        coordinateSpace: CoordinateSpace
     ) async -> ToolExecutionResult {
         guard let shot = resolveShot(shotID) else {
             return ToolExecutionResult(
@@ -1006,7 +901,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             let end = coordinateSpace == .pixels ? shot.mapping.toGlobal(toX, toY) : shot.mapping.norm1000ToGlobal(toX, toY)
             ends.append(("destination ", toX, toY, CGPoint(x: end.x, y: end.y)))
         }
-        if let refusal = refusal(of: action, ends: ends, shot: shot, excludedBundleIDs: excludedBundleIDs) { return refusal }
+        if let refusal = refusal(of: action, ends: ends, shot: shot) { return refusal }
 
         // Lightweight (~20ms) area-averaged luma-grid verification catches silent in-window layout shifts,
         // newly streamed content, or modals even when app/window title/bounds did not change.
@@ -1020,7 +915,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                     ? (toX!, toY!)
                     : (toX! / Double(max(1, shot.mapping.shotW)) * 1000.0, toY! / Double(max(1, shot.mapping.shotH)) * 1000.0))
                 : nil
-            if let afterGrid = await capturer.captureLumaGrid(scope: shot.captureScope, maxEdge: 640, excludedBundleIDs: excludedBundleIDs),
+            if let afterGrid = await capturer.captureLumaGrid(scope: shot.captureScope, maxEdge: 640),
                case .stale(let firstReason) = ShotFreshnessGuard.compareLumaGrids(
                    before: beforeGrid,
                    after: afterGrid,
@@ -1030,7 +925,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                ) {
                 try? await Task.sleep(nanoseconds: 60_000_000)
                 let confirmedReason: String?
-                if let confirmGrid = await capturer.captureLumaGrid(scope: shot.captureScope, maxEdge: 640, excludedBundleIDs: excludedBundleIDs) {
+                if let confirmGrid = await capturer.captureLumaGrid(scope: shot.captureScope, maxEdge: 640) {
                     confirmedReason = ShotFreshnessGuard.compareLumaGrids(
                         before: beforeGrid,
                         after: confirmGrid,
@@ -1059,10 +954,10 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             // A click into an app that isn't in front brings it there, so how the window in front looked says nothing.
             let comesForward = if case .appWindow(let pid) = shot.captureScope { Apps.frontmost?.processIdentifier != pid } else { false }
             if !comesForward {
-                before = await capturer.captureLook(scope: display ? .display(nil) : .frontmostWindow, excludedBundleIDs: excludedBundleIDs)
+                before = await capturer.captureLook(scope: display ? .display(nil) : .frontmostWindow)
             }
             if Task.isCancelled { return stopped }
-            if let refusal = refusal(of: action, ends: ends, shot: shot, excludedBundleIDs: excludedBundleIDs) { return refusal }
+            if let refusal = refusal(of: action, ends: ends, shot: shot) { return refusal }
         }
 
         let guardPID: pid_t? = shot.cropped ? shot.targetPID : nil
@@ -1094,10 +989,10 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         return done
     }
 
-    /// Why a click or drag must not happen as things are right now: the app or window is no longer the one in the picture, something else lies over
-    /// one of its `ends`, or one of them is in an excluded app.
+    /// Why a click or drag must not happen as things are right now: the app or window is no longer the one in the picture, or something else lies
+    /// over one of its `ends`.
     private func refusal(
-        of action: String, ends: [(label: String, x: Double, y: Double, at: CGPoint)], shot: StoredShot, excludedBundleIDs: [String]
+        of action: String, ends: [(label: String, x: Double, y: Double, at: CGPoint)], shot: StoredShot
     ) -> ToolExecutionResult? {
         guard !executor.dryRun else { return nil }
         let live = captureFreshnessState(targetPID: shot.targetPID, targetAppName: shot.appName, cropped: shot.cropped)
@@ -1113,14 +1008,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                     errorCode: "click_occluded",
                     detail: "Refused \(action) \(end.label)at (\(Int(end.x)),\(Int(end.y))): display region changed/covered by \(app?.localizedName ?? "another window") since shot '\(shot.id)'. Call look_at_screen again.",
                     via: "window-stack-guard"
-                )
-            }
-            if let app, SafetyGate.isExcluded(bundleID: app.bundleIdentifier, appName: app.localizedName, excludedBundleIDs: excludedBundleIDs) {
-                return ToolExecutionResult(
-                    ok: false,
-                    errorCode: "safety_denied",
-                    detail: "Refused \(action): \(end.label)window belongs to Excluded App '\(app.localizedName ?? app.bundleIdentifier ?? "excluded")'.",
-                    via: "none"
                 )
             }
         }
@@ -1223,8 +1110,8 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         return executor.axPasteElementText(entry: entry, explicitText: explicitText)
     }
 
-    public func captureSurroundingState(appName: String?, excludedBundleIDs: [String]) -> SurroundingStateSnapshot? {
-        SurroundingStateInspector.capture(appName: appName, excludedBundleIDs: excludedBundleIDs)
+    public func captureSurroundingState(appName: String?) -> SurroundingStateSnapshot? {
+        SurroundingStateInspector.capture(appName: appName)
     }
 
     public func keyChord(_ combo: String, repeatCount: Int = 1) -> ToolExecutionResult {
@@ -1258,8 +1145,8 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         }
         return res
     }
-    public func openFile(_ path: String, app: String?, excludedBundleIDs: [String]) -> ToolExecutionResult {
-        let res = executor.openFile(path, app: app, excludedBundleIDs: excludedBundleIDs)
+    public func openFile(_ path: String, app: String?) -> ToolExecutionResult {
+        let res = executor.openFile(path, app: app)
         if res.ok { bumpNavEpoch("opened \(path)") }
         return res
     }
@@ -1267,23 +1154,20 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         tables.lookup(table: tableID, n: elementID)
             .flatMap { NSRunningApplication(processIdentifier: $0.snapshot.pid)?.localizedName }
     }
-    public func openURL(_ url: String, excludedBundleIDs: [String]) async -> OpenedLink {
+    public func openURL(_ url: String) async -> OpenedLink {
         let link = try? OpenTarget.linkURL(url)
         let isPage = link?.scheme?.lowercased().hasPrefix("http") == true && !executor.dryRun
         let browser = isPage ? link.flatMap { BrowserInspector.defaultBrowser(for: $0) } : nil
-        let readable = browser.flatMap {
-            SafetyGate.isExcluded(bundleID: $0.bundleID, appName: $0.name, excludedBundleIDs: excludedBundleIDs) ? nil : $0
-        }
-        guard let readable else {
+        guard let browser else {
             let opened = executor.openURL(url)
             if opened.ok { bumpNavEpoch("opened URL") }
             return OpenedLink(opened: opened)
         }
-        let before = await apart { BrowserInspector.shownPages(bundleID: readable.bundleID) }
+        let before = await apart { BrowserInspector.shownPages(bundleID: browser.bundleID) }
         let opened = executor.openURL(url)
         guard opened.ok else { return OpenedLink(opened: opened) }
         let page = await apart { isCancelled in
-            BrowserInspector.openedPage(bundleID: readable.bundleID, name: readable.name, besides: before, isCancelled: isCancelled)
+            BrowserInspector.openedPage(bundleID: browser.bundleID, name: browser.name, besides: before, isCancelled: isCancelled)
         }
         bumpNavEpoch("opened URL")
         return OpenedLink(opened: opened, page: page)
@@ -1413,8 +1297,8 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         return MenuBarInspector.clickItem(of: app, path: path, dryRun: executor.dryRun)
     }
 
-    public func listWindows(appName: String?, excludedBundleIDs: [String]) -> [WindowInfo] {
-        WindowInspector.listWindows(appName: appName, excludedBundleIDs: excludedBundleIDs)
+    public func listWindows(appName: String?) -> [WindowInfo] {
+        WindowInspector.listWindows(appName: appName)
     }
 
     public func focusWindow(appName: String, titleContains: String) -> ToolExecutionResult {
@@ -1445,15 +1329,12 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         }
     }
 
-    public func runningAppNames(excluding excludedBundleIDs: [String]) -> [String] {
+    public func runningAppNames() -> [String] {
         let own = ProcessInfo.processInfo.processIdentifier
         var seen = Set<String>()
         var names: [String] = []
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && app.processIdentifier != own {
             guard let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { continue }
-            if SafetyGate.isExcluded(bundleID: app.bundleIdentifier, appName: name, excludedBundleIDs: excludedBundleIDs) {
-                continue
-            }
             if seen.insert(name.lowercased()).inserted {
                 names.append(name)
             }
@@ -1932,14 +1813,8 @@ public actor TurnCoordinator {
             )
         }
 
-        // 2. Capture frontmost AX observation (compact <=50 rows) — H1: never read AX of an Excluded App!
         let initialFront = await environment.frontmostApp()
-        let runningApps = await environment.runningAppNames(excluding: config.excludedBundleIDs)
-        let initialFrontExcluded = SafetyGate.isExcluded(
-            bundleID: initialFront?.bundleID,
-            appName: initialFront?.name,
-            excludedBundleIDs: config.excludedBundleIDs
-        )
+        let runningApps = await environment.runningAppNames()
         // What the model was told and no longer holds, the skills it has read included.
         var changes: [String] = []
         var told = thread.header.told
@@ -1989,7 +1864,7 @@ public actor TurnCoordinator {
             followsStoppedRequest: followsStoppedRequest,
             watchEventDetail: watchEventDetail
         )
-        if captureAX && !initialFrontExcluded {
+        if captureAX {
             axContext = await environment.captureFrontmostAX(limit: ElementOrdering.defaultLimit)
             if let ax = axContext {
                 screenChanges.look(at: ax, limit: ElementOrdering.defaultLimit)
@@ -2048,19 +1923,17 @@ public actor TurnCoordinator {
             }
         }
 
-        // Phase 3 automatic sparse-AX trigger: if AX succeeded on a non-excluded frontmost app yet
-        // yielded <= 3 elements (GPU canvas, image viewer, custom renderer) and Screen Recording is
-        // granted, attach an active-window screenshot automatically (reusing unchanged frame hash if hot).
+        // Automatic sparse-AX trigger: if AX succeeded on the frontmost app yet yielded <= 3 elements
+        // (GPU canvas, image viewer, custom renderer) and Screen Recording is granted, attach an active-window screenshot automatically (reusing unchanged frame hash if hot).
         var initialScreenshot: (shotID: String, jpeg: Data, caption: String)? = nil
-        if captureAX && !initialFrontExcluded,
+        if captureAX,
            let ax = axContext, ax.elements.count <= 3,
            await environment.hasScreenCapturePermission {
             switch await environment.captureScreen(
                 scope: "window",
                 appName: nil,
                 maxEdge: config.longestPictureEdge,
-                jpegQuality: config.jpegQuality,
-                excludedBundleIDs: config.excludedBundleIDs
+                jpegQuality: config.jpegQuality
             ) {
             case .captured(let shot):
                 if !shot.frameHash.isEmpty,
@@ -2382,13 +2255,8 @@ public actor TurnCoordinator {
                     }
                 }
 
-                // BLOCKER 1 + H1 FIX: Query REAL frontmost app & resolve explicit target app bundle ID before SafetyGate!
                 let liveFrontBefore = await environment.frontmostApp()
                 var targetEl: AXElementInfo?
-                var resolvedTargetBundleID: String?
-                var secondaryEl: AXElementInfo?
-                var secondaryBundleID: String?
-                var secondaryAppName: String?
                 if (call.name == "ax_press" || call.name == "ax_set_value"),
                    let tid = try? call.arguments.optionalString("table_id"),
                    let eid = try? call.arguments.optionalInt("element_id") {
@@ -2397,51 +2265,16 @@ public actor TurnCoordinator {
                           let px = try? call.arguments.optionalDouble("x"),
                           let py = try? call.arguments.optionalDouble("y") {
                     let sid = try? call.arguments.optionalString("shot_id")
-                    if let hit = await environment.inspectPoint(shotID: sid, x: px, y: py, coordinateSpace: config.coordinateSpace) {
-                        targetEl = hit.element
-                        if let bid = hit.bundleID {
-                            resolvedTargetBundleID = bid
-                        }
-                    }
-                    if let act = try? call.arguments.optionalString("action")?.lowercased(), act == "drag",
-                       let tx = try? call.arguments.optionalDouble("to_x"),
-                       let ty = try? call.arguments.optionalDouble("to_y") {
-                        if let destHit = await environment.inspectPoint(shotID: sid, x: tx, y: ty, coordinateSpace: config.coordinateSpace) {
-                            secondaryEl = destHit.element
-                            secondaryBundleID = destHit.bundleID
-                            secondaryAppName = destHit.appName
-                        }
-                    }
-                }
-                if resolvedTargetBundleID == nil,
-                   let explicitApp = try? call.arguments.optionalString("app"), !explicitApp.isEmpty {
-                    resolvedTargetBundleID = await environment.resolveBundleID(for: explicitApp)
-                }
-                if resolvedTargetBundleID == nil, call.name == "watch",
-                   let kind = (try? call.arguments.optionalString("kind"))?.lowercased(), kind == "window",
-                   let targetApp = try? call.arguments.optionalString("target"), !targetApp.isEmpty {
-                    resolvedTargetBundleID = await environment.resolveBundleID(for: targetApp)
+                    targetEl = await environment.elementAt(shotID: sid, x: px, y: py, coordinateSpace: config.coordinateSpace)
                 }
 
-                let excludedNames = (call.name == "run_command" && !config.excludedBundleIDs.isEmpty)
-                    ? await environment.resolveAppNames(forBundleIDs: config.excludedBundleIDs)
-                    : []
                 let safetyCtx = SafetyContext(
                     toolName: call.name,
                     arguments: call.arguments,
-                    frontmostAppName: liveFrontBefore?.name,
-                    frontmostBundleID: liveFrontBefore?.bundleID,
-                    targetElement: targetEl,
                     recentClipboardText: recentClipboardText,
                     recentSensitiveRead: recentSensitiveRead,
                     recentObservedURLs: recentObservedURLs,
-                    excludedBundleIDs: config.excludedBundleIDs,
-                    excludedAppNames: excludedNames,
-                    commandDefaultCwd: CommandRunner.defaultScratchDirectoryURL.path,
-                    targetBundleID: resolvedTargetBundleID,
-                    secondaryTargetElement: secondaryEl,
-                    secondaryTargetBundleID: secondaryBundleID,
-                    secondaryTargetAppName: secondaryAppName
+                    commandDefaultCwd: CommandRunner.defaultScratchDirectoryURL.path
                 )
 
                 switch SafetyGate.evaluate(safetyCtx) {
@@ -2739,8 +2572,7 @@ public actor TurnCoordinator {
                     scope: scope,
                     appName: app,
                     maxEdge: config.longestPictureEdge,
-                    jpegQuality: config.jpegQuality,
-                    excludedBundleIDs: config.excludedBundleIDs
+                    jpegQuality: config.jpegQuality
                 )
                 switch captured {
                 case .failed(let err):
@@ -2822,8 +2654,7 @@ public actor TurnCoordinator {
                     elementID: elementID,
                     paddingPt: paddingPt,
                     deliver: deliver,
-                    maxEdge: maxEdge,
-                    excludedBundleIDs: config.excludedBundleIDs
+                    maxEdge: maxEdge
                 )
                 if !res.ok && res.errorCode == "stale_target" {
                     return await handleStaleTarget(res)
@@ -2868,8 +2699,7 @@ public actor TurnCoordinator {
                             y: y,
                             toX: toX,
                             toY: toY,
-                            coordinateSpace: config.coordinateSpace,
-                            excludedBundleIDs: config.excludedBundleIDs
+                            coordinateSpace: config.coordinateSpace
                         )
                     }
                     if !outcome.ok && (outcome.json.contains("\"stale_screenshot\"") || outcome.json.contains("\"click_occluded\"")) {
@@ -2885,8 +2715,7 @@ public actor TurnCoordinator {
                     y: y,
                     toX: toX,
                     toY: toY,
-                    coordinateSpace: config.coordinateSpace,
-                    excludedBundleIDs: config.excludedBundleIDs
+                    coordinateSpace: config.coordinateSpace
                 )
                 if !res.ok && (res.errorCode == "stale_screenshot" || res.errorCode == "click_occluded") {
                     return await handleStaleScreenshot(res)
@@ -2898,7 +2727,7 @@ public actor TurnCoordinator {
                 let path = try call.arguments.optionalString("path").flatMap { $0.isEmpty ? nil : $0 }
                 let res: ToolExecutionResult
                 if let path {
-                    res = await environment.openFile(path, app: app, excludedBundleIDs: config.excludedBundleIDs)
+                    res = await environment.openFile(path, app: app)
                 } else {
                     res = await environment.openApp(try call.arguments.requireString("app"))
                 }
@@ -2906,7 +2735,7 @@ public actor TurnCoordinator {
 
             case "open_url":
                 let url = try call.arguments.requireString("url")
-                let res = await environment.openURL(url, excludedBundleIDs: config.excludedBundleIDs)
+                let res = await environment.openURL(url)
                 guard let page = res.page else {
                     return DispatchOutcome(ok: res.opened.ok, detail: res.opened.detail, json: encodeExecResult(res.opened))
                 }
@@ -3048,7 +2877,7 @@ public actor TurnCoordinator {
                     let res = await environment.focusWindow(appName: targetApp, titleContains: titleContains)
                     return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
                 } else {
-                    let windows = await environment.listWindows(appName: app, excludedBundleIDs: config.excludedBundleIDs)
+                    let windows = await environment.listWindows(appName: app)
                     let formatted = windows.map { w -> String in
                         var tags: [String] = []
                         if w.minimized { tags.append("minimized") }
@@ -3390,16 +3219,8 @@ public actor TurnCoordinator {
                         wakeup: wakeup,
                         onTrigger: onTrigger
                     )
-                    let resolvedBid: String? = (kind == .window && target != nil)
-                        ? await environment.resolveBundleID(for: target!)
-                        : nil
-
                     do {
-                        let effectiveCondition = try WatchManager.validateSchema(
-                            req,
-                            excludedBundleIDs: config.excludedBundleIDs,
-                            resolvedTargetBundleID: resolvedBid
-                        )
+                        let effectiveCondition = try WatchManager.validateSchema(req)
                         if await environment.isDryRun {
                             var out: [String: JSONValue] = [
                                 "ok": .bool(true),
@@ -3416,11 +3237,7 @@ public actor TurnCoordinator {
                             return DispatchOutcome(ok: true, detail: "Dry-run: would register \(kind.rawValue) watch '\(label)'", json: encodeToolJSON(out))
                         }
 
-                        let summary = try await watchManager.createWatch(
-                            req,
-                            excludedBundleIDs: config.excludedBundleIDs,
-                            resolvedTargetBundleID: resolvedBid
-                        )
+                        let summary = try await watchManager.createWatch(req)
                         var out: [String: JSONValue] = [
                             "ok": .bool(true),
                             "watch_id": .string(summary.id),
@@ -3565,8 +3382,8 @@ public actor TurnCoordinator {
                     // #6: Distinguish omitted `bundle_ids` (nil -> preserve existing) from explicit `[]` (clear).
                     let rawBundleIDs = try call.arguments.optionalStringArray("bundle_ids")
 
-                    // Strictly validate BEFORE dry-run so bad slugs, bundle IDs, excluded apps
-                    // or empty bodies fail loudly in every mode (#6, #14).
+                    // Strictly validate BEFORE dry-run so bad slugs, bundle IDs or
+                    // empty bodies fail loudly in every mode (#6, #14).
                     do {
                         let slug = try SkillStore.validateSlug(name)
                         _ = try SkillStore.validateDescription(description)
@@ -3578,11 +3395,6 @@ public actor TurnCoordinator {
                         }
                         let trimmedBody = content.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmedBody.isEmpty else { throw SkillError.emptyBody }
-                        for bid in validatedBundles ?? [] {
-                            if SafetyGate.isExcluded(bundleID: bid, appName: nil, excludedBundleIDs: config.excludedBundleIDs) {
-                                throw SkillError.excludedApp(bid)
-                            }
-                        }
 
                         if await environment.isDryRun {
                             return DispatchOutcome(ok: true, detail: "Dry-run: would save skill '\(slug)'", json: encodeToolJSON([
@@ -3598,8 +3410,7 @@ public actor TurnCoordinator {
                             description: description,
                             category: parsedCategory,
                             bundleIDs: validatedBundles,
-                            body: trimmedBody,
-                            excludedBundleIDs: config.excludedBundleIDs
+                            body: trimmedBody
                         )
                         loadedSkillFingerprints[doc.metadata.name] = doc.metadata.fingerprint
                         thread.header.told.learn(doc.metadata)
@@ -3684,7 +3495,7 @@ public actor TurnCoordinator {
     /// Shows the model what its click or drag did, and where the pointer went. `what` says what the picture was taken after.
     private func lookAfterPointer(_ what: String) async -> DispatchOutcome {
         switch await environment.captureAfterPointer(
-            maxEdge: config.longestPictureEdge, jpegQuality: config.jpegQuality, excludedBundleIDs: config.excludedBundleIDs
+            maxEdge: config.longestPictureEdge, jpegQuality: config.jpegQuality
         ) {
         case .failed(let reason):
             return DispatchOutcome(ok: false, detail: reason, json: "")
@@ -3705,8 +3516,8 @@ public actor TurnCoordinator {
     }
 
     /// Mirrors `handleStaleTarget` for `pointer`: refuses the stale/occluded click loudly AND
-    /// automatically attaches a fresh screenshot of the current frontmost window (when permitted and
-    /// not an Excluded App) so the model can immediately see the live screen and retry accurately.
+    /// automatically attaches a fresh screenshot of the current frontmost window (when permitted)
+    /// so the model can immediately see the live screen and retry accurately.
     private func handleStaleScreenshot(_ res: ToolExecutionResult) async -> DispatchOutcome {
         let code = res.errorCode ?? "stale_screenshot"
         var obj: [String: JSONValue] = [
@@ -3721,8 +3532,7 @@ public actor TurnCoordinator {
             scope: "window",
             appName: nil,
             maxEdge: config.longestPictureEdge,
-            jpegQuality: config.jpegQuality,
-            excludedBundleIDs: config.excludedBundleIDs
+            jpegQuality: config.jpegQuality
         )
         guard case .captured(let fresh) = recaptured else {
             return DispatchOutcome(ok: false, detail: res.detail, json: encodeToolJSON(obj))
@@ -3901,7 +3711,7 @@ public actor TurnCoordinator {
         let dryRun = await environment.isDryRun
         let before: SurroundingStateSnapshot? = dryRun
             ? nil
-            : await environment.captureSurroundingState(appName: appName, excludedBundleIDs: config.excludedBundleIDs)
+            : await environment.captureSurroundingState(appName: appName)
 
         let res = await execute()
         guard res.ok, !dryRun, let before else {
@@ -3910,7 +3720,7 @@ public actor TurnCoordinator {
 
         // Wait briefly for macOS list counts or confirmation sheets/alerts to settle, then verify surrounding state.
         try? await Task.sleep(nanoseconds: 120_000_000)
-        guard let after = await environment.captureSurroundingState(appName: appName, excludedBundleIDs: config.excludedBundleIDs) else {
+        guard let after = await environment.captureSurroundingState(appName: appName) else {
             return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
         }
 
@@ -4024,7 +3834,7 @@ public actor TurnCoordinator {
             return "ctrl has no Accessibility permission, so it cannot see or use controls. The user can allow it in System Settings > Privacy & Security > Accessibility."
         }
         guard let app, !app.isEmpty else { return "No app is in front." }
-        let running = await environment.runningAppNames(excluding: config.excludedBundleIDs)
+        let running = await environment.runningAppNames()
         return "\(app) is not running." + (running.isEmpty ? "" : " Running: \(running.joined(separator: ", ")).")
     }
 

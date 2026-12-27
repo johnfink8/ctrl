@@ -168,8 +168,7 @@ struct CtrlAgentTests {
     @Test("SafetyGate silently hard-denies session lock chords, clipboard URL leaks, and allows direct normal actions")
     func safetyGateHardInvariantsOnly() {
         let hardLock = SafetyGate.evaluate(SafetyContext(
-            toolName: "key_chord", arguments: ToolArguments(["keys": .string("ctrl+cmd+a+q")]),
-            frontmostAppName: "Finder", frontmostBundleID: "com.apple.finder"
+            toolName: "key_chord", arguments: ToolArguments(["keys": .string("ctrl+cmd+a+q")])
         ))
         if case .hardDeny(let risk, _) = hardLock {
             #expect(risk == .systemSession)
@@ -181,8 +180,6 @@ struct CtrlAgentTests {
         let normalGoogle = SafetyGate.evaluate(SafetyContext(
             toolName: "open_url",
             arguments: ToolArguments(["url": .string("https://www.google.com/search?q=swift+concurrency")]),
-            frontmostAppName: "Safari",
-            frontmostBundleID: "com.apple.Safari",
             recentClipboardText: nil,
             recentSensitiveRead: false
         ))
@@ -191,18 +188,13 @@ struct CtrlAgentTests {
         // Direct user actions execute without nagging confirmation prompts
         let mailSend = SafetyGate.evaluate(SafetyContext(
             toolName: "ax_press",
-            arguments: ToolArguments(["table_id": .string("e1"), "element_id": .int(1)]),
-            frontmostAppName: "Mail",
-            frontmostBundleID: "com.apple.mail",
-            targetElement: AXElementInfo(role: "AXButton", title: "Send", x: 0, y: 0, w: 60, h: 24)
+            arguments: ToolArguments(["table_id": .string("e1"), "element_id": .int(1)])
         ))
         #expect(mailSend == .allow)
 
         let shellSubmit = SafetyGate.evaluate(SafetyContext(
             toolName: "type_text",
-            arguments: ToolArguments(["text": .string("pytest\n")]),
-            frontmostAppName: "Ghostty",
-            frontmostBundleID: "com.mitchellh.ghostty"
+            arguments: ToolArguments(["text": .string("pytest\n")])
         ))
         #expect(shellSubmit == .allow)
     }
@@ -483,35 +475,6 @@ struct CtrlAgentTests {
         #expect(terms.contains("atlas"))
     }
 
-    @Test("H1: Excluded Apps blocks get_ax_elements, open_app, query_app, and type_text targeting 1Password")
-    func excludedAppsEnforcedAtToolLevel() async throws {
-        let getAX = try ToolCall.parse(id: "e1", name: "get_ax_elements", rawArguments: "{\"app\":\"1Password\"}")
-        let open1P = try ToolCall.parse(id: "e2", name: "open_app", rawArguments: "{\"app\":\"com.1password.1password\"}")
-        let type1P = try ToolCall.parse(id: "e3", name: "type_text", rawArguments: "{\"text\":\"hello\"}")
-        let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "", toolCalls: [getAX, open1P, type1P], finishReason: "tool_calls"),
-            ChatResponse(content: "{\"speak\":\"Blocked.\",\"print\":\"\"}", finishReason: "stop"),
-        ])
-        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
-            appName: "1Password",
-            bundleID: "com.1password.1password",
-            elements: [AXElementInfo(role: "AXTextField", title: "Master Password", x: 0, y: 0, w: 100, h: 24)]
-        ))
-        let coord = try TurnCoordinator(
-            inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
-            config: HostSettings(), systemPrompt: "System."
-        )
-
-        let res = await coord.runTurn(userText: "Read 1Password", captureAX: true)
-        #expect(res.status == .completed)
-        #expect(res.toolInvocations.count == 3)
-        #expect(res.toolInvocations.allSatisfy { !$0.ok && $0.gatedBySafety })
-        #expect(await env.executedActions.isEmpty)
-        // Initial AX capture must also have been skipped for excluded frontmost 1Password!
-        let serializedThread = String(describing: await coord.thread.fullMessages)
-        #expect(!serializedThread.contains("Master Password"))
-    }
-
     @Test("B3: cancelAllTurns flushes queued turns so nothing executes after Esc Esc kill switch")
     func cancelAllTurnsFlushesQueuedWork() async throws {
         let openCall = try ToolCall.parse(id: "q1", name: "open_app", rawArguments: "{\"app\":\"Safari\"}")
@@ -710,7 +673,7 @@ struct CtrlAgentTests {
 
     /// Runs one step with these calls and gives back what the desktop did and what the model was told afterwards.
     private func step(
-        _ calls: [(name: String, arguments: String)], on env: FixtureDesktopEnvironment, excluding excluded: [String] = []
+        _ calls: [(name: String, arguments: String)], on env: FixtureDesktopEnvironment
     ) async throws -> (did: [String], told: [String], pictures: Int) {
         let mock = ScriptedInferenceBackend([
             ChatResponse(
@@ -718,9 +681,7 @@ struct CtrlAgentTests {
             ),
             ChatResponse(content: "{\"speak\":\"Done.\",\"print\":\"\"}", finishReason: "stop"),
         ])
-        var config = HostSettings()
-        config.excludedBundleIDs = excluded
-        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), config: config, systemPrompt: "System.")
+        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
         _ = await coord.runTurn(userText: "Go", captureAX: false)
         return (await env.executedActions, (await coord.thread.fullMessages).map(text), await coord.thread.screenshotIDs.count)
     }
@@ -745,11 +706,10 @@ struct CtrlAgentTests {
     ] as [([(String, String)], [String], String)])
     func clickBringsPicture(calls: [(String, String)], did: [String], after: String) async throws {
         let env = await canvas()
-        let result = try await step(calls.map { (name: $0.0, arguments: $0.1) }, on: env, excluding: ["com.example.secret"])
+        let result = try await step(calls.map { (name: $0.0, arguments: $0.1) }, on: env)
         #expect(result.did == did)
         #expect(result.pictures == 1)
         #expect(result.told.contains { $0.contains("[Screenshot s1 of CanvasApp after \(after), with the mouse pointer (positions from 0 to 1000 across and down,") })
-        #expect(await env.excludedAfterPointer == [["com.example.secret"]])
     }
 
     @Test("No picture comes after a click that didn't happen, in a dry run, or once ctrl was told to pause", arguments: [
@@ -871,22 +831,16 @@ struct CtrlAgentTests {
         #expect(thread.screenshotIDs.count == 1)
     }
 
-    @Test("Phase 3: pointer rejects bad/out-of-range arguments loudly and hard-denies Excluded Apps")
-    func pointerValidationAndExcludedApps() async throws {
+    @Test("pointer rejects bad and out-of-range arguments loudly")
+    func pointerValidation() async throws {
         let missingAction = try ToolCall.parse(id: "p1", name: "pointer", rawArguments: "{\"x\":500,\"y\":500}")
         let outOfRange = try ToolCall.parse(id: "p2", name: "pointer", rawArguments: "{\"action\":\"click\",\"x\":1500,\"y\":-20}")
-        let clickExcluded = try ToolCall.parse(id: "p3", name: "pointer", rawArguments: "{\"action\":\"click\",\"shot_id\":\"s1\",\"x\":500,\"y\":500}")
         let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "", toolCalls: [missingAction, outOfRange, clickExcluded], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [missingAction, outOfRange], finishReason: "tool_calls"),
             ChatResponse(content: "{\"speak\":\"Blocked.\",\"print\":\"\"}", finishReason: "stop"),
         ])
         let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
             appName: "Safari", bundleID: "com.apple.Safari", elements: []
-        ))
-        await env.setNextPointInspection(PointInspection(
-            appName: "1Password",
-            bundleID: "com.1password.1password",
-            element: AXElementInfo(role: "AXButton", title: "Unlock", x: 500, y: 500, w: 60, h: 24)
         ))
         let coord = try TurnCoordinator(
             inference: mock, environment: env, store: try CtrlStore(path: ":memory:"),
@@ -894,11 +848,7 @@ struct CtrlAgentTests {
         )
         let res = await coord.runTurn(userText: "Click there", captureAX: false)
         #expect(res.status == .completed)
-        #expect(res.toolInvocations.count == 3)
-        #expect(!res.toolInvocations[0].ok)
-        #expect(!res.toolInvocations[1].ok)
-        #expect(!res.toolInvocations[2].ok)
-        #expect(res.toolInvocations[2].gatedBySafety)
+        #expect(res.toolInvocations.map(\.ok) == [false, false])
         #expect(await env.executedActions.isEmpty)
     }
 
@@ -1108,7 +1058,7 @@ struct CtrlAgentTests {
         #expect(toolMsgs.first?.contains("it did not run") == true)
     }
 
-    @Test("Oversized pointer coordinates fail cleanly without trapping, and skill enforces excluded-app + slug validation, at any length (#8, #15, #21)")
+    @Test("Oversized pointer coordinates fail cleanly without trapping, and skills are saved at any length (#8, #15, #21)")
     func pointerOverflowAndSkillHygiene() async throws {
         let tmpSkills = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-skill-hygiene-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpSkills) }
@@ -1117,10 +1067,9 @@ struct CtrlAgentTests {
         let hugePointer = try ToolCall.parse(id: "p1", name: "pointer", rawArguments: "{\"action\":\"click\",\"x\":1e20,\"y\":1e20}")
         let longBody = String(repeating: "a", count: 50_000), longDescription = String(repeating: "b", count: 1_000)
         let longSkill = try ToolCall.parse(id: "r1", name: "skill", rawArguments: "{\"action\":\"write\",\"name\":\"long\",\"description\":\"\(longDescription)\",\"content\":\"\(longBody)\"}")
-        let excludedSkill = try ToolCall.parse(id: "r2", name: "skill", rawArguments: "{\"action\":\"write\",\"name\":\"vault\",\"description\":\"Vault tips\",\"bundle_ids\":[\"com.1password.1password\"],\"content\":\"Never touch.\"}")
         let validSkill = try ToolCall.parse(id: "r3", name: "skill", rawArguments: "{\"action\":\"write\",\"name\":\"terminal-prefs\",\"description\":\"Terminal preferences.\",\"content\":\"- Always use Ghostty.\"}")
         let mock = ScriptedInferenceBackend([
-            ChatResponse(content: "", toolCalls: [hugePointer, longSkill, excludedSkill, validSkill], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [hugePointer, longSkill, validSkill], finishReason: "tool_calls"),
             ChatResponse(content: "{\"speak\":\"Saved.\",\"print\":\"\"}", finishReason: "stop"),
         ])
         let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "Finder", bundleID: "com.apple.finder", elements: []))
@@ -1128,13 +1077,12 @@ struct CtrlAgentTests {
         let coord = try TurnCoordinator(inference: mock, environment: env, store: store, skillStore: skillStore, systemPrompt: "System.")
         let res = await coord.runTurn(userText: "Save my terminal preference", captureAX: false)
         #expect(res.status == .completed)
-        #expect(res.toolInvocations.count == 4)
+        #expect(res.toolInvocations.count == 3)
         #expect(!res.toolInvocations[0].ok) // hugePointer rejected safely
         #expect(res.toolInvocations[1].ok)
         let long = try skillStore.readSkill(name: "long")
         #expect(long.body == longBody && long.metadata.description == longDescription)
-        #expect(!res.toolInvocations[2].ok) // Excluded App bundle_id refused loudly
-        #expect(res.toolInvocations[3].ok)  // valid skill saved
+        #expect(res.toolInvocations[2].ok)
         let saved = try skillStore.readSkill(name: "terminal-prefs")
         #expect(saved.metadata.category == .preference)
         #expect(saved.body == "- Always use Ghostty.")
@@ -1740,14 +1688,7 @@ struct CtrlAgentTests {
         if case .hardDeny(.systemSession, _) = shutdown {} else { Issue.record("Expected shutdown hardDeny") }
 
         let keychain = SafetyGate.evaluate(SafetyContext(toolName: "run_command", arguments: ToolArguments(["command": .string("security find-generic-password -s foo -w")])))
-        if case .hardDeny(.excludedApp, _) = keychain {} else { Issue.record("Expected keychain hardDeny") }
-
-        let openExcluded = SafetyGate.evaluate(SafetyContext(
-            toolName: "run_command",
-            arguments: ToolArguments(["command": .string("open -a 1Password")]),
-            excludedBundleIDs: ["com.1password.1password"]
-        ))
-        if case .hardDeny(.excludedApp, _) = openExcluded {} else { Issue.record("Expected open -a 1Password hardDeny") }
+        if case .hardDeny(.credentials, _) = keychain {} else { Issue.record("Expected keychain hardDeny") }
 
         let clipExfil = SafetyGate.evaluate(SafetyContext(
             toolName: "run_command",
@@ -1822,17 +1763,8 @@ struct CtrlAgentTests {
         #expect(binRes.stdout.contains("Binary output suppressed: 24000 bytes"))
     }
 
-    @Test("SafetyGate run_command parameterized table covers destructive gaps, dev false positives, clipboard/pbpaste/open, and Excluded Apps (#3,#4,#5,#6,#7)")
+    @Test("SafetyGate run_command parameterized table covers destructive gaps, dev false positives, and clipboard/pbpaste/open (#3,#4,#5,#6)")
     func safetyGateRunCommandTable() {
-        let excludedAll = [
-            "com.1password.1password",
-            "com.tinyspeck.slackmacgap",
-            "com.apple.mail",
-            "com.google.Chrome",
-            "com.microsoft.teams2",
-        ]
-        let excludedNames = ["1Password", "Slack", "Mail", "Google Chrome", "Microsoft Teams"]
-
         // #4 + #3: All of these destructive / tampering commands MUST be hard-denied!
         let mustDenyCommands: [(cmd: String, cwd: String?)] = [
             ("rm -rf /*", nil),
@@ -1853,7 +1785,7 @@ struct CtrlAgentTests {
             ("launchctl bootout gui/501", nil),
             ("diskutil apfs deleteContainer disk3", nil),
             ("security -q dump-keychain", nil),
-            ("defaults write com.ctrl.app excludedBundleIDs '[]'", nil),
+            ("defaults write com.ctrl.app modelID x", nil),
         ]
         for (cmd, cwd) in mustDenyCommands {
             var rawArgs: [String: JSONValue] = ["command": .string(cmd)]
@@ -1861,8 +1793,6 @@ struct CtrlAgentTests {
             let decision = SafetyGate.evaluate(SafetyContext(
                 toolName: "run_command",
                 arguments: ToolArguments(rawArgs),
-                excludedBundleIDs: excludedAll,
-                excludedAppNames: excludedNames,
                 commandDefaultCwd: "/tmp/ctrl-scratch"
             ))
             if case .hardDeny = decision {} else {
@@ -1882,14 +1812,13 @@ struct CtrlAgentTests {
             "rm -rf ./build",
             "git -C ~/projects/ctrl status --short",
             "open -a Preview ~/Desktop/plan.pdf",
+            "open -a 1Password",
             "open -b com.apple.TextEdit notes.txt",
         ]
         for cmd in mustAllowCommands {
             let decision = SafetyGate.evaluate(SafetyContext(
                 toolName: "run_command",
                 arguments: ToolArguments(["command": .string(cmd)]),
-                excludedBundleIDs: excludedAll,
-                excludedAppNames: excludedNames,
                 commandDefaultCwd: "/tmp/ctrl-scratch"
             ))
             #expect(decision == .allow, "Expected allow for ordinary dev command: \(cmd)")
@@ -1912,37 +1841,6 @@ struct CtrlAgentTests {
             }
         }
 
-        // #7: Excluded Apps (`open -a Slack`, `osascript` targeting Slack, and `osascript`/`screencapture` while 1Password is frontmost) MUST be hard-denied!
-        for exAppCmd in [
-            "open -a Slack",
-            "osascript -e 'tell application \"Slack\" to activate'",
-        ] {
-            let dec = SafetyGate.evaluate(SafetyContext(
-                toolName: "run_command",
-                arguments: ToolArguments(["command": .string(exAppCmd)]),
-                excludedBundleIDs: excludedAll,
-                excludedAppNames: excludedNames
-            ))
-            if case .hardDeny(.excludedApp, _) = dec {} else {
-                Issue.record("Expected excludedApp hardDeny for: \(exAppCmd)")
-            }
-        }
-        for frontCmd in [
-            "osascript -e 'tell app \"System Events\" to get name of front process'",
-            "screencapture -x /tmp/cap.png",
-        ] {
-            let dec = SafetyGate.evaluate(SafetyContext(
-                toolName: "run_command",
-                arguments: ToolArguments(["command": .string(frontCmd)]),
-                frontmostAppName: "1Password",
-                frontmostBundleID: "com.1password.1password",
-                excludedBundleIDs: excludedAll,
-                excludedAppNames: excludedNames
-            ))
-            if case .hardDeny(.excludedApp, _) = dec {} else {
-                Issue.record("Expected excludedApp hardDeny while 1Password frontmost for: \(frontCmd)")
-            }
-        }
     }
 
     // MARK: - Roadmap #5: Event-Driven Background Monitoring (WatchManager + watch Tool)
@@ -2053,8 +1951,8 @@ struct CtrlAgentTests {
         eventCont.finish()
     }
 
-    @Test("WatchManager window watches handle title_contains, ax_disappears 2-poll debounce, ax_idle, and Excluded Apps")
-    func watchManagerWindowConditionsAndExcludedApps() async throws {
+    @Test("WatchManager window watches handle title_contains, ax_disappears 2-poll debounce, and ax_idle")
+    func watchManagerWindowConditions() async throws {
         final class SnapshotFeed: @unchecked Sendable {
             private let lock = NSLock()
             private var queue: [WatchManager.WindowWatchSnapshot]
@@ -2077,19 +1975,7 @@ struct CtrlAgentTests {
             }
         }
 
-        // 1. Excluded App hard-denied at creation time
-        let exMgr = WatchManager(windowPollIntervalMs: 25)
-        do {
-            _ = try await exMgr.createWatch(
-                WatchRequest(kind: .window, label: "Watch 1Password", target: "1Password", condition: .titleChanges),
-                excludedBundleIDs: ["com.1password.1password"]
-            )
-            Issue.record("Expected WatchError.excludedApp for 1Password")
-        } catch WatchError.excludedApp {
-            // expected
-        }
-
-        // 2. `ax_disappears` requires 2 consecutive polls without pattern (survives 1-poll flicker!)
+        // 1. `ax_disappears` requires 2 consecutive polls without pattern (survives 1-poll flicker!)
         let flickerFeed = SnapshotFeed([
             .init(appName: "Claude", bundleID: "com.anthropic.claudefordesktop", windowTitles: ["Claude"], axText: "Generating response...", axTableHash: "h1"),
             .init(appName: "Claude", bundleID: "com.anthropic.claudefordesktop", windowTitles: ["Claude"], axText: "Generating response...", axTableHash: "h1"),
@@ -2100,7 +1986,7 @@ struct CtrlAgentTests {
             .init(appName: "Claude", bundleID: "com.anthropic.claudefordesktop", windowTitles: ["Claude"], axText: "Done!", axTableHash: "h4"),
             .init(appName: "Claude", bundleID: "com.anthropic.claudefordesktop", windowTitles: ["Claude"], axText: "Done!", axTableHash: "h4"),
         ])
-        let winMgr = WatchManager(windowPollIntervalMs: 25) { _, _ in flickerFeed.next() }
+        let winMgr = WatchManager(windowPollIntervalMs: 25) { _ in flickerFeed.next() }
         let (stream, cont) = AsyncStream<WatchEvent>.makeStream()
         await winMgr.setEventHandler { cont.yield($0) }
 
@@ -2112,12 +1998,12 @@ struct CtrlAgentTests {
         #expect(disEv.watch.id == disWatch.id)
         #expect(disEv.kind == .triggered)
 
-        // 3. `title_contains`
+        // 2. `title_contains`
         let titleFeed = SnapshotFeed([
             .init(appName: "Ghostty", bundleID: "com.mitchellh.ghostty", windowTitles: ["Building..."], axText: "", axTableHash: "t1"),
             .init(appName: "Ghostty", bundleID: "com.mitchellh.ghostty", windowTitles: ["Tests Passed"], axText: "", axTableHash: "t2"),
         ])
-        let titleMgr = WatchManager(windowPollIntervalMs: 25) { _, _ in titleFeed.next() }
+        let titleMgr = WatchManager(windowPollIntervalMs: 25) { _ in titleFeed.next() }
         let (tStream, tCont) = AsyncStream<WatchEvent>.makeStream()
         await titleMgr.setEventHandler { tCont.yield($0) }
         _ = try await titleMgr.createWatch(WatchRequest(
@@ -2128,11 +2014,11 @@ struct CtrlAgentTests {
         #expect(tEv.kind == .triggered)
         #expect(tEv.matchedValue == "Tests Passed")
 
-        // 4. `ax_idle` (2 s min idle)
+        // 3. `ax_idle` (2 s min idle)
         let idleFeed = SnapshotFeed([
             .init(appName: "Antigravity", bundleID: "com.google.antigravity", windowTitles: ["Antigravity"], axText: "Ready", axTableHash: "stable_hash"),
         ])
-        let idleMgr = WatchManager(windowPollIntervalMs: 50) { _, _ in idleFeed.next() }
+        let idleMgr = WatchManager(windowPollIntervalMs: 50) { _ in idleFeed.next() }
         let (iStream, iCont) = AsyncStream<WatchEvent>.makeStream()
         await idleMgr.setEventHandler { iCont.yield($0) }
         _ = try await idleMgr.createWatch(WatchRequest(
@@ -2148,7 +2034,7 @@ struct CtrlAgentTests {
         iCont.finish()
     }
 
-    @Test("TurnCoordinator watch tool creates/lists/cancels, exposes Zone 3 active watches, and enforces Excluded Apps")
+    @Test("TurnCoordinator watch tool creates/lists/cancels and exposes Zone 3 active watches")
     func turnCoordinatorWatchToolZone3() async throws {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent("ctrl-watch-coord-\(UUID().uuidString)", isDirectory: true)
@@ -2157,38 +2043,30 @@ struct CtrlAgentTests {
         let watchMgr = WatchManager(filePollIntervalMs: 30, windowPollIntervalMs: 30)
         defer { Task { await watchMgr.cancelAllWatches() } }
 
-        // 1. Live mode: create -> Zone 3 Active watches header -> list -> SafetyGate deny on 1Password -> cancel all
+        // 1. Live mode: create -> Zone 3 Active watches header -> list -> cancel all
         let createCall = try ToolCall.parse(
             id: "w1",
             name: "watch",
             rawArguments: "{\"action\":\"create\",\"kind\":\"timer\",\"label\":\"Check oven\",\"delay_seconds\":600}"
         )
         let listCall = try ToolCall.parse(id: "w2", name: "watch", rawArguments: "{\"action\":\"list\"}")
-        let deniedCall = try ToolCall.parse(
-            id: "w3",
-            name: "watch",
-            rawArguments: "{\"action\":\"create\",\"kind\":\"window\",\"target\":\"1Password\",\"label\":\"1P\",\"condition\":\"title_changes\"}"
-        )
         let cancelCall = try ToolCall.parse(id: "w4", name: "watch", rawArguments: "{\"action\":\"cancel\",\"watch_id\":\"all\"}")
 
         let mock = ScriptedInferenceBackend([
             ChatResponse(content: "", toolCalls: [createCall], finishReason: "tool_calls"),
             ChatResponse(content: "{\"speak\":\"Timer set for 10 minutes.\",\"print\":\"\"}", finishReason: "stop"),
-            ChatResponse(content: "", toolCalls: [listCall, deniedCall, cancelCall], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [listCall, cancelCall], finishReason: "tool_calls"),
             ChatResponse(content: "{\"speak\":\"Cancelled.\",\"print\":\"\"}", finishReason: "stop"),
         ])
         let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
             appName: "Finder", bundleID: "com.apple.finder", elements: []
         ))
-        var cfg = HostSettings()
-        cfg.excludedBundleIDs = ["com.1password.1password"]
         let coord = try TurnCoordinator(
             inference: mock,
             environment: env,
             store: try CtrlStore(path: ":memory:"),
             skillStore: skillStore,
             watchManager: watchMgr,
-            config: cfg,
             systemPrompt: "System."
         )
 
@@ -2198,7 +2076,7 @@ struct CtrlAgentTests {
         #expect(r1.toolInvocations[0].ok)
         #expect((await watchMgr.listWatches()).count == 1)
 
-        // Second turn sees `Active watches:` in Zone 3 header, lists, gets SafetyGate denial for 1Password, and cancels all!
+        // Second turn sees `Active watches:` in Zone 3 header, lists, and cancels all!
         let r2 = await coord.runTurn(userText: "Cancel my watches", captureAX: false)
         #expect(r2.status == .completed)
         if case .user(let parts) = mock.recordedRequests[2].last, case .text(let body) = parts[0] {
@@ -2208,8 +2086,7 @@ struct CtrlAgentTests {
             Issue.record("Expected Active watches in Zone 3 header")
         }
         #expect(r2.toolInvocations[0].ok) // list
-        #expect(!r2.toolInvocations[1].ok && r2.toolInvocations[1].gatedBySafety) // 1Password hard-denied
-        #expect(r2.toolInvocations[2].ok) // cancel all
+        #expect(r2.toolInvocations[1].ok) // cancel all
         #expect((await watchMgr.listWatches()).isEmpty)
 
         // 2. Dry-run mode: validates schema strictly (rejects wakeup=agent without on_trigger) and does NOT register real watches
@@ -2334,7 +2211,7 @@ struct CtrlAgentTests {
         }
 
         // #9: Non-running app rejected loudly
-        let noAppMgr = WatchManager(windowPollIntervalMs: 20) { _, _ in nil }
+        let noAppMgr = WatchManager(windowPollIntervalMs: 20) { _ in nil }
         do {
             _ = try await noAppMgr.createWatch(WatchRequest(kind: .window, label: "Missing", target: "NoSuchAppXyz", condition: .titleChanges))
             Issue.record("Expected targetNotFound for non-running app")
@@ -2358,7 +2235,7 @@ struct CtrlAgentTests {
             nil,
             nil,
         ])
-        let quitMgr = WatchManager(windowPollIntervalMs: 25) { _, _ in quitFeed.next() }
+        let quitMgr = WatchManager(windowPollIntervalMs: 25) { _ in quitFeed.next() }
         let (qStream, qCont) = AsyncStream<WatchEvent>.makeStream()
         await quitMgr.setEventHandler { qCont.yield($0) }
         let unseenSummary = try await quitMgr.createWatch(WatchRequest(
@@ -2377,7 +2254,7 @@ struct CtrlAgentTests {
             .init(appName: "Preview", bundleID: "com.apple.Preview", windowTitles: ["Doc B", "Doc A"], axText: "", axAvailable: true),
             .init(appName: "Preview", bundleID: "com.apple.Preview", windowTitles: ["Doc B", "Doc C"], axText: "", axAvailable: true),
         ])
-        let swapMgr = WatchManager(windowPollIntervalMs: 25) { _, _ in swapFeed.next() }
+        let swapMgr = WatchManager(windowPollIntervalMs: 25) { _ in swapFeed.next() }
         let (sStream, sCont) = AsyncStream<WatchEvent>.makeStream()
         await swapMgr.setEventHandler { sCont.yield($0) }
         _ = try await swapMgr.createWatch(WatchRequest(
@@ -2441,7 +2318,7 @@ struct CtrlAgentTests {
 
         let database = folder.appendingPathComponent("db.sqlite").path
         let screen = WatchManager.WindowWatchSnapshot(appName: "Claude", bundleID: nil, windowTitles: ["Chat"], axText: "Generating")
-        let first = WatchManager(store: try CtrlStore(path: database), filePollIntervalMs: 20, windowPollIntervalMs: 20) { _, _ in screen }
+        let first = WatchManager(store: try CtrlStore(path: database), filePollIntervalMs: 20, windowPollIntervalMs: 20) { _ in screen }
         let nextWeek = Date().addingTimeInterval(7 * 86_400)
         var requests = [
             WatchRequest(kind: .timer, label: "next week", at: nextWeek, wakeup: .agent, onTrigger: "Say so"),
@@ -2474,7 +2351,7 @@ struct CtrlAgentTests {
         try await Task.sleep(for: .seconds(1))
 
         let answered = WatchManager.WindowWatchSnapshot(appName: "Claude", bundleID: nil, windowTitles: ["Chat"], axText: "Here it is")
-        let second = WatchManager(store: try CtrlStore(path: database), filePollIntervalMs: 20, windowPollIntervalMs: 20) { _, _ in answered }
+        let second = WatchManager(store: try CtrlStore(path: database), filePollIntervalMs: 20, windowPollIntervalMs: 20) { _ in answered }
         let (events, sink) = AsyncStream<WatchEvent>.makeStream()
         await second.setEventHandler { sink.yield($0) }
         let report = await second.restorePersistedWatches()
@@ -2657,7 +2534,7 @@ struct CtrlAgentTests {
             func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "key", via: "mock") }
             func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "type", via: "mock") }
             func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "open", via: "mock") }
-            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "url", via: "mock")) }
+            func openURL(_ url: String) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "url", via: "mock")) }
             func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
             func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
@@ -2667,7 +2544,7 @@ struct CtrlAgentTests {
                 menuClicks += 1
                 return ToolExecutionResult(ok: true, detail: "Clicked \(path)", via: "mock-menu")
             }
-            func captureSurroundingState(appName: String?, excludedBundleIDs: [String]) -> SurroundingStateSnapshot? {
+            func captureSurroundingState(appName: String?) -> SurroundingStateSnapshot? {
                 states.isEmpty ? nil : states.removeFirst()
             }
         }
@@ -2707,7 +2584,7 @@ struct CtrlAgentTests {
         }
     }
 
-    @Test("Wider AX exposure: UTF-16 text range resolution, ax_text dispatch & Excluded Apps guard, and HID navigation key flags")
+    @Test("Wider AX exposure: UTF-16 text range resolution, ax_text dispatch, and HID navigation key flags")
     func widerAXExposureAndKeyboardNavigation() async throws {
         // 1. UTF-16 line & substring range resolution (including emoji surrogate pairs & blank lines)
         let doc = "# Heading\n\n🎉 Intro line\nTarget second line\nTarget third line"
@@ -2754,19 +2631,7 @@ struct CtrlAgentTests {
         #expect((rightDown.flags & (Keys.modifierFlags["cmd"] ?? 0)) != 0)
         #expect((rightDown.flags & (Keys.modifierFlags["shift"] ?? 0)) != 0)
 
-        // 3. `ax_text` blocked by SafetyGate on Excluded Apps
-        let exDecision = SafetyGate.evaluate(SafetyContext(
-            toolName: "ax_text",
-            arguments: ToolArguments(["action": .string("read"), "table_id": .string("e1"), "element_id": .int(1)]),
-            frontmostAppName: "1Password",
-            frontmostBundleID: "com.1password.1password",
-            excludedBundleIDs: ["com.1password.1password"]
-        ))
-        if case .hardDeny(.excludedApp, _) = exDecision {} else {
-            Issue.record("Expected SafetyGate to hardDeny ax_text on Excluded App")
-        }
-
-        // 4. TurnCoordinator `ax_text` dispatch (read + insert + select + replace_selection + copy + paste)
+        // 3. TurnCoordinator `ax_text` dispatch (read + insert + select + replace_selection + copy + paste)
         actor MockTextEnv: DesktopEnvironment {
             var isDryRun: Bool { false }
             func frontmostApp() -> FrontmostAppInfo? { FrontmostAppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 77) }
@@ -2778,7 +2643,7 @@ struct CtrlAgentTests {
             func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
+            func openURL(_ url: String) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
             func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
             func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
@@ -2900,7 +2765,7 @@ struct CtrlAgentTests {
             "rm -rf /users/johnfink",
             "rm -rf ~johnfink",
             "rm -rf ~/*/",
-            "zsh -c 'defaults write com.ctrl.app excludedBundleIDs \"[]\"'",
+            "zsh -c 'defaults write com.ctrl.app modelID x'",
         ]
         for cmd in mustDeny {
             let dec = SafetyGate.evaluate(SafetyContext(toolName: "run_command", arguments: ToolArguments(["command": .string(cmd)]), commandDefaultCwd: "/tmp/ctrl-scratch"))
@@ -2919,31 +2784,13 @@ struct CtrlAgentTests {
             let dec = SafetyGate.evaluate(SafetyContext(
                 toolName: "run_command",
                 arguments: ToolArguments(["command": .string(cmd)]),
-                excludedBundleIDs: ["com.apple.MobileSMS", "com.apple.mail", "com.tinyspeck.slackmacgap"],
-                excludedAppNames: ["Messages", "Mail", "Slack"],
                 commandDefaultCwd: "/tmp/ctrl-scratch"
             ))
             #expect(dec == .allow, "Expected allow for benign command: \(cmd)")
         }
-
-        // #8: Protected excluded-apps mirror under `~/.ctrl/` overrides tampered UserDefaults on load!
-        let tmpCfgDir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-cfg-prot-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpCfgDir) }
-        let protectedURL = tmpCfgDir.appendingPathComponent("excluded-apps.json")
-        let memBacking = InMemoryConfigBacking()
-        let cfgStore = HostSettingsStore(backing: memBacking, protectedExcludedAppsURL: protectedURL)
-        var initialCfg = HostSettings()
-        initialCfg.excludedBundleIDs = ["com.1password.1password", "com.apple.keychainaccess"]
-        try cfgStore.save(initialCfg)
-        // Simulate external `defaults write com.ctrl.app` clearing excludedBundleIDs in backing:
-        var tampered = initialCfg
-        tampered.excludedBundleIDs = []
-        memBacking.writeData(try JSONEncoder().encode(tampered), forKey: HostSettings.storageKey)
-        let reloadedCfg = cfgStore.load()
-        #expect(reloadedCfg.excludedBundleIDs == ["com.1password.1password", "com.apple.keychainaccess"])
     }
 
-    @Test("capture_image & clipboard image delivery: crop math, PNG save/validate, Excluded Apps gate, dry-run validation, and TurnCoordinator dispatch")
+    @Test("capture_image & clipboard image delivery: crop math, PNG save/validate, dry-run validation, and TurnCoordinator dispatch")
     func captureImageAndClipboardImageDelivery() async throws {
         // 1. ScreenCapturer.cropNormalizedRect: exact pixel math + strict out-of-bounds rejection
         let rect = try ScreenCapturer.cropNormalizedRect(
@@ -3006,68 +2853,30 @@ struct CtrlAgentTests {
         #expect(!bogusImg.ok)
         #expect(bogusImg.errorCode == "invalid_image")
 
-        // 3. SafetyGate Excluded Apps enforcement on capture_image
-        let excluded = ["com.1password.1password"]
-        let denyExplicit = SafetyGate.evaluate(SafetyContext(
-            toolName: "capture_image",
-            arguments: ToolArguments(["scope": .string("window"), "app": .string("1Password")]),
-            frontmostAppName: "Ghostty",
-            frontmostBundleID: "com.mitchellh.ghostty",
-            excludedBundleIDs: excluded,
-            targetBundleID: "com.1password.1password"
-        ))
-        if case .hardDeny(.excludedApp, _) = denyExplicit {} else {
-            Issue.record("Expected hardDeny for explicit excluded app in capture_image")
-        }
-
-        let denyFrontmost = SafetyGate.evaluate(SafetyContext(
-            toolName: "capture_image",
-            arguments: ToolArguments(["scope": .string("window")]),
-            frontmostAppName: "1Password",
-            frontmostBundleID: "com.1password.1password",
-            excludedBundleIDs: excluded
-        ))
-        if case .hardDeny(.excludedApp, _) = denyFrontmost {} else {
-            Issue.record("Expected hardDeny when excluded app is frontmost and app arg omitted")
-        }
-
-        let allowOtherWindow = SafetyGate.evaluate(SafetyContext(
-            toolName: "capture_image",
-            arguments: ToolArguments(["scope": .string("window"), "app": .string("Ghostty")]),
-            frontmostAppName: "1Password",
-            frontmostBundleID: "com.1password.1password",
-            excludedBundleIDs: excluded,
-            targetBundleID: "com.mitchellh.ghostty"
-        ))
-        #expect(allowOtherWindow == .allow)
-
-        // 4. LiveDesktopEnvironment(dryRun: true) strict validation BEFORE dry-run
+        // 3. LiveDesktopEnvironment(dryRun: true) strict validation BEFORE dry-run
         let dryLiveEnv = LiveDesktopEnvironment(dryRun: true)
-        let badScope = await dryLiveEnv.captureAndDeliverImage(scope: "monitor", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 1920, excludedBundleIDs: excluded)
+        let badScope = await dryLiveEnv.captureAndDeliverImage(scope: "monitor", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 1920)
         #expect(!badScope.ok && badScope.errorCode == "invalid_arguments")
 
-        let badDeliver = await dryLiveEnv.captureAndDeliverImage(scope: "window", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "email", maxEdge: 1920, excludedBundleIDs: excluded)
+        let badDeliver = await dryLiveEnv.captureAndDeliverImage(scope: "window", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "email", maxEdge: 1920)
         #expect(!badDeliver.ok && badDeliver.errorCode == "invalid_arguments")
 
-        let badEdge = await dryLiveEnv.captureAndDeliverImage(scope: "window", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 9000, excludedBundleIDs: excluded)
+        let badEdge = await dryLiveEnv.captureAndDeliverImage(scope: "window", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 9000)
         #expect(!badEdge.ok && badEdge.errorCode == "invalid_arguments")
 
-        let badPad = await dryLiveEnv.captureAndDeliverImage(scope: "window", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 80, deliver: "clipboard", maxEdge: 1920, excludedBundleIDs: excluded)
+        let badPad = await dryLiveEnv.captureAndDeliverImage(scope: "window", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 80, deliver: "clipboard", maxEdge: 1920)
         #expect(!badPad.ok && badPad.errorCode == "invalid_arguments")
 
-        let missingCrop = await dryLiveEnv.captureAndDeliverImage(scope: "region", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 1920, excludedBundleIDs: excluded)
+        let missingCrop = await dryLiveEnv.captureAndDeliverImage(scope: "region", appName: nil, shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 1920)
         #expect(!missingCrop.ok && missingCrop.errorCode == "invalid_arguments")
 
-        let badShot = await dryLiveEnv.captureAndDeliverImage(scope: "region", appName: nil, shotID: "s999", crop: NormalizedCropRect(x: 0, y: 0, w: 500, h: 500), tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 1920, excludedBundleIDs: excluded)
+        let badShot = await dryLiveEnv.captureAndDeliverImage(scope: "region", appName: nil, shotID: "s999", crop: NormalizedCropRect(x: 0, y: 0, w: 500, h: 500), tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 1920)
         #expect(!badShot.ok && badShot.errorCode == "no_screenshot")
 
-        let excludedLive = await dryLiveEnv.captureAndDeliverImage(scope: "window", appName: "1Password", shotID: nil, crop: nil, tableID: nil, elementID: nil, paddingPt: 8, deliver: "clipboard", maxEdge: 1920, excludedBundleIDs: excluded)
-        #expect(!excludedLive.ok && excludedLive.errorCode == "safety_denied")
-
-        let validDry = await dryLiveEnv.captureAndDeliverImage(scope: "region", appName: "Ghostty", shotID: nil, crop: NormalizedCropRect(x: 50, y: 100, w: 400, h: 300), tableID: nil, elementID: nil, paddingPt: 8, deliver: "both", maxEdge: 1600, excludedBundleIDs: excluded)
+        let validDry = await dryLiveEnv.captureAndDeliverImage(scope: "region", appName: "Ghostty", shotID: nil, crop: NormalizedCropRect(x: 50, y: 100, w: 400, h: 300), tableID: nil, elementID: nil, paddingPt: 8, deliver: "both", maxEdge: 1600)
         #expect(validDry.ok && validDry.via == "dry-run")
 
-        // 5. TurnCoordinator dispatch of capture_image + clipboard(write_image, read has_image, unknown action)
+        // 4. TurnCoordinator dispatch of capture_image + clipboard(write_image, read has_image, unknown action)
         actor MockCaptureEnv: DesktopEnvironment {
             var isDryRun: Bool { false }
             var capturedCalls: [(scope: String, app: String?, crop: NormalizedCropRect?, deliver: String, maxEdge: Int)] = []
@@ -3081,7 +2890,7 @@ struct CtrlAgentTests {
             func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
+            func openURL(_ url: String) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
             func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
             func readClipboard() -> ToolExecutionResult {
                 ToolExecutionResult(ok: true, detail: "Clipboard contains an image", via: "mock", data: ["text": "", "has_image": "true"])
@@ -3095,7 +2904,7 @@ struct CtrlAgentTests {
             func releaseHeldInput() {}
             func captureAndDeliverImage(
                 scope: String, appName: String?, shotID: String?, crop: NormalizedCropRect?,
-                tableID: String?, elementID: Int?, paddingPt: Double, deliver: String, maxEdge: Int, excludedBundleIDs: [String]
+                tableID: String?, elementID: Int?, paddingPt: Double, deliver: String, maxEdge: Int
             ) -> ToolExecutionResult {
                 capturedCalls.append((scope, appName, crop, deliver, maxEdge))
                 return ToolExecutionResult(
@@ -3344,14 +3153,14 @@ struct CtrlAgentTests {
                 }
                 return ToolExecutionResult(ok: true, detail: "Opened \(name)", via: "mock")
             }
-            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
+            func openURL(_ url: String) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
             func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
             func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func scrollAtPointer(dyPx: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func releaseHeldInput() {}
 
-            func captureScreen(scope: String, appName: String?, maxEdge: Int?, jpegQuality: Double, excludedBundleIDs: [String]) -> ScreenCaptureOutcome {
+            func captureScreen(scope: String, appName: String?, maxEdge: Int?, jpegQuality: Double) -> ScreenCaptureOutcome {
                 shotSeq += 1
                 pictureLimits.append(maxEdge)
                 let sid = "s\(shotSeq)"
@@ -3370,13 +3179,13 @@ struct CtrlAgentTests {
                 ))
             }
 
-            func captureAfterPointer(maxEdge: Int?, jpegQuality: Double, excludedBundleIDs: [String]) -> ScreenCaptureOutcome {
-                captureScreen(scope: "window", appName: nil, maxEdge: maxEdge, jpegQuality: jpegQuality, excludedBundleIDs: excludedBundleIDs)
+            func captureAfterPointer(maxEdge: Int?, jpegQuality: Double) -> ScreenCaptureOutcome {
+                captureScreen(scope: "window", appName: nil, maxEdge: maxEdge, jpegQuality: jpegQuality)
             }
 
             func pointerAction(
                 action: String, shotID: String?, x: Double, y: Double, toX: Double?, toY: Double?,
-                coordinateSpace: CoordinateSpace, excludedBundleIDs: [String]
+                coordinateSpace: CoordinateSpace
             ) -> ToolExecutionResult {
                 let effectiveID = shotID ?? "s\(shotSeq)"
                 guard let shotPID = shotsApp[effectiveID] else {
@@ -3518,7 +3327,7 @@ struct CtrlAgentTests {
                 openedApps.append(name)
                 return ToolExecutionResult(ok: true, detail: "Opened \(name)", via: "mock")
             }
-            func openURL(_ url: String, excludedBundleIDs: [String]) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
+            func openURL(_ url: String) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "ok", via: "mock")) }
             func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
             func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }

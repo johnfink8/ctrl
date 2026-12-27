@@ -21,7 +21,7 @@ extension AgentHost {
 
     private func migrateRules(from store: CtrlStore) {
         do {
-            let result = try services.skillStore.migrateLegacyAppRules(from: store, excludedBundleIDs: config.excludedBundleIDs)
+            let result = try services.skillStore.migrateLegacyAppRules(from: store)
             if result.migratedCount > 0 {
                 CtrlLogger.shared.info("skills", "Migrated \(result.migratedCount) legacy SQLite app_rule(s) into \(services.skillStore.rootDirectory.path)")
             }

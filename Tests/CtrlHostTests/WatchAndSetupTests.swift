@@ -34,20 +34,16 @@ struct WatchTests {
         #expect(lab.notices.first?.speech?.count == 1)
     }
 
-    @Test("A follow-up waits until nobody is talking and no excluded app is in front, but not for the user to be idle")
+    @Test("A follow-up waits until nobody is talking, but not for the user to be idle")
     func followUpWaits() async throws {
         let lab = try HostLab()
         lab.presence.idleSeconds = 0
         lab.send(.capturingVoice(true))
-        lab.bringToFront("Passwords", "com.apple.Passwords")
         lab.host.handleWatchEvent(.sample("build", wakeup: .agent))
 
         try await Task.sleep(for: .milliseconds(60))
         #expect(lab.started.isEmpty)
         lab.send(.capturingVoice(false))
-        try await Task.sleep(for: .milliseconds(60))
-        #expect(lab.started.isEmpty)
-        lab.bringToFront("Notes", "com.apple.Notes")
         await eventually("the follow-up") { lab.answers.count == 1 }
         #expect(lab.started == ["Watch: build"])
         #expect(lab.answered == ["check the build"])

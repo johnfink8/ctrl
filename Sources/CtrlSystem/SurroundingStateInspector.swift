@@ -8,10 +8,7 @@ import Foundation
 public enum SurroundingStateInspector {
     private static let containerRoles: Set<String> = ["AXOutline", "AXTable", "AXList"]
 
-    public static func capture(
-        appName: String? = nil,
-        excludedBundleIDs: [String] = []
-    ) -> SurroundingStateSnapshot? {
+    public static func capture(appName: String? = nil) -> SurroundingStateSnapshot? {
         guard AXPermission.trusted else { return nil }
         let app: NSRunningApplication?
         if let appName, !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -20,9 +17,6 @@ public enum SurroundingStateInspector {
             app = Apps.frontmost
         }
         guard let app else { return nil }
-        if SafetyGate.isExcluded(bundleID: app.bundleIdentifier, appName: app.localizedName, excludedBundleIDs: excludedBundleIDs) {
-            return nil
-        }
 
         let appNode = AXNode.application(pid: app.processIdentifier, timeout: 0.15)
         let focused = appNode.focused

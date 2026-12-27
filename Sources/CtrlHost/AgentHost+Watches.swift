@@ -70,8 +70,8 @@ extension AgentHost {
 
     private var resultsAreWaiting: Bool { work.contains(where: \.isFinished) }
 
-    /// Hands over results of finished work, then runs the next follow-up, each once nothing else is going on, nobody is
-    /// talking, and no excluded app is in front.
+    /// Hands over results of finished work, then runs the next follow-up, each once nothing else is going on and nobody is
+    /// talking.
     func waitToFollowUp() {
         guard resultsAreWaiting || !followUps.isEmpty else {
             cancelFollowUpWait()
@@ -108,7 +108,6 @@ extension AgentHost {
 
     private var canFollowUp: Bool {
         !state.isTurnRunning && !speech.isActive && !userIsTalking && waiting.isEmpty
-            && excludedAppInFront() == nil
     }
 }
 

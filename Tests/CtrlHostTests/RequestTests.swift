@@ -253,18 +253,6 @@ struct RequestTests {
         await lab.settle()
     }
 
-    @Test("Nothing runs while an excluded app is in front")
-    func excludedApp() async throws {
-        let lab = try HostLab()
-        lab.bringToFront("Passwords", "com.apple.Passwords")
-        lab.type("read this")
-        #expect(lab.flashes == ["Paused: Passwords is in Excluded Apps."])
-        #expect(!lab.state.isTurnRunning)
-        #expect(lab.model.requests.isEmpty)
-        lab.type("stop")
-        #expect(lab.flashes.last == "Stopped")
-    }
-
     @Test("When the agent pauses, stops listening or interrupts itself, the client is told, and nothing the user said is lost")
     func sessionControl() async throws {
         let lab = try HostLab { $0.ttsEnabled = true }

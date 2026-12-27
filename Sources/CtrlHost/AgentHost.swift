@@ -238,7 +238,7 @@ public final class AgentHost {
         await watchManager.setEventHandler { [weak self] event in
             Task { @MainActor [weak self] in self?.handleWatchEvent(event) }
         }
-        let restored = await watchManager.restorePersistedWatches(excludedBundleIDs: config.excludedBundleIDs)
+        let restored = await watchManager.restorePersistedWatches()
         refreshWatches()
         await checkServer()
         for event in restored.events { handleWatchEvent(event) }

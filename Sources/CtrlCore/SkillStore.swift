@@ -97,7 +97,6 @@ public enum SkillError: Error, CustomStringConvertible, Equatable, Sendable {
     case notFound(String)
     case malformedFrontmatter(path: String, reason: String)
     case unparseableExistingFile(path: String, reason: String)
-    case excludedApp(String)
     case ioFailed(String)
 
     public var description: String {
@@ -118,8 +117,6 @@ public enum SkillError: Error, CustomStringConvertible, Equatable, Sendable {
             return "Malformed skill '\(path)': \(reason)"
         case .unparseableExistingFile(let path, let reason):
             return "Refused to overwrite unparseable skill file '\(path)': \(reason). Fix or delete the file manually first."
-        case .excludedApp(let bid):
-            return "Refused skill targeting Excluded App '\(bid)'."
         case .ioFailed(let detail):
             return "Skill filesystem error: \(detail)"
         }
@@ -477,8 +474,7 @@ public final class SkillStore: Sendable {
         description rawDescription: String,
         category explicitCategory: SkillCategory? = nil,
         bundleIDs rawBundleIDs: [String]? = nil,
-        body rawBody: String,
-        excludedBundleIDs: [String] = []
+        body rawBody: String
     ) throws -> SkillDocument {
         let slug = try Self.validateSlug(rawName)
         let description = try Self.validateDescription(rawDescription)
@@ -489,12 +485,6 @@ public final class SkillStore: Sendable {
             bundleIDs = try Self.parseAndValidateBundleIDs(rawBundleIDs)
         } else {
             bundleIDs = existingMeta?.bundleIDs ?? []
-        }
-
-        for bid in bundleIDs {
-            if SafetyGate.isExcluded(bundleID: bid, appName: nil, excludedBundleIDs: excludedBundleIDs) {
-                throw SkillError.excludedApp(bid)
-            }
         }
 
         let body = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -557,8 +547,7 @@ public final class SkillStore: Sendable {
         description rawDescription: String,
         category explicitCategory: SkillCategory? = nil,
         bundleIDs rawBundleIDs: [String] = [],
-        notes rawNotes: [String],
-        excludedBundleIDs: [String] = []
+        notes rawNotes: [String]
     ) throws -> SkillDocument? {
         let slug = try Self.validateSlug(rawName)
         let cleanNotes = rawNotes
@@ -567,11 +556,6 @@ public final class SkillStore: Sendable {
         guard !cleanNotes.isEmpty else { return nil }
 
         let normalizedBundles = try Self.parseAndValidateBundleIDs(rawBundleIDs)
-        for bid in normalizedBundles {
-            if SafetyGate.isExcluded(bundleID: bid, appName: nil, excludedBundleIDs: excludedBundleIDs) {
-                throw SkillError.excludedApp(bid)
-            }
-        }
 
         let scan = listIndex()
         if let existingMeta = scan.skills.first(where: { $0.name == slug }) {
@@ -594,8 +578,7 @@ public final class SkillStore: Sendable {
                 description: existing.metadata.description,
                 category: existing.metadata.category,
                 bundleIDs: mergedBundles,
-                body: updatedBody,
-                excludedBundleIDs: excludedBundleIDs
+                body: updatedBody
             )
         } else {
             // #3: Refuse to overwrite an unparseable existing file at the default target path!
@@ -624,8 +607,7 @@ public final class SkillStore: Sendable {
                 description: desc,
                 category: inferredCat,
                 bundleIDs: normalizedBundles,
-                body: body,
-                excludedBundleIDs: excludedBundleIDs
+                body: body
             )
         }
     }
@@ -704,7 +686,7 @@ public final class SkillStore: Sendable {
     /// - Migrates each app group independently so one failing group never blocks others.
     /// - Deletes each SQLite row ONLY AFTER its markdown skill file has been atomically written.
     @discardableResult
-    public func migrateLegacyAppRules(from store: CtrlStore, excludedBundleIDs: [String] = []) throws -> SkillMigrationResult {
+    public func migrateLegacyAppRules(from store: CtrlStore) throws -> SkillMigrationResult {
         let rows = try store.listAppRules()
         guard !rows.isEmpty else { return SkillMigrationResult() }
 
@@ -728,17 +710,13 @@ public final class SkillStore: Sendable {
                 category: .preference,
                 bundleIDs: [],
                 records: globalRules,
-                store: store,
-                excludedBundleIDs: excludedBundleIDs
+                store: store
             )
             migratedCount += res.migratedCount
             failures.append(contentsOf: res.failures)
         }
 
         for (bid, group) in byBundle.sorted(by: { $0.key < $1.key }) {
-            if SafetyGate.isExcluded(bundleID: bid, appName: nil, excludedBundleIDs: excludedBundleIDs) {
-                continue
-            }
             if !Self.isValidBundleID(bid) {
                 failures.append("Skipped legacy rules for invalid bundle ID '\(bid)' (\(group.count) rule(s)).")
                 continue
@@ -750,8 +728,7 @@ public final class SkillStore: Sendable {
                 category: .app,
                 bundleIDs: [bid],
                 records: group,
-                store: store,
-                excludedBundleIDs: excludedBundleIDs
+                store: store
             )
             migratedCount += res.migratedCount
             failures.append(contentsOf: res.failures)
@@ -766,8 +743,7 @@ public final class SkillStore: Sendable {
         category: SkillCategory,
         bundleIDs: [String],
         records: [AppRuleRecord],
-        store: CtrlStore,
-        excludedBundleIDs: [String]
+        store: CtrlStore
     ) -> SkillMigrationResult {
         do {
             _ = try mergeNotes(
@@ -775,8 +751,7 @@ public final class SkillStore: Sendable {
                 description: baseDescription,
                 category: category,
                 bundleIDs: bundleIDs,
-                notes: records.map(\.ruleText),
-                excludedBundleIDs: excludedBundleIDs
+                notes: records.map(\.ruleText)
             )
             for record in records { try store.deleteAppRule(id: record.id) }
             return SkillMigrationResult(migratedCount: records.count)

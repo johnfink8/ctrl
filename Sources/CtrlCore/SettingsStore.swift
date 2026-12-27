@@ -75,20 +75,12 @@ public final class SettingsStore<Settings: StoredSettings>: @unchecked Sendable 
     private static var corruptBackupKey: String { Settings.storageKey + ".corrupt_backup" }
 
     private let backing: any ConfigBacking
-    private let afterLoading: (inout Settings) -> Void
-    private let afterSaving: (Settings) -> Void
     private let lock = NSLock()
     private var loadError: String?
     public var lastLoadError: String? { lock.withLock { loadError } }
 
-    fileprivate init(
-        backing: any ConfigBacking,
-        afterLoading: @escaping (inout Settings) -> Void,
-        afterSaving: @escaping (Settings) -> Void
-    ) {
+    public init(backing: any ConfigBacking = UserDefaultsConfigBacking()) {
         self.backing = backing
-        self.afterLoading = afterLoading
-        self.afterSaving = afterSaving
     }
 
     public func load() -> Settings {
@@ -105,7 +97,6 @@ public final class SettingsStore<Settings: StoredSettings>: @unchecked Sendable 
             }
         }
         lock.withLock { loadError = problem }
-        afterLoading(&settings)
         return settings
     }
 
@@ -115,7 +106,6 @@ public final class SettingsStore<Settings: StoredSettings>: @unchecked Sendable 
 
     public func save(_ settings: Settings) throws {
         backing.writeData(try JSONEncoder().encode(settings), forKey: Settings.storageKey)
-        afterSaving(settings)
     }
 
     @discardableResult
@@ -124,44 +114,5 @@ public final class SettingsStore<Settings: StoredSettings>: @unchecked Sendable 
         mutate(&current)
         try save(current)
         return current
-    }
-}
-
-public extension SettingsStore where Settings == ClientSettings {
-    convenience init(backing: any ConfigBacking = UserDefaultsConfigBacking()) {
-        self.init(backing: backing, afterLoading: { _ in }, afterSaving: { _ in })
-    }
-}
-
-public extension SettingsStore where Settings == HostSettings {
-    /// - Parameter protectedExcludedAppsURL: Where the Excluded Apps are also kept. This file decides, because the
-    ///   sandbox keeps commands ctrl runs from writing it, while `defaults write com.ctrl.app` could change the rest.
-    ///   By default `~/.ctrl/excluded-apps.json` for settings in `UserDefaults`, and none for others.
-    convenience init(backing: any ConfigBacking = UserDefaultsConfigBacking(), protectedExcludedAppsURL: URL? = nil) {
-        let usual = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ctrl/excluded-apps.json")
-        guard let file = protectedExcludedAppsURL ?? (backing is UserDefaultsConfigBacking ? usual : nil) else {
-            self.init(backing: backing, afterLoading: { _ in }, afterSaving: { _ in })
-            return
-        }
-        self.init(
-            backing: backing,
-            afterLoading: { settings in
-                if let data = try? Data(contentsOf: file), let apps = try? JSONDecoder().decode([String].self, from: data) {
-                    settings.excludedBundleIDs = apps
-                } else {
-                    Self.write(settings.excludedBundleIDs, to: file)
-                }
-            },
-            afterSaving: { Self.write($0.excludedBundleIDs, to: file) }
-        )
-    }
-
-    private static func write(_ apps: [String], to file: URL) {
-        do {
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(apps).write(to: file, options: .atomic)
-        } catch {
-            CtrlLogger.shared.warn("config", "Could not save the Excluded Apps at \(file.path): \(error)")
-        }
     }
 }

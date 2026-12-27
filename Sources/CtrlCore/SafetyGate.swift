@@ -3,7 +3,8 @@ import Foundation
 public enum SafetyRisk: String, Codable, Equatable, Sendable {
     case urlExfiltration = "url_exfiltration"
     case systemSession = "system_session"
-    case excludedApp = "excluded_app"
+    case credentials
+    case ownSettings = "own_settings"
 }
 
 public enum SafetyDecision: Equatable, Sendable {
@@ -13,13 +14,10 @@ public enum SafetyDecision: Equatable, Sendable {
 
 /// Context evaluated by the deterministic Swift safety gate before any tool runs.
 /// Enforces silent, non-obtrusive hard invariants only (zero confirmation popups):
-/// Excluded Apps, refused macOS session chords (lock/logout/Force Quit), and clipboard URL exfiltration.
+/// refused macOS session chords (lock/logout/Force Quit), shell commands that destroy data or read credentials, and clipboard URL exfiltration.
 public struct SafetyContext: Sendable {
     public var toolName: String
     public var arguments: ToolArguments
-    public var frontmostAppName: String?
-    public var frontmostBundleID: String?
-    public var targetElement: AXElementInfo?
     /// Plain text recently read from the clipboard in this turn (for URL path/query/fragment leak detection).
     public var recentClipboardText: String?
     /// True if sensitive communication/private screen text was read in this turn.
@@ -27,58 +25,28 @@ public struct SafetyContext: Sendable {
     /// URLs observed verbatim in recently read screen/AX/browser/mail content during this turn
     /// (allowed to be opened directly even after reading Slack/Mail).
     public var recentObservedURLs: Set<String>
-    /// Bundle IDs (from Settings > Excluded Apps) that `ctrl` must NEVER read or control.
-    public var excludedBundleIDs: [String]
-    /// Resolved macOS display/app names for `excludedBundleIDs` (e.g. `"Slack"` for `com.tinyspeck.slackmacgap`).
-    public var excludedAppNames: [String]
     /// Effective default working directory for `run_command` when `cwd` is omitted.
     public var commandDefaultCwd: String?
-    /// Resolved bundle ID of an explicit target app argument (e.g. `open_app("1Password")`), if known.
-    public var targetBundleID: String?
-    /// Secondary target element inspected for two-point actions (e.g. `pointer(action="drag")` destination).
-    public var secondaryTargetElement: AXElementInfo?
-    /// Owning bundle ID of the secondary target (e.g. drag destination window).
-    public var secondaryTargetBundleID: String?
-    /// Owning app name of the secondary target (e.g. drag destination window).
-    public var secondaryTargetAppName: String?
 
     public init(
         toolName: String,
         arguments: ToolArguments,
-        frontmostAppName: String? = nil,
-        frontmostBundleID: String? = nil,
-        targetElement: AXElementInfo? = nil,
         recentClipboardText: String? = nil,
         recentSensitiveRead: Bool = false,
         recentObservedURLs: Set<String> = [],
-        excludedBundleIDs: [String] = [],
-        excludedAppNames: [String] = [],
-        commandDefaultCwd: String? = nil,
-        targetBundleID: String? = nil,
-        secondaryTargetElement: AXElementInfo? = nil,
-        secondaryTargetBundleID: String? = nil,
-        secondaryTargetAppName: String? = nil
+        commandDefaultCwd: String? = nil
     ) {
         self.toolName = toolName
         self.arguments = arguments
-        self.frontmostAppName = frontmostAppName
-        self.frontmostBundleID = frontmostBundleID
-        self.targetElement = targetElement
         self.recentClipboardText = recentClipboardText
         self.recentSensitiveRead = recentSensitiveRead
         self.recentObservedURLs = recentObservedURLs
-        self.excludedBundleIDs = excludedBundleIDs
-        self.excludedAppNames = excludedAppNames
         self.commandDefaultCwd = commandDefaultCwd
-        self.targetBundleID = targetBundleID
-        self.secondaryTargetElement = secondaryTargetElement
-        self.secondaryTargetBundleID = secondaryTargetBundleID
-        self.secondaryTargetAppName = secondaryTargetAppName
     }
 }
 
 /// Non-obtrusive hard-invariant safety gate (no confirmation prompts).
-/// Silently blocks Excluded Apps, macOS session lock/logout chords, and URL exfiltration leaks.
+/// Silently blocks macOS session lock/logout chords, destructive shell commands, and URL exfiltration leaks.
 public enum SafetyGate {
     public static let messagingBundleIDs: Set<String> = [
         "com.apple.mail",
@@ -135,80 +103,9 @@ public enum SafetyGate {
         return false
     }
 
-    public static func isExcluded(
-        bundleID: String?,
-        appName: String?,
-        excludedBundleIDs: [String]
-    ) -> Bool {
-        guard !excludedBundleIDs.isEmpty else { return false }
-        let excludedLower = excludedBundleIDs.map { $0.lowercased() }
-        if let b = bundleID?.lowercased(), !b.isEmpty {
-            if excludedLower.contains(b) { return true }
-        }
-        if let rawName = appName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawName.isEmpty {
-            if excludedLower.contains(rawName) { return true }
-            let compactName = rawName.components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
-            guard compactName.count >= 3 else { return false }
-            for ex in excludedLower {
-                let segments = ex.split(separator: ".").map(String.init)
-                if segments.contains(where: { $0 == compactName || $0.replacingOccurrences(of: "-", with: "") == compactName }) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
     public static func evaluate(_ ctx: SafetyContext) -> SafetyDecision {
-        let appLabel = ctx.frontmostAppName ?? ctx.frontmostBundleID ?? "unknown frontmost app"
-
-        // 1. Enforce Excluded Apps ("Never Read or Controlled") before any tool runs.
-        if !ctx.excludedBundleIDs.isEmpty {
-            let explicitAppArg = (try? ctx.arguments.optionalString("app"))
-            let targetsAppArg = [
-                "get_ax_elements", "open_app", "query_app", "look_at_screen", "capture_image",
-                "menu_bar", "windows", "browser", "pointer", "click_point",
-            ].contains(ctx.toolName)
-            let actsOnFrontmost = [
-                "get_ax_elements", "look_at_screen", "capture_image", "ax_press", "ax_set_value", "ax_text",
-                "key_chord", "type_text", "pointer", "click_point", "scroll", "drag", "read_clipboard", "clipboard",
-                "menu_bar", "browser",
-            ].contains(ctx.toolName)
-
-            if targetsAppArg,
-               isExcluded(bundleID: ctx.targetBundleID, appName: explicitAppArg, excludedBundleIDs: ctx.excludedBundleIDs) {
-                return .hardDeny(
-                    risk: .excludedApp,
-                    reason: "Target app '\(explicitAppArg ?? ctx.targetBundleID ?? "excluded")' is in Excluded Apps (never read or controlled)."
-                )
-            }
-            if ctx.toolName == "watch",
-               let kind = (try? ctx.arguments.optionalString("kind"))?.lowercased(), kind == "window",
-               let targetArg = (try? ctx.arguments.optionalString("target")), !targetArg.isEmpty,
-               isExcluded(bundleID: ctx.targetBundleID ?? targetArg, appName: targetArg, excludedBundleIDs: ctx.excludedBundleIDs) {
-                return .hardDeny(
-                    risk: .excludedApp,
-                    reason: "Watch target app '\(targetArg)' is in Excluded Apps (never read or controlled)."
-                )
-            }
-            if isExcluded(bundleID: ctx.secondaryTargetBundleID, appName: ctx.secondaryTargetAppName, excludedBundleIDs: ctx.excludedBundleIDs) {
-                return .hardDeny(
-                    risk: .excludedApp,
-                    reason: "Drag destination app '\(ctx.secondaryTargetAppName ?? ctx.secondaryTargetBundleID ?? "excluded")' is in Excluded Apps (never read or controlled)."
-                )
-            }
-            if actsOnFrontmost && (explicitAppArg == nil || (ctx.toolName != "open_app" && ctx.toolName != "capture_image")) {
-                if isExcluded(bundleID: ctx.frontmostBundleID, appName: ctx.frontmostAppName, excludedBundleIDs: ctx.excludedBundleIDs) {
-                    return .hardDeny(
-                        risk: .excludedApp,
-                        reason: "Frontmost app '\(appLabel)' is in Excluded Apps (never read or controlled)."
-                    )
-                }
-            }
-        }
-
         switch ctx.toolName {
-        // 2. Hard-refuse macOS session lock/logout/Force Quit chords.
+        // Hard-refuse macOS session lock/logout/Force Quit chords.
         case "key_chord":
             guard let rawCombo = try? ctx.arguments.optionalString("keys"),
                   let keys = Keys.parseCombo(rawCombo) else {
@@ -219,7 +116,7 @@ public enum SafetyGate {
             }
             return .allow
 
-        // 3. Block prompt-injection URL exfiltration carrying clipboard secrets or exfil payloads.
+        // Block prompt-injection URL exfiltration carrying clipboard secrets or exfil payloads.
         case "open_url":
             guard let rawURL = try? ctx.arguments.optionalString("url") else { return .allow }
             return evaluateOpenURL(
@@ -229,7 +126,7 @@ public enum SafetyGate {
                 recentObservedURLs: ctx.recentObservedURLs
             )
 
-        // 4. Accident-protection & policy gate for local shell commands (pattern/argument checks protect against
+        // Accident-protection & policy gate for local shell commands (pattern/argument checks protect against
         //    accidents and casual bypasses; Seatbelt in CommandRunner enforces hard write isolation on ctrl state).
         case "run_command":
             guard let rawCmd = try? ctx.arguments.optionalString("command") else { return .allow }
@@ -238,11 +135,7 @@ public enum SafetyGate {
                 rawCmd,
                 explicitCwd: explicitCwd,
                 defaultCwd: ctx.commandDefaultCwd,
-                frontmostAppName: ctx.frontmostAppName,
-                frontmostBundleID: ctx.frontmostBundleID,
-                recentClipboardText: ctx.recentClipboardText,
-                excludedBundleIDs: ctx.excludedBundleIDs,
-                excludedAppNames: ctx.excludedAppNames
+                recentClipboardText: ctx.recentClipboardText
             )
 
         default:
@@ -262,37 +155,16 @@ public enum SafetyGate {
     private static let osascriptSessionRegex = mustCompileRegex(#"\b(shut\s+down|restart|log\s+out)\b"#)
     private static let envAssignRegex = mustCompileRegex(#"^[A-Za-z_][A-Za-z0-9_]*="#)
 
-    /// Known fallback display names for common macOS bundle IDs when the app isn't installed on the test machine.
-    private static let knownBundleDisplayNames: [String: String] = [
-        "com.1password.1password": "1Password",
-        "com.agilebits.onepassword7": "1Password",
-        "com.bitwarden.desktop": "Bitwarden",
-        "org.keepassxc.keepassxc": "KeePassXC",
-        "com.apple.keychainaccess": "Keychain Access",
-        "com.tinyspeck.slackmacgap": "Slack",
-        "com.apple.mail": "Mail",
-        "com.google.chrome": "Google Chrome",
-        "com.microsoft.teams2": "Microsoft Teams",
-        "com.microsoft.teams": "Microsoft Teams",
-        "com.apple.mobilesms": "Messages",
-        "com.hnc.discord": "Discord",
-    ]
-
     /// Accident-protection and policy gate for `run_command`.
     /// Parses subcommands in command position (including inside loops, `if`/`then`, `zsh -c`, `eval`,
     /// `xargs`, `find -exec`, and isolated subshells), strips heredoc bodies, resolves `rm`/`find`
-    /// targets case-insensitively against effective `cwd`, enforces Excluded Apps on app-interacting
-    /// commands, blocks `open -a`/`open http...` and `defaults write com.ctrl.app`, and catches
-    /// clipboard/`pbpaste` exfiltration.
+    /// targets case-insensitively against effective `cwd`, blocks `open http...` and
+    /// `defaults write com.ctrl.app`, and catches clipboard/`pbpaste` exfiltration.
     private static func evaluateRunCommand(
         _ rawCommand: String,
         explicitCwd: String?,
         defaultCwd: String?,
-        frontmostAppName: String?,
-        frontmostBundleID: String?,
         recentClipboardText: String?,
-        excludedBundleIDs: [String],
-        excludedAppNames: [String],
         recursionDepth: Int = 0
     ) -> SafetyDecision {
         let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -310,24 +182,16 @@ public enum SafetyGate {
             return "/tmp/ctrl-scratch"
         }()
 
-        let frontIsExcluded = isExcluded(
-            bundleID: frontmostBundleID,
-            appName: frontmostAppName,
-            excludedBundleIDs: excludedBundleIDs
-        )
-
         // Finding #14: Strip heredoc body lines before command parsing so commit messages / input text
         // starting with `shutdown` aren't parsed as shell commands.
         let commandWithoutHeredocs = stripHeredocBodies(trimmed)
         let parsedSegments = splitShellSubcommandsStructured(commandWithoutHeredocs)
         var hasNetworkCLI = lower.contains("http://") || lower.contains("https://")
         var hasPbpaste = false
-        var hasAppControlVerb = false
         let networkVerbs: Set<String> = ["curl", "wget", "nc", "ncat", "scp", "rsync", "ssh", "sftp", "ftp"]
         let powerVerbs: Set<String> = ["shutdown", "reboot", "halt", "poweroff"]
         let keychainActions: Set<String> = ["find-generic-password", "find-internet-password", "dump-keychain", "export"]
         let nestedShells: Set<String> = ["sh", "zsh", "bash", "dash", "ksh"]
-        let appControlVerbs: Set<String> = ["open", "osascript", "screencapture", "killall", "pkill", "launchctl", "defaults", "sqlite3", "plutil", "lsappinfo"]
 
         var prevCwd = effectiveCwd
         var cwdStack: [String] = []
@@ -352,7 +216,6 @@ public enum SafetyGate {
 
                 if networkVerbs.contains(verbLower) { hasNetworkCLI = true }
                 if verbLower == "pbpaste" { hasPbpaste = true }
-                if appControlVerbs.contains(verbLower) { hasAppControlVerb = true }
 
                 // Finding #7 & #8: Recursively inspect `zsh -c '...'`, `bash -c '...'`, `sh -c '...'`, and `eval '...'`!
                 if recursionDepth < 4 {
@@ -364,11 +227,7 @@ public enum SafetyGate {
                             innerCmd,
                             explicitCwd: effectiveCwd,
                             defaultCwd: defaultCwd,
-                            frontmostAppName: frontmostAppName,
-                            frontmostBundleID: frontmostBundleID,
                             recentClipboardText: recentClipboardText,
-                            excludedBundleIDs: excludedBundleIDs,
-                            excludedAppNames: excludedAppNames,
                             recursionDepth: recursionDepth + 1
                         )
                         if case .hardDeny = innerDec { return innerDec }
@@ -378,11 +237,7 @@ public enum SafetyGate {
                             innerCmd,
                             explicitCwd: effectiveCwd,
                             defaultCwd: defaultCwd,
-                            frontmostAppName: frontmostAppName,
-                            frontmostBundleID: frontmostBundleID,
                             recentClipboardText: recentClipboardText,
-                            excludedBundleIDs: excludedBundleIDs,
-                            excludedAppNames: excludedAppNames,
                             recursionDepth: recursionDepth + 1
                         )
                         if case .hardDeny = innerDec { return innerDec }
@@ -421,24 +276,11 @@ public enum SafetyGate {
                     return .hardDeny(risk: .systemSession, reason: "Refused dangerous shell command (launchctl bootout).")
                 }
                 if verbLower == "osascript" {
-                    if frontIsExcluded {
-                        return .hardDeny(
-                            risk: .excludedApp,
-                            reason: "Refused osascript while Excluded App '\(frontmostAppName ?? frontmostBundleID ?? "excluded")' is frontmost."
-                        )
-                    }
                     let scriptText = args.joined(separator: " ")
                     if osascriptSessionRegex.firstMatch(in: scriptText, range: NSRange(scriptText.startIndex..., in: scriptText)) != nil {
                         return .hardDeny(risk: .systemSession, reason: "Refused osascript session shutdown/restart/logout command.")
                     }
                 }
-                if verbLower == "screencapture", frontIsExcluded {
-                    return .hardDeny(
-                        risk: .excludedApp,
-                        reason: "Refused screencapture while Excluded App '\(frontmostAppName ?? frontmostBundleID ?? "excluded")' is frontmost."
-                    )
-                }
-
                 // 2. Disk destruction
                 if verbLower == "diskutil" {
                     let destructiveDiskActions: Set<String> = ["erasedisk", "erasevolume", "deletecontainer", "deletevolume", "zerodisk"]
@@ -517,14 +359,14 @@ public enum SafetyGate {
 
                 // 5. Keychain credential extraction
                 if verbLower == "security", argsLower.contains(where: { keychainActions.contains($0) }) {
-                    return .hardDeny(risk: .excludedApp, reason: "Refused shell command attempting to read macOS Keychain credentials.")
+                    return .hardDeny(risk: .credentials, reason: "Refused shell command attempting to read macOS Keychain credentials.")
                 }
 
                 // 6. Self-protection against `defaults write/delete/import com.ctrl.app`
                 if verbLower == "defaults" {
                     let mutating = argsLower.contains("write") || argsLower.contains("delete") || argsLower.contains("import")
                     if mutating && argsLower.contains(where: { $0.contains("com.ctrl.app") }) {
-                        return .hardDeny(risk: .excludedApp, reason: "Refused shell command modifying ctrl's own preferences (com.ctrl.app).")
+                        return .hardDeny(risk: .ownSettings, reason: "Refused shell command modifying ctrl's own preferences (com.ctrl.app).")
                     }
                 }
 
@@ -540,38 +382,7 @@ public enum SafetyGate {
             }
         }
 
-        // 8. Excluded Apps check:
-        //    - Full bundle IDs (e.g. `com.1password.1password`) are ALWAYS blocked everywhere.
-        //    - Plain English display names (`Messages`, `Mail`, `Slack`) are checked ONLY when the command
-        //      uses an app-interacting verb (`open`, `osascript`, `screencapture`, `killall`, `pkill`, etc.)
-        //      so `rg messages src`, `cat mail.txt`, and `git log --grep slack` work cleanly (Finding #14)!
-        if !excludedBundleIDs.isEmpty {
-            for bid in excludedBundleIDs {
-                let bLower = bid.lowercased()
-                if lower.contains(bLower) {
-                    return .hardDeny(risk: .excludedApp, reason: "Refused shell command referencing Excluded App '\(bid)'.")
-                }
-            }
-            if hasAppControlVerb {
-                var candidateNames = Set<String>()
-                for name in excludedAppNames {
-                    let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if clean.count >= 3 { candidateNames.insert(clean) }
-                }
-                for bid in excludedBundleIDs {
-                    if let known = knownBundleDisplayNames[bid.lowercased()] {
-                        candidateNames.insert(known)
-                    }
-                }
-                for appName in candidateNames.sorted() {
-                    if containsWholeWord(appName, in: trimmed) {
-                        return .hardDeny(risk: .excludedApp, reason: "Refused shell command referencing Excluded App '\(appName)'.")
-                    }
-                }
-            }
-        }
-
-        // 9. Clipboard & `pbpaste` network exfiltration
+        // 8. Clipboard & `pbpaste` network exfiltration
         if hasNetworkCLI {
             if hasPbpaste {
                 return .hardDeny(risk: .urlExfiltration, reason: "Refused network shell command reading clipboard via pbpaste.")
@@ -991,14 +802,6 @@ public enum SafetyGate {
             return URL(fileURLWithPath: expanded).standardizedFileURL.path
         }
         return URL(fileURLWithPath: cwd).appendingPathComponent(expanded).standardizedFileURL.path
-    }
-
-    private static func containsWholeWord(_ needle: String, in haystack: String) -> Bool {
-        let escaped = NSRegularExpression.escapedPattern(for: needle)
-        guard let regex = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9_])\(escaped)(?![A-Za-z0-9_])", options: [.caseInsensitive]) else {
-            return false
-        }
-        return regex.firstMatch(in: haystack, range: NSRange(haystack.startIndex..., in: haystack)) != nil
     }
 
     private static func evaluateOpenURL(

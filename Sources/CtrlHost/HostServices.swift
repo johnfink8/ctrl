@@ -26,7 +26,6 @@ public struct HostServices {
     public var journalPrompt: () throws -> String
     public var makeModel: (HostSettings, _ apiKey: String?) -> any InferenceClient & InferenceBackend
     public var makeDesktop: (_ onSessionControl: @escaping @Sendable (SessionControlAction, String?) -> Void) -> any DesktopEnvironment
-    public var frontmostApp: () -> FrontmostAppInfo?
     public var permissions: () -> (accessibility: Bool, screenRecording: Bool)
     public var askForScreenRecording: () -> Void
     /// Has macOS start the core at login, or no longer, and returns why it does not do so. Nil for a core that leaves this alone.
@@ -56,7 +55,6 @@ public struct HostServices {
         journalPrompt: @escaping () throws -> String,
         makeModel: @escaping (HostSettings, String?) -> any InferenceClient & InferenceBackend,
         makeDesktop: @escaping (@escaping @Sendable (SessionControlAction, String?) -> Void) -> any DesktopEnvironment,
-        frontmostApp: @escaping () -> FrontmostAppInfo?,
         permissions: @escaping () -> (accessibility: Bool, screenRecording: Bool),
         askForScreenRecording: @escaping () -> Void,
         startAtLogin: ((Bool) -> String?)? = nil,
@@ -80,7 +78,6 @@ public struct HostServices {
         self.journalPrompt = journalPrompt
         self.makeModel = makeModel
         self.makeDesktop = makeDesktop
-        self.frontmostApp = frontmostApp
         self.permissions = permissions
         self.askForScreenRecording = askForScreenRecording
         self.startAtLogin = startAtLogin
@@ -124,11 +121,6 @@ public struct HostServices {
                 }
             },
             makeDesktop: { LiveDesktopEnvironment(dryRun: false, onSessionControl: $0) },
-            frontmostApp: {
-                Apps.frontmost.map {
-                    FrontmostAppInfo(name: $0.localizedName, bundleID: $0.bundleIdentifier, pid: $0.processIdentifier)
-                }
-            },
             permissions: { (AXPermission.trusted, ScreenCapturer.hasPermission) },
             askForScreenRecording: { _ = ScreenCapturer.requestPermission() },
             openFile: { NSWorkspace.shared.open($0) },

@@ -67,20 +67,17 @@ struct CtrlSystemTests {
         #expect(compiles, "\(problem ?? [:])")
     }
 
-    @Test("Files open in the app they belong to or the one asked for, but never in an excluded one")
+    @Test("Files open in the app they belong to or the one asked for")
     func openFiles() throws {
         let exec = DesktopExecutor(dryRun: true)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl open \(UUID().uuidString).txt")
         try "x".write(to: file, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: file) }
-        func open(_ path: String, app: String? = nil, excluded: [String] = []) -> ToolExecutionResult {
-            exec.openFile(path, app: app, excludedBundleIDs: excluded)
-        }
+        func open(_ path: String, app: String? = nil) -> ToolExecutionResult { exec.openFile(path, app: app) }
         #expect(open(file.path).ok)
         #expect(open(file.path, app: "TextEdit").detail.hasSuffix(".txt in TextEdit.app"))
         #expect(open(file.path, app: "com.apple.TextEdit").ok)
-        #expect(open(file.path, app: "TextEdit", excluded: ["com.apple.TextEdit"]).errorCode == "safety_denied")
-        #expect(open("/System/Applications/TextEdit.app", excluded: ["com.apple.TextEdit"]).errorCode == "safety_denied")
+        #expect(open("/System/Applications/TextEdit.app").ok)
         #expect(open("~").detail.contains(FileManager.default.homeDirectoryForCurrentUser.path))
         #expect(open("/no/such/file").errorCode == "open_not_found")
         #expect(open("notes.txt").detail == "Give the full path of 'notes.txt'.")
