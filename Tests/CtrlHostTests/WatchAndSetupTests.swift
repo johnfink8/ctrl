@@ -222,6 +222,7 @@ struct SetupTests {
         #expect(lab.model.requests[2] == lab.model.requests[1])
         lab.model.held = false
         await eventually("the new server") { lab.state.connection == .ready }
+        await lab.settle()
         #expect(lab.answered == ["first"])
         #expect(lab.saved.last == settings)
     }

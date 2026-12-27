@@ -268,9 +268,13 @@ struct BackgroundWorkTests {
     @Test("A running command's output can be read as it comes, and all of it stays in a file if it is long")
     func commandOutput() async throws {
         let output = try CommandOutput()
-        let run = Task { await CommandRunner.run(command: "echo one; sleep 0.4; echo two; echo three >&2", cwd: "/tmp", output: output) }
+        let seen = FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-seen-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: seen) }
+        let command = "echo one; until [ -e '\(seen.path)' ]; do sleep 0.02; done; echo two; echo three >&2"
+        let run = Task { await CommandRunner.run(command: command, cwd: "/tmp", output: output) }
         for _ in 0..<200 where output.printed == 0 { try await Task.sleep(for: .milliseconds(10)) }
         #expect(output.look().out.text == "one\n")
+        try Data().write(to: seen)
         #expect(await run.value.stdout == "one\ntwo\n")
         #expect(output.printed == 14)
         #expect(!FileManager.default.fileExists(atPath: output.files.out.path), "short output is in the result, so the file is not needed")
