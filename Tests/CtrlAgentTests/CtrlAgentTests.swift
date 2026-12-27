@@ -2508,82 +2508,6 @@ struct CtrlAgentTests {
         #expect(finalRes.unheardWords.map(\.text) == ["also open Safari"])
     }
 
-    @Test("A delete that takes a whole selected list goes ahead, and the model is told what was selected and how many are gone")
-    func deletingShowsWhatWent() async throws {
-        #expect(DestructiveAction.classifyMenuPath("Edit > Delete") == .delete)
-        #expect(DestructiveAction.classifyMenuPath("File > Move to Trash") == .delete)
-        #expect(DestructiveAction.classifyMenuPath("Edit > Cut") == .cut)
-        #expect(DestructiveAction.classifyMenuPath("Message > Send") == .send)
-        #expect(DestructiveAction.classifyMenuPath("File > New Note") == nil)
-        #expect(DestructiveAction.classifyKeyChord("cmd+backspace") == .delete)
-        #expect(DestructiveAction.classifyKeyChord("cmd+x") == .cut)
-        #expect(DestructiveAction.classifyKeyChord("cmd+c") == nil)
-
-        // Scripted DesktopEnvironment that simulates Notes' 59-note sidebar!
-        actor MockNotesEnv: DesktopEnvironment {
-            var isDryRun: Bool { false }
-            var states: [SurroundingStateSnapshot]
-            var menuClicks = 0
-            init(states: [SurroundingStateSnapshot]) { self.states = states }
-            func frontmostApp() -> FrontmostAppInfo? { FrontmostAppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 42) }
-            func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
-            func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
-            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
-            func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
-            func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "key", via: "mock") }
-            func typeText(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "type", via: "mock") }
-            func openApp(_ name: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "open", via: "mock") }
-            func openURL(_ url: String) -> OpenedLink { OpenedLink(opened: ToolExecutionResult(ok: true, detail: "url", via: "mock")) }
-            func queryApp(_ app: String) -> AppQueryResult { AppQueryResult(ok: true, app: app, output: "") }
-            func readClipboard() -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
-            func setClipboard(_ text: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
-            func scrollAtPointer(dyPx: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
-            func releaseHeldInput() {}
-            func clickMenuItem(appName: String?, path: String) -> ToolExecutionResult {
-                menuClicks += 1
-                return ToolExecutionResult(ok: true, detail: "Clicked \(path)", via: "mock-menu")
-            }
-            func captureSurroundingState(appName: String?) -> SurroundingStateSnapshot? {
-                states.isEmpty ? nil : states.removeFirst()
-            }
-        }
-
-        let before = SurroundingStateSnapshot(
-            appName: "Notes", focusedRole: "AXOutline", containerRole: "AXOutline",
-            totalRowCount: 60, selectedRowCount: 59, selectedSampleTitles: ["Grocery List", "Tax Notes", "Ideas"]
-        )
-        let after = SurroundingStateSnapshot(
-            appName: "Notes", focusedRole: "AXOutline", containerRole: "AXOutline",
-            totalRowCount: 1, selectedRowCount: 0,
-            dialogs: ["Deleted notes are moved to the Recently Deleted folder. [Buttons: OK]"]
-        )
-        let env = MockNotesEnv(states: [before, after])
-        let menuDelete = try ToolCall.parse(id: "md1", name: "menu_bar", rawArguments: "{\"action\":\"click\",\"path\":\"Edit > Delete\"}")
-        let backend = ScriptedInferenceBackend([
-            ChatResponse(content: "", toolCalls: [menuDelete], finishReason: "tool_calls"),
-            ChatResponse(content: "{\"speak\":\"That took 59 notes, undoing it.\",\"print\":\"\"}", finishReason: "stop"),
-        ])
-        let coord = try TurnCoordinator(
-            inference: backend,
-            environment: env,
-            store: try CtrlStore(path: ":memory:"),
-            skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-delete-\(UUID().uuidString)")),
-            systemPrompt: "System."
-        )
-        let result = await coord.runTurn(userText: "Delete the Grocery List note", captureAX: false)
-        #expect(result.status == .completed)
-        #expect(result.toolInvocations[0].ok)
-        #expect(await env.menuClicks == 1)
-        guard case .tool(_, _, let told) = backend.recordedRequests[1].last else {
-            Issue.record("Expected the result of the click")
-            return
-        }
-        for fact in [#""selected_before":59"#, #""selected_sample":["Grocery List","Tax Notes","Ideas"]"#, #""rows_before":60"#, #""rows_after":1"#, #""row_delta":-59"#, #""dialog_appeared":true"#] {
-            #expect(told.contains(fact), "missing \(fact)")
-        }
-    }
-
     @Test("Wider AX exposure: UTF-16 text range resolution, ax_text dispatch, and HID navigation key flags")
     func widerAXExposureAndKeyboardNavigation() async throws {
         // 1. UTF-16 line & substring range resolution (including emoji surrogate pairs & blank lines)
@@ -2637,7 +2561,6 @@ struct CtrlAgentTests {
             func frontmostApp() -> FrontmostAppInfo? { FrontmostAppInfo(name: "Notes", bundleID: "com.apple.Notes", pid: 77) }
             func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
             func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
-            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
             func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
@@ -2680,7 +2603,7 @@ struct CtrlAgentTests {
         #expect(rText.toolInvocations[1].detail.contains("## Section 1"))
     }
 
-    @Test("Mid-turn review fixes: non-completed exit handoff (#1,#10), lists compared only with themselves (#3), CRLF/line-break/ambiguity (#5,#11,#14), and run_command sandbox/loops/ps/protected-config (#6,#7,#8,#14)")
+    @Test("Mid-turn review fixes: non-completed exit handoff (#1,#10), CRLF/line-break/ambiguity (#5,#11,#14), and run_command sandbox/loops/ps/protected-config (#6,#7,#8,#14)")
     func midTurnAndHardeningReviewRegressions() async throws {
         // #1 & #10: Mid-turn context injected during an `.ignored` live-mic turn MUST be returned in `unheardWords` (not leaked into the next turn!)
         let envSimple = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
@@ -2710,26 +2633,6 @@ struct CtrlAgentTests {
         if case .user(let parts) = ignoredBackend.recordedRequests[1].last, case .text(let body) = parts[0] {
             #expect(!body.contains("OPEN SLACK PLEASE"))
         }
-
-        // #3: Two different lists are never compared, and sidebar "Trash" row is NOT a delete button!
-        let inboxSnap = SurroundingStateSnapshot(
-            appName: "Mail", containerRole: "AXTable", containerID: "com.apple.mail|Inbox|AXTable|pos:260,80",
-            totalRowCount: 500, selectedRowCount: 1
-        )
-        let folderSidebarSnap = SurroundingStateSnapshot(
-            appName: "Mail", containerRole: "AXOutline", containerID: "com.apple.mail|Inbox|AXOutline|pos:0,80",
-            totalRowCount: 8, selectedRowCount: 1
-        )
-        let crossListReport = DestructiveAction.compare(kind: .delete, before: inboxSnap, after: folderSidebarSnap)
-        #expect(!crossListReport.sameContainer)
-        #expect(crossListReport.rowDelta == nil)
-        #expect(DestructiveAction.classifyButton(AXElementInfo(role: "AXRow", title: "Trash", x: 0, y: 0, w: 100, h: 20)) == nil)
-        #expect(DestructiveAction.classifyButton(AXElementInfo(role: "AXButton", title: "Clear search", x: 0, y: 0, w: 20, h: 20)) == nil)
-        #expect(DestructiveAction.classifyMenuPath("View > Reset Zoom") == nil)
-        #expect(DestructiveAction.classifyMenuPath("Edit > Remove Link") == nil)
-
-        #expect(DestructiveAction.classifyKeyChord("cmd+option+delete") == .delete)
-        #expect(DestructiveAction.classifyKeyChord("option+delete") == nil) // word-delete in editor
 
         // #5, #11, #14: CRLF expected-text check, line selection excludes trailing newline (never merges lines), and occurrence count detects ambiguity!
         let crlfDoc = "line 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\nline 6\r\nline 7"
@@ -2884,7 +2787,6 @@ struct CtrlAgentTests {
             func frontmostApp() -> FrontmostAppInfo? { FrontmostAppInfo(name: "Antigravity", bundleID: "com.google.antigravity", pid: 77) }
             func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
             func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
-            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
             func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
@@ -3137,7 +3039,6 @@ struct CtrlAgentTests {
             func frontmostApp() -> FrontmostAppInfo? { currentApp }
             func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
             func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
-            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
             func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
@@ -3313,7 +3214,6 @@ struct CtrlAgentTests {
             func frontmostApp() -> FrontmostAppInfo? { FrontmostAppInfo(name: "Finder", bundleID: "com.apple.finder", pid: 10) }
             func captureFrontmostAX(limit: Int) -> CapturedAXContext? { nil }
             func captureAppAX(appName: String?, limit: Int) -> CapturedAXContext? { nil }
-            func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? { nil }
             func axPress(tableID: String, elementID: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }
             func keyChord(_ combo: String, repeatCount: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "ok", via: "mock") }

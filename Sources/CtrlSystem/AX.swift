@@ -91,16 +91,6 @@ public struct AXNode: CustomStringConvertible, @unchecked Sendable {
         return arr.map { AXNode($0, timeout: timeoutSeconds) }
     }
 
-    public var selectedRows: [AXNode] {
-        guard let arr = attr(kAXSelectedRowsAttribute) as? [AXUIElement] else { return [] }
-        return arr.map { AXNode($0, timeout: timeoutSeconds) }
-    }
-
-    public var selectedChildren: [AXNode] {
-        guard let arr = attr(kAXSelectedChildrenAttribute) as? [AXUIElement] else { return [] }
-        return arr.map { AXNode($0, timeout: timeoutSeconds) }
-    }
-
     /// Detects Chromium/Electron `<div contenteditable="true" role="textbox">` inputs that
     /// sometimes report `AXGroup` with `AXEditable` / editable `AXRoleDescription` / settable value.
     public var isEditableWebControl: Bool {

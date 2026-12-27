@@ -135,13 +135,6 @@ public protocol DesktopEnvironment: Sendable {
         deliver: String,
         maxEdge: Int
     ) async -> ToolExecutionResult
-    /// The control at a point of a screenshot.
-    func elementAt(
-        shotID: String?,
-        x: Double,
-        y: Double,
-        coordinateSpace: CoordinateSpace
-    ) async -> AXElementInfo?
     func pointerAction(
         action: String,
         shotID: String?,
@@ -151,7 +144,6 @@ public protocol DesktopEnvironment: Sendable {
         toY: Double?,
         coordinateSpace: CoordinateSpace
     ) async -> ToolExecutionResult
-    func lookupElement(tableID: String, elementID: Int) async -> AXElementInfo?
     func axPress(tableID: String, elementID: Int) async -> ToolExecutionResult
     func axSetValue(tableID: String, elementID: Int, text: String, submit: Bool, mode: String) async -> ToolExecutionResult
     func axReadText(tableID: String, elementID: Int, offset: Int, maxChars: Int) async -> ToolExecutionResult
@@ -160,12 +152,10 @@ public protocol DesktopEnvironment: Sendable {
     func axReplaceSelection(tableID: String, elementID: Int, text: String) async -> ToolExecutionResult
     func axCopyElementText(tableID: String, elementID: Int, entireField: Bool, toClipboard: Bool) async -> ToolExecutionResult
     func axPasteElementText(tableID: String, elementID: Int, explicitText: String?) async -> ToolExecutionResult
-    func captureSurroundingState(appName: String?) async -> SurroundingStateSnapshot?
     func keyChord(_ combo: String, repeatCount: Int) async -> ToolExecutionResult
     func typeText(_ text: String) async -> ToolExecutionResult
     func openApp(_ name: String) async -> ToolExecutionResult
     func openFile(_ path: String, app: String?) async -> ToolExecutionResult
-    func appName(ofTable tableID: String, elementID: Int) async -> String?
     func openURL(_ url: String) async -> OpenedLink
     func queryApp(_ app: String) async -> AppQueryResult
     func runCommand(_ command: String, cwd: String?, timeoutSeconds: Int?, output: CommandOutput?) async -> CommandRunResult
@@ -214,7 +204,6 @@ public extension DesktopEnvironment {
     func openFile(_ path: String, app: String?) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "open_unavailable", detail: "Opening files unavailable in this environment.", via: "none")
     }
-    func appName(ofTable tableID: String, elementID: Int) async -> String? { nil }
     func captureAppAX(appName: String?, limit: Int, filter: String?) async -> CapturedAXContext? {
         await captureAppAX(appName: appName, limit: limit)
     }
@@ -245,12 +234,6 @@ public extension DesktopEnvironment {
     func writeClipboardImageFile(path: String) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "clipboard_unavailable", detail: "Clipboard image writing unavailable in this environment.", via: "none")
     }
-    func elementAt(
-        shotID: String?,
-        x: Double,
-        y: Double,
-        coordinateSpace: CoordinateSpace
-    ) async -> AXElementInfo? { nil }
     func pointerAction(
         action: String,
         shotID: String?,
@@ -302,7 +285,6 @@ public extension DesktopEnvironment {
     func axPasteElementText(tableID: String, elementID: Int, explicitText: String?) async -> ToolExecutionResult {
         ToolExecutionResult(ok: false, errorCode: "ax_text_unavailable", detail: "ax_text unavailable in this environment.", via: "none")
     }
-    func captureSurroundingState(appName: String?) async -> SurroundingStateSnapshot? { nil }
 }
 
 /// Live macOS desktop environment backed by `AXSearch`, `ScreenCapturer`, `DesktopExecutor`, `Apps`, and `AppQuery`.
@@ -761,95 +743,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         }
     }
 
-    public func elementAt(
-        shotID: String?,
-        x: Double,
-        y: Double,
-        coordinateSpace: CoordinateSpace
-    ) -> AXElementInfo? {
-        let mapping = resolveShot(shotID)?.mapping ?? Displays.mapping(for: Displays.main)
-        let pt = coordinateSpace == .pixels ? mapping.toGlobal(x, y) : mapping.norm1000ToGlobal(x, y)
-        let cgPt = CGPoint(x: pt.x, y: pt.y)
-
-        var elementInfo: AXElementInfo? = nil
-        if AXPermission.trusted, let rawNode = AXNode.systemWide.element(at: cgPt) {
-            // Blocker #2: Walk up from passive leaf nodes (AXStaticText/AXGroup) to nearest pressable
-            // control, and gather enclosing dialog/sheet text + ancestor context just like AXSearch.
-            let targetNode = nearestActionableNode(from: rawNode)
-            let role = targetNode.role
-            let title = targetNode.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            var label = targetNode.label.trimmingCharacters(in: .whitespacesAndNewlines)
-            if title.isEmpty && label.isEmpty && (AXNode.pressRoles.contains(role) || role == "AXLink" || role == "AXTab") {
-                label = targetNode.synthesizedChildLabel()
-            }
-            let rawValue = (targetNode.isSecure ? nil : targetNode.value)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let leafValue = (rawNode.isSecure ? nil : rawNode.value)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveValue = (rawValue?.isEmpty == false) ? rawValue : ((leafValue?.isEmpty == false) ? leafValue : nil)
-            let help = targetNode.string(kAXHelpAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let (ancestorName, dialogText, layerName) = enclosingContext(for: targetNode)
-            let f = targetNode.frame ?? rawNode.frame ?? .zero
-            elementInfo = AXElementInfo(
-                role: role,
-                title: title.isEmpty ? nil : title,
-                label: label.isEmpty ? nil : label,
-                value: effectiveValue.map { String($0.prefix(120)) },
-                x: Int(f.minX),
-                y: Int(f.minY),
-                w: max(1, Int(f.width)),
-                h: max(1, Int(f.height)),
-                help: (help?.isEmpty == false) ? help : nil,
-                ancestor: ancestorName.isEmpty ? nil : ancestorName,
-                dialog: dialogText.isEmpty ? nil : dialogText,
-                layer: layerName
-            )
-        }
-        return elementInfo
-    }
-
-    private func nearestActionableNode(from leaf: AXNode) -> AXNode {
-        let leafRole = leaf.role
-        if AXNode.pressRoles.contains(leafRole) || AXNode.textRoles.contains(leafRole) || leafRole == "AXLink" || leafRole == "AXTab" {
-            return leaf
-        }
-        var cur: AXNode? = leaf.parent
-        for _ in 0..<6 {
-            guard let node = cur else { break }
-            let r = node.role
-            if r == "AXWindow" || r == "AXApplication" || r == "AXWebArea" { break }
-            if AXNode.pressRoles.contains(r) || AXNode.textRoles.contains(r) || r == "AXLink" || r == "AXTab" {
-                return node
-            }
-            cur = node.parent
-        }
-        return leaf
-    }
-
-    private func enclosingContext(for node: AXNode) -> (ancestor: String, dialog: String, layer: String?) {
-        var ancestor = ""
-        var dialog = ""
-        var layer: String? = ElementContext.layer(role: node.role, subrole: node.subrole)
-        var cur: AXNode? = node.parent
-        for _ in 0..<16 {
-            guard let p = cur else { break }
-            let role = p.role
-            let subrole = p.subrole
-            if layer == nil, let l = ElementContext.layer(role: role, subrole: subrole) {
-                layer = l
-            }
-            let own = p.title.isEmpty ? p.label : p.title
-            if ancestor.isEmpty {
-                let candidate = ElementContext.ancestor(role: role, ownName: own, inherited: "")
-                if !candidate.isEmpty { ancestor = candidate }
-            }
-            if dialog.isEmpty && ElementContext.isDialog(role: role, subrole: subrole, title: own) {
-                dialog = ElementContext.dialogText(of: p, title: own)
-            }
-            if role == "AXApplication" { break }
-            cur = p.parent
-        }
-        return (ancestor, dialog, layer)
-    }
-
     public func pointerAction(
         action: String,
         shotID: String?,
@@ -1036,10 +929,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         return shots.last
     }
 
-    public func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? {
-        tables.lookup(table: tableID, n: elementID)?.info
-    }
-
     public func axPress(tableID: String, elementID: Int) -> ToolExecutionResult {
         guard let entry = tables.lookup(table: tableID, n: elementID) else {
             return ToolExecutionResult(
@@ -1106,10 +995,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         return executor.axPasteElementText(entry: entry, explicitText: explicitText)
     }
 
-    public func captureSurroundingState(appName: String?) -> SurroundingStateSnapshot? {
-        SurroundingStateInspector.capture(appName: appName)
-    }
-
     public func keyChord(_ combo: String, repeatCount: Int = 1) -> ToolExecutionResult {
         let res = executor.keyChord(combo, repeatCount: repeatCount)
         if res.ok {
@@ -1145,10 +1030,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         let res = executor.openFile(path, app: app)
         if res.ok { bumpNavEpoch("opened \(path)") }
         return res
-    }
-    public func appName(ofTable tableID: String, elementID: Int) -> String? {
-        tables.lookup(table: tableID, n: elementID)
-            .flatMap { NSRunningApplication(processIdentifier: $0.snapshot.pid)?.localizedName }
     }
     public func openURL(_ url: String) async -> OpenedLink {
         let link = try? OpenTarget.linkURL(url)
@@ -2252,18 +2133,6 @@ public actor TurnCoordinator {
                 }
 
                 let liveFrontBefore = await environment.frontmostApp()
-                var targetEl: AXElementInfo?
-                if (call.name == "ax_press" || call.name == "ax_set_value"),
-                   let tid = try? call.arguments.optionalString("table_id"),
-                   let eid = try? call.arguments.optionalInt("element_id") {
-                    targetEl = await environment.lookupElement(tableID: tid, elementID: eid)
-                } else if call.name == "pointer" || call.name == "click_point",
-                          let px = try? call.arguments.optionalDouble("x"),
-                          let py = try? call.arguments.optionalDouble("y") {
-                    let sid = try? call.arguments.optionalString("shot_id")
-                    targetEl = await environment.elementAt(shotID: sid, x: px, y: py, coordinateSpace: config.coordinateSpace)
-                }
-
                 let safetyCtx = SafetyContext(
                     toolName: call.name,
                     arguments: call.arguments,
@@ -2288,8 +2157,7 @@ public actor TurnCoordinator {
                 let toolStart = DispatchTime.now().uptimeNanoseconds
                 let dispatched = await runTool(
                     call,
-                    inputSource: inputSource,
-                    inspectedTargetElement: targetEl
+                    inputSource: inputSource
                 )
                 if call.name == "pointer", dispatched.ok {
                     let more = remaining.count > 1 ? " and the rest of that step" : ""
@@ -2381,12 +2249,11 @@ public actor TurnCoordinator {
     /// Runs a tool, and moves it to the background if the turn has waited long enough for it.
     private func runTool(
         _ call: ToolCall,
-        inputSource: TurnInputSource,
-        inspectedTargetElement: AXElementInfo?
+        inputSource: TurnInputSource
     ) async -> DispatchOutcome {
         guard let background, Self.canFinishLater(call) else {
             return await dispatchTool(
-                call, inputSource: inputSource, inspectedTargetElement: inspectedTargetElement
+                call, inputSource: inputSource
             )
         }
         if let job = await background.running(call) {
@@ -2416,7 +2283,7 @@ public actor TurnCoordinator {
         let started = Date()
         let work = Task { [output] in
             await self.dispatchTool(
-                call, inputSource: inputSource, inspectedTargetElement: inspectedTargetElement,
+                call, inputSource: inputSource,
                 commandOutput: output
             )
         }
@@ -2556,7 +2423,6 @@ public actor TurnCoordinator {
     private func dispatchTool(
         _ call: ToolCall,
         inputSource: TurnInputSource,
-        inspectedTargetElement: AXElementInfo?,
         commandOutput: CommandOutput? = nil
     ) async -> DispatchOutcome {
         do {
@@ -2682,28 +2548,6 @@ public actor TurnCoordinator {
                 let y = try call.arguments.requireDouble("y")
                 let toX = try call.arguments.optionalDouble("to_x")
                 let toY = try call.arguments.optionalDouble("to_y")
-                if (action == "click" || action == "double_click"),
-                   let kind = DestructiveAction.classifyButton(inspectedTargetElement) {
-                    let outcome = await runShowingWhatItRemoved(
-                        kind: kind,
-                        appName: nil
-                    ) {
-                        await environment.pointerAction(
-                            action: action,
-                            shotID: shotID,
-                            x: x,
-                            y: y,
-                            toX: toX,
-                            toY: toY,
-                            coordinateSpace: config.coordinateSpace
-                        )
-                    }
-                    if !outcome.ok && (outcome.json.contains("\"stale_screenshot\"") || outcome.json.contains("\"click_occluded\"")) {
-                        let code = outcome.json.contains("\"click_occluded\"") ? "click_occluded" : "stale_screenshot"
-                        return await handleStaleScreenshot(ToolExecutionResult(ok: false, errorCode: code, detail: outcome.detail, via: "shot-freshness-guard"))
-                    }
-                    return outcome
-                }
                 let res = await environment.pointerAction(
                     action: action,
                     shotID: shotID,
@@ -2823,14 +2667,6 @@ public actor TurnCoordinator {
                 let app = try call.arguments.optionalString("app")
                 if action == "click" {
                     let path = try call.arguments.requireString("path")
-                    if let kind = DestructiveAction.classifyMenuPath(path) {
-                        return await runShowingWhatItRemoved(
-                            kind: kind,
-                            appName: app
-                        ) {
-                            await environment.clickMenuItem(appName: app, path: path)
-                        }
-                    }
                     let res = await environment.clickMenuItem(appName: app, path: path)
                     return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
                 } else {
@@ -2960,23 +2796,6 @@ public actor TurnCoordinator {
             case "ax_press":
                 let tableID = try call.arguments.requireString("table_id")
                 let elementID = try call.arguments.requireInt("element_id")
-                let targetInfo = await environment.lookupElement(tableID: tableID, elementID: elementID)
-                if let kind = DestructiveAction.classifyButton(targetInfo) {
-                    let outcome = await runShowingWhatItRemoved(
-                        kind: kind,
-                        appName: nil
-                    ) {
-                        await environment.axPress(tableID: tableID, elementID: elementID)
-                    }
-                    if !outcome.ok && outcome.json.contains("\"stale_target\"") {
-                        let app = targetInfo == nil ? nil : await environment.appName(ofTable: tableID, elementID: elementID)
-                        return await handleStaleTarget(ToolExecutionResult(
-                            ok: false, errorCode: "stale_target", detail: outcome.detail, via: "none",
-                            data: app.map { ["app": $0] } ?? [:]
-                        ))
-                    }
-                    return outcome
-                }
                 let res = await environment.axPress(tableID: tableID, elementID: elementID)
                 if !res.ok && res.errorCode == "stale_target" {
                     return await handleStaleTarget(res)
@@ -3091,14 +2910,6 @@ public actor TurnCoordinator {
             case "key_chord":
                 let keys = try call.arguments.requireString("keys")
                 let repeatCount = min(max(1, (try call.arguments.optionalInt("repeat")) ?? 1), 20)
-                if let kind = DestructiveAction.classifyKeyChord(keys) {
-                    return await runShowingWhatItRemoved(
-                        kind: kind,
-                        appName: nil
-                    ) {
-                        await environment.keyChord(keys, repeatCount: repeatCount)
-                    }
-                }
                 let res = await environment.keyChord(keys, repeatCount: repeatCount)
                 return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
 
@@ -3695,66 +3506,6 @@ public actor TurnCoordinator {
             toolInvocations: invocations, steps: steps,
             promptTokens: prompt, cachedTokens: cached, completionTokens: completion,
             firstTTFTMs: ttft, totalMs: totalMs, error: error, hadPreToolNarration: hadNarration
-        )
-    }
-
-    /// Runs an action that can delete, overwrite or send something, and adds what was selected, how many rows went and which dialogs appeared.
-    private func runShowingWhatItRemoved(
-        kind: DestructiveActionKind,
-        appName: String?,
-        execute: () async -> ToolExecutionResult
-    ) async -> DispatchOutcome {
-        let dryRun = await environment.isDryRun
-        let before: SurroundingStateSnapshot? = dryRun
-            ? nil
-            : await environment.captureSurroundingState(appName: appName)
-
-        let res = await execute()
-        guard res.ok, !dryRun, let before else {
-            return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
-        }
-
-        // Wait briefly for macOS list counts or confirmation sheets/alerts to settle, then verify surrounding state.
-        try? await Task.sleep(nanoseconds: 120_000_000)
-        guard let after = await environment.captureSurroundingState(appName: appName) else {
-            return DispatchOutcome(ok: res.ok, detail: res.detail, json: encodeExecResult(res))
-        }
-
-        let report = DestructiveAction.compare(kind: kind, before: before, after: after)
-        var verObj: [String: JSONValue] = [
-            "kind": .string(report.kind.rawValue),
-            "same_container": .bool(report.sameContainer),
-            "selected_before": .int(report.selectedBefore),
-            "selected_after": .int(report.selectedAfter),
-        ]
-        if before.selectedRowCount > 1, !before.selectedSampleTitles.isEmpty {
-            verObj["selected_sample"] = .array(before.selectedSampleTitles.map(JSONValue.string))
-        }
-        if let f = report.focusedBefore { verObj["focused_before"] = .string(f) }
-        if let c = report.containerRole { verObj["container_role"] = .string(c) }
-        if let rb = report.rowsBefore { verObj["rows_before"] = .int(rb) }
-        if let ra = report.rowsAfter { verObj["rows_after"] = .int(ra) }
-        if let rd = report.rowDelta { verObj["row_delta"] = .int(rd) }
-        if !report.newDialogs.isEmpty {
-            verObj["dialog_appeared"] = .bool(true)
-            verObj["new_dialogs"] = .array(report.newDialogs.map(JSONValue.string))
-        }
-        if !report.allDialogsAfter.isEmpty {
-            verObj["dialogs"] = .array(report.allDialogsAfter.map(JSONValue.string))
-        }
-
-        var out: [String: JSONValue] = [
-            "ok": .bool(res.ok),
-            "via": .string(res.via),
-            "detail": .string(res.detail),
-            "verification": .object(verObj),
-        ]
-        if let code = res.errorCode { out["error"] = .string(code) }
-        let detailSuffix = report.newDialogs.isEmpty ? "" : " [Dialog appeared: \(report.newDialogs[0])]"
-        return DispatchOutcome(
-            ok: res.ok,
-            detail: res.detail + detailSuffix,
-            json: encodeToolJSON(out)
         )
     }
 

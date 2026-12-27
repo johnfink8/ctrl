@@ -122,10 +122,6 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
         )
     }
 
-    public func lookupElement(tableID: String, elementID: Int) -> AXElementInfo? {
-        tables[tableID]?[elementID]
-    }
-
     public func axPress(tableID: String, elementID: Int) -> ToolExecutionResult {
         if let armed = staleOnceKey, armed.elementID == elementID {
             staleOnceKey = nil
