@@ -91,8 +91,6 @@ public struct HeldState: Equatable, Sendable {
 /// Direct, typed OS-event planner (no line-DSL).
 public enum EventPlanner {
     public static let scrollPxPerLine = 40
-    /// `CGEventKeyboardSetUnicodeString` takes at most 20 UTF-16 code units per call.
-    public static let typeChunkUTF16 = 20
 
     public static func clickGlobal(
         x gx: Double,
@@ -152,38 +150,17 @@ public enum EventPlanner {
         ]
     }
 
+    /// One key press per character, as on a keyboard. A press can carry several, but fields that handle each key themselves,
+    /// such as the parts of a date in Safari, take only the first.
     public static func typeUnicode(_ text: String, held: HeldState = HeldState()) -> [OSEvent] {
         let f = held.flags
-        var evs: [OSEvent] = []
-        var chunk = ""
-        var units = 0
-
-        func flushChunk() {
-            guard !chunk.isEmpty else { return }
-            evs.append(OSEvent(.unicode, flags: f, text: chunk))
-            chunk = ""
-            units = 0
-        }
-
-        // Never embed CR/LF inside a CGEventKeyboardSetUnicodeString chunk: macOS/Chromium drops
-        // the entire 20-char event when it contains a newline! Emit explicit Return presses instead.
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        for ch in normalized {
-            if ch == "\n" {
-                flushChunk()
-                evs.append(OSEvent(.keyDown, key: "return", flags: f))
-                evs.append(OSEvent(.keyUp, key: "return", flags: f))
-                continue
-            }
-            let u = ch.utf16.count
-            if units + u > typeChunkUTF16 {
-                flushChunk()
-            }
-            chunk.append(ch)
-            units += u
+        return normalized.flatMap { ch in
+            // macOS and Chromium drop a typed newline, so it has to be the Return key.
+            ch == "\n"
+                ? [OSEvent(.keyDown, key: "return", flags: f), OSEvent(.keyUp, key: "return", flags: f)]
+                : [OSEvent(.unicode, flags: f, text: String(ch))]
         }
-        flushChunk()
-        return evs
     }
 
     public static func pressKeys(_ keys: [String], held: HeldState = HeldState()) -> [OSEvent] {

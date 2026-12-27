@@ -750,19 +750,15 @@ struct CtrlCoreTests {
         #expect(off?.blocker?.owner == "1Password")
     }
 
-    @Test("EventPlanner chunks UTF-16 unicode typing into <= 20 code unit events and splits newlines into Return")
-    func unicodeChunking() {
-        let text = String(repeating: "a", count: 45)
-        let events = EventPlanner.typeUnicode(text)
-        #expect(events.count == 3)
-        #expect(events[0].text?.utf16.count == 20)
-        #expect(events[1].text?.utf16.count == 20)
-        #expect(events[2].text?.utf16.count == 5)
+    @Test("Typing is one key press per character, and a new line is the Return key")
+    func typingOneKeyPerCharacter() {
+        #expect(EventPlanner.typeUnicode("05/23").map(\.text) == ["0", "5", "/", "2", "3"])
+        #expect(EventPlanner.typeUnicode("é👩‍👩‍👧").map(\.text) == ["é", "👩‍👩‍👧"])
 
-        let multi = EventPlanner.typeUnicode("line1\r\nline2\nline3")
-        #expect(multi.allSatisfy { ev in ev.kind != .unicode || !(ev.text?.contains("\n") ?? false) })
-        #expect(multi.filter { $0.kind == .keyDown && $0.key == "return" }.count == 2)
-        #expect(multi.filter { $0.kind == .unicode }.compactMap(\.text) == ["line1", "line2", "line3"])
+        let lines = EventPlanner.typeUnicode("a\r\nb\nc")
+        #expect(lines.map(\.kind) == [.unicode, .keyDown, .keyUp, .unicode, .keyDown, .keyUp, .unicode])
+        #expect(lines.compactMap(\.text) == ["a", "b", "c"])
+        #expect(lines.compactMap(\.key) == ["return", "return", "return", "return"])
     }
 
     @Test("InputWatcher notices Esc Esc and when the user last did something, but not what ctrl does")
