@@ -696,13 +696,13 @@ struct CtrlAgentTests {
 
     @Test("A click brings back a picture with the mouse pointer, taken when the whole step is done", arguments: [
         ([("pointer", #"{"action":"click","shot_id":"s7","x":100,"y":500}"#)],
-         ["pointer:click:s7:(100,500)", "look_at_screen:after pointer:s1"], "Pointer click at (100,500)"),
+         ["pointer:click:s7:(100,500)", "look_at_screen:after action:s1"], "Pointer click at (100,500)"),
         ([("pointer", #"{"action":"click","x":100,"y":500}"#), ("pointer", #"{"action":"click","x":200,"y":500}"#)],
-         ["pointer:click:latest:(100,500)", "pointer:click:latest:(200,500)", "look_at_screen:after pointer:s1"], "Pointer click at (200,500)"),
+         ["pointer:click:latest:(100,500)", "pointer:click:latest:(200,500)", "look_at_screen:after action:s1"], "Pointer click at (200,500)"),
         ([("pointer", #"{"action":"click","x":100,"y":500}"#), ("type_text", #"{"text":"Hello"}"#)],
-         ["pointer:click:latest:(100,500)", "type_text:Hello", "look_at_screen:after pointer:s1"], "Pointer click at (100,500) and the rest of that step"),
+         ["pointer:click:latest:(100,500)", "type_text:Hello", "look_at_screen:after action:s1"], "Pointer click at (100,500) and the rest of that step"),
         ([("pointer", #"{"action":"click","x":100,"y":500}"#), ("pointer", #"{"action":"click","x":1500,"y":500}"#)],
-         ["pointer:click:latest:(100,500)", "look_at_screen:after pointer:s1"], "Pointer click at (100,500) and the rest of that step"),
+         ["pointer:click:latest:(100,500)", "look_at_screen:after action:s1"], "Pointer click at (100,500) and the rest of that step"),
     ] as [([(String, String)], [String], String)])
     func clickBringsPicture(calls: [(String, String)], did: [String], after: String) async throws {
         let env = await canvas()
@@ -710,6 +710,39 @@ struct CtrlAgentTests {
         #expect(result.did == did)
         #expect(result.pictures == 1)
         #expect(result.told.contains { $0.contains("[Screenshot s1 of CanvasApp after \(after), with the mouse pointer (positions from 0 to 1000 across and down,") })
+    }
+
+    @Test("Whatever is done on the screen brings back one picture, unless ctrl says it doesn't need it", arguments: [
+        ([("key_chord", #"{"keys":"cmd+k"}"#)], "key_chord"),
+        ([("type_text", #"{"text":"Hello"}"#)], "type_text"),
+        ([("scroll", #"{"direction":"down"}"#)], "scroll"),
+        ([("type_text", #"{"text":"Hello"}"#), ("key_chord", #"{"keys":"tab"}"#)], "key_chord"),
+        ([("key_chord", #"{"keys":"tab"}"#), ("read_clipboard", "{}")], "key_chord and the rest of that step"),
+        ([("type_text", #"{"text":"Hello"}"#), ("key_chord", #"{"keys":"cmd+c","picture":false}"#)], "type_text and the rest of that step"),
+        ([("key_chord", #"{"keys":"cmd+c","picture":false}"#)], nil),
+        ([("pointer", #"{"action":"click","x":100,"y":500,"picture":false}"#)], nil),
+        ([("menu_bar", #"{"action":"list"}"#)], nil),
+    ] as [([(String, String)], String?)])
+    func actionBringsPicture(calls: [(String, String)], after: String?) async throws {
+        let result = try await step(calls.map { (name: $0.0, arguments: $0.1) }, on: await canvas())
+        #expect(result.pictures == (after == nil ? 0 : 1))
+        #expect(result.did.filter { $0.hasPrefix("look_at_screen") }.count == result.pictures)
+        if let after { #expect(result.told.contains { $0.contains("[Screenshot s1 of CanvasApp after \(after) (positions from 0 to 1000") }) }
+    }
+
+    @Test("If nothing looks different after an action, ctrl is told so instead of getting the same picture again")
+    func sameScreenIsNotSentTwice() async throws {
+        let mock = ScriptedInferenceBackend(try ["a", "b"].map { id in
+            ChatResponse(
+                content: "", toolCalls: [try ToolCall.parse(id: id, name: "key_chord", rawArguments: #"{"keys":"tab"}"#)], finishReason: "tool_calls"
+            )
+        } + [ChatResponse(content: #"{"print":"Done."}"#, finishReason: "stop")])
+        let coord = try TurnCoordinator(inference: mock, environment: await canvas(), store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        #expect(await coord.runTurn(userText: "press tab twice", captureAX: false).status == .completed)
+        let told = await coord.thread.fullMessages.map { text($0) }
+        #expect(told.filter { $0.contains("[Screenshot s1 of CanvasApp after key_chord") }.count == 1)
+        #expect(told.contains { $0.contains("System note: After key_chord, the screen looks exactly as in s1.") })
+        #expect(!told.contains { $0.contains("[Screenshot s2") })
     }
 
     @Test("No picture comes after a click that didn't happen, in a dry run, or once ctrl was told to pause", arguments: [
@@ -769,6 +802,16 @@ struct CtrlAgentTests {
         #expect(reaction.hasChanged == changed, "\(what)")
     }
 
+    @Test("What typing does counts sooner, and nothing is waited for longer than a second")
+    func waitsLessForTyping() {
+        for (looks, over, changed) in [([1, 1, 1, 1], 3, true), (Array(repeating: 0, count: 12), 8, false)] {
+            var reaction = ScreenReaction(before: look(0), pace: .typing)
+            let end = looks.enumerated().first { reaction.isOver(look($0.element), after: Double($0.offset + 1) / 8) }
+            #expect(end.map { $0.offset + 1 } == over)
+            #expect(reaction.hasChanged == changed)
+        }
+    }
+
     @Test("A window that was moved has changed, and looks that fail don't pass for an effect or for none")
     func waitsThroughFailures() async throws {
         #expect(try await ScreenReaction.wait(from: look(0)) { look(0, x: 200) } == .changed)
@@ -778,9 +821,9 @@ struct CtrlAgentTests {
             return looks < 4 ? nil : look(1)
         }
         #expect(late == .changed && looks > 4)
-        #expect(try await ScreenReaction.wait(from: look(0), longest: 0.3) { look(0) } == .unchanged)
-        #expect(try await ScreenReaction.wait(from: look(0), longest: 0.3) { nil } == .unknown)
-        #expect(try await ScreenReaction.wait(from: nil, longest: 0.3) { look(1) } == .unknown)
+        #expect(try await ScreenReaction.wait(from: look(0), pace: .typing) { look(0) } == .unchanged)
+        #expect(try await ScreenReaction.wait(from: look(0), pace: .typing) { nil } == .unknown)
+        #expect(try await ScreenReaction.wait(from: nil, pace: .typing) { look(1) } == .unknown)
     }
 
     @Test("Stopping ctrl ends the wait for an effect at once")
@@ -3100,7 +3143,7 @@ struct CtrlAgentTests {
                 ))
             }
 
-            func captureAfterPointer(maxEdge: Int?, jpegQuality: Double) -> ScreenCaptureOutcome {
+            func captureAfterAction(pace: ScreenReaction.Pace?, showsPointer: Bool, maxEdge: Int?, jpegQuality: Double) -> ScreenCaptureOutcome {
                 captureScreen(scope: "window", appName: nil, maxEdge: maxEdge, jpegQuality: jpegQuality)
             }
 

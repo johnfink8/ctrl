@@ -68,7 +68,7 @@ public struct CapturedScreenContext: Sendable {
     public var captureMs: Double
     /// The mouse pointer is in the picture.
     public var showsPointer: Bool
-    /// Whether the click before it had a visible effect. Nil for a picture that wasn't taken after one.
+    /// Whether the action before it had a visible effect. Nil for a picture that wasn't taken after one.
     public var reaction: ScreenReaction.Outcome?
 
     public init(
@@ -121,9 +121,12 @@ public protocol DesktopEnvironment: Sendable {
         maxEdge: Int?,
         jpegQuality: Double
     ) async -> ScreenCaptureOutcome
-    /// What the screen shows once the last pointer action has had its effect, with the mouse pointer in it: the whole display if the action was
-    /// aimed at a picture of that, else the window in front.
-    func captureAfterPointer(maxEdge: Int?, jpegQuality: Double) async -> ScreenCaptureOutcome
+    /// Notes how the view looks right before an action, so that `captureAfterAction` can tell when it has had its effect. The element is the one
+    /// it is about, if any. `pointerAction` does this by itself.
+    func willAct(tableID: String?, elementID: Int?) async
+    /// What the screen shows once the last action has had its effect: the window it was in, or the whole display for a click aimed at a picture
+    /// of that. Doesn't wait for an effect without a `pace`.
+    func captureAfterAction(pace: ScreenReaction.Pace?, showsPointer: Bool, maxEdge: Int?, jpegQuality: Double) async -> ScreenCaptureOutcome
     func captureAndDeliverImage(
         scope: String,
         appName: String?,
@@ -215,7 +218,8 @@ public extension DesktopEnvironment {
     ) async -> ScreenCaptureOutcome {
         .failed("Screen capture unavailable in this environment.")
     }
-    func captureAfterPointer(maxEdge: Int?, jpegQuality: Double) async -> ScreenCaptureOutcome {
+    func willAct(tableID: String?, elementID: Int?) async {}
+    func captureAfterAction(pace: ScreenReaction.Pace?, showsPointer: Bool, maxEdge: Int?, jpegQuality: Double) async -> ScreenCaptureOutcome {
         .failed("Screen capture unavailable in this environment.")
     }
     func captureAndDeliverImage(
@@ -410,23 +414,31 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         )
     }
 
-    /// The view the last click or drag that went through was made in, and how it looked just before, with the pointer already in place.
-    private var pointed: (display: Bool, before: ScreenReaction.Look?)?
+    /// The view the last action was made in, and how it looked just before. For a click that is with the pointer already in place.
+    private var acted: (scope: CaptureScope, before: ScreenReaction.Look?)?
 
-    public func captureAfterPointer(maxEdge: Int?, jpegQuality: Double) async -> ScreenCaptureOutcome {
-        guard let pointed else { return .failed("Nothing was clicked yet.") }
-        let reaction: ScreenReaction.Outcome
-        do {
-            reaction = try await ScreenReaction.wait(from: pointed.before) {
-                await capturer.captureLook(scope: pointed.display ? .display(nil) : .frontmostWindow)
-            }
-        } catch {
-            return .failed("ctrl was stopped before it was taken.")
+    public func willAct(tableID: String?, elementID: Int?) async {
+        guard !executor.dryRun else { return }
+        var scope = CaptureScope.frontmostWindow
+        // The controls of an app can be used while another one is in front.
+        if let tableID, let elementID, let pid = tables.lookup(table: tableID, n: elementID)?.snapshot.pid, pid != Apps.frontmost?.processIdentifier {
+            scope = .appWindow(pid: pid)
         }
-        if reaction == .unknown { CtrlLogger.shared.warn("pointer", "could not tell whether the click changed anything") }
-        let look = await takePicture(
-            scope: pointed.display ? "display" : "window", appName: nil, maxEdge: maxEdge, jpegQuality: jpegQuality, showsPointer: true
-        )
+        acted = (scope, await capturer.captureLook(scope: scope))
+    }
+
+    public func captureAfterAction(pace: ScreenReaction.Pace?, showsPointer: Bool, maxEdge: Int?, jpegQuality: Double) async -> ScreenCaptureOutcome {
+        guard let acted else { return .failed("Nothing was done on the screen yet.") }
+        var reaction: ScreenReaction.Outcome?
+        if let pace {
+            do {
+                reaction = try await ScreenReaction.wait(from: acted.before, pace: pace) { await capturer.captureLook(scope: acted.scope) }
+            } catch {
+                return .failed("ctrl was stopped before it was taken.")
+            }
+            if reaction == .unknown { CtrlLogger.shared.warn("pointer", "could not tell whether the action changed anything") }
+        }
+        let look = await takePicture(of: acted.scope, maxEdge: maxEdge, jpegQuality: jpegQuality, showsPointer: showsPointer)
         guard case .captured(var shot) = look else { return look }
         shot.reaction = reaction
         return .captured(shot)
@@ -438,36 +450,26 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         maxEdge: Int?,
         jpegQuality: Double
     ) async -> ScreenCaptureOutcome {
-        await takePicture(scope: scope, appName: appName, maxEdge: maxEdge, jpegQuality: jpegQuality, showsPointer: false)
+        if let appName, !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let found = BrowserInspector.findRunningBrowserApp(appName) ?? Apps.find(appName) else {
+                return .failed("Running app '\(appName)' not found.")
+            }
+            return await takePicture(of: .appWindow(pid: found.processIdentifier), maxEdge: maxEdge, jpegQuality: jpegQuality)
+        }
+        return await takePicture(of: scope.lowercased() == "display" ? .display(nil) : .frontmostWindow, maxEdge: maxEdge, jpegQuality: jpegQuality)
     }
 
     private func takePicture(
-        scope rawScope: String,
-        appName: String?,
-        maxEdge: Int?,
-        jpegQuality: Double,
-        showsPointer: Bool
+        of scope: CaptureScope, maxEdge: Int?, jpegQuality: Double, showsPointer: Bool = false
     ) async -> ScreenCaptureOutcome {
         guard ScreenCapturer.hasPermission else {
             return .failed("Screen Recording permission is not granted. Open ctrl Settings → Safety & Permissions to enable Screen Recording.")
         }
         let own = ProcessInfo.processInfo.processIdentifier
-        let scope: CaptureScope
-        var targetApp: NSRunningApplication? = nil
-
-        if let appName, !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            guard let found = BrowserInspector.findRunningBrowserApp(appName) ?? Apps.find(appName) else {
-                return .failed("Running app '\(appName)' not found.")
-            }
-            targetApp = found
-            scope = .appWindow(pid: found.processIdentifier)
-        } else if rawScope.lowercased() == "display" {
-            scope = .display(nil)
-        } else {
-            if let front = Apps.frontmost, front.processIdentifier != own {
-                targetApp = front
-            }
-            scope = .frontmostWindow
+        let targetApp: NSRunningApplication? = switch scope {
+        case .appWindow(let pid): NSRunningApplication(processIdentifier: pid)
+        case .frontmostWindow: Apps.frontmost.flatMap { $0.processIdentifier == own ? nil : $0 }
+        case .display, .region: nil
         }
 
         do {
@@ -861,7 +863,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         default:
             return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "Unknown pointer action '\(action)'; expected click, double_click, right_click, or drag.", via: "none")
         }
-        if done.ok { pointed = (display, before) }
+        if done.ok { acted = (display ? .display(nil) : .frontmostWindow, before) }
         return done
     }
 
@@ -2071,8 +2073,9 @@ public actor TurnCoordinator {
             persistTurnSafe(role: "assistant", content: response.content, calls: response.toolCalls)
             await save()
 
-            /// The last click or drag of this step that went through.
-            var clicked: String?
+            /// What this step did on the screen that ctrl gets a picture of, and how long that may take to show. A click counts more than what
+            /// comes after it, because ctrl has to see where it landed.
+            var shown: (what: String, byPointer: Bool, pace: ScreenReaction.Pace?)?
             // Execute each tool call; EVERY early exit balances all remaining tool calls in history!
             for (idx, call) in response.toolCalls.enumerated() {
                 let remaining = Array(response.toolCalls.dropFirst(idx))
@@ -2142,14 +2145,28 @@ public actor TurnCoordinator {
                 }
 
                 // Dispatch tool execution — all errors become structured JSON ToolResults!
+                let pace = Self.paceOnScreen(of: call)
+                let isShown = pace != nil && ((try? call.arguments.optionalBool("picture")) ?? nil) != false
+                if isShown, call.name != "pointer" {
+                    await environment.willAct(
+                        tableID: (try? call.arguments.optionalString("table_id")) ?? nil, elementID: (try? call.arguments.optionalInt("element_id")) ?? nil
+                    )
+                }
                 let toolStart = DispatchTime.now().uptimeNanoseconds
                 let dispatched = await runTool(
                     call,
                     inputSource: inputSource
                 )
-                if call.name == "pointer", dispatched.ok {
-                    let more = remaining.count > 1 ? " and the rest of that step" : ""
-                    clicked = dispatched.detail + more
+                if isShown, dispatched.ok {
+                    let byPointer = call.name == "pointer"
+                    if byPointer || shown?.byPointer != true {
+                        let more = remaining.count > 1 ? " and the rest of that step" : ""
+                        shown = ((byPointer ? dispatched.detail : call.name) + more, byPointer, pace)
+                    }
+                    shown?.pace = pace
+                } else if isShown {
+                    // The view before this one that failed already has what the earlier ones did.
+                    shown?.pace = nil
                 }
                 toolTimes.append("\(call.name):\(elapsedMs(since: toolStart))ms\(dispatched.backgroundID.map { "(\($0))" } ?? "")")
                 if !dispatched.ok { lastStepHadFailure = true }
@@ -2189,10 +2206,14 @@ public actor TurnCoordinator {
             for work in finishedMeanwhile { takeIn(work.outcome) }
 
             // Taken only now, so that it also shows what later calls of the step did, and none of them is aimed at a picture the model hasn't seen.
-            if let clicked, !Task.isCancelled, !(await environment.isDryRun) {
-                let look = await lookAfterPointer(clicked)
+            if let shown, !Task.isCancelled, !(await environment.isDryRun) {
+                let look = await lookAfterAction(shown.what, byPointer: shown.byPointer, pace: shown.pace)
                 takeIn(look)
-                if !look.ok { thread.appendUserFeedback("System note: There is no picture of the screen after \(clicked): \(look.detail)") }
+                if !look.ok {
+                    thread.appendUserFeedback("System note: There is no picture of the screen after \(shown.what): \(look.detail)")
+                } else if look.reusedScreenshot {
+                    thread.appendUserFeedback(look.detail)
+                }
             }
             // Screenshots go after all tool responses.
             attachScreenshots()
@@ -2227,6 +2248,21 @@ public actor TurnCoordinator {
         case "menu_bar": return action != "click"
         case "ax_text": return action == "read"
         default: return false
+        }
+    }
+
+    /// How long to wait for what a call does on the screen. Nil for calls that don't click, type, scroll or use a control there.
+    static func paceOnScreen(of call: ToolCall) -> ScreenReaction.Pace? {
+        switch call.name {
+        case "pointer", "ax_press": .press
+        // Return, space and shortcuts can set off anything. Tab, escape, arrows and the like only do something at once.
+        case "key_chord":
+            Keys.canonicalChordSet(((try? call.arguments.optionalString("keys")) ?? nil).flatMap(Keys.parseCombo) ?? [])
+                .isDisjoint(with: ["return", "space", "cmd", "control"]) ? .typing : .press
+        case "menu_bar", "ax_text": canFinishLater(call) ? nil : call.name == "ax_text" ? .typing : .press
+        case "ax_set_value": ((try? call.arguments.optionalBool("submit")) ?? nil) == true ? .press : .typing
+        case "type_text", "scroll": .typing
+        default: nil
         }
     }
 
@@ -3287,21 +3323,28 @@ public actor TurnCoordinator {
         return DispatchOutcome(ok: false, detail: res.detail, json: encodeToolJSON(obj))
     }
 
-    /// Shows the model what its click or drag did, and where the pointer went. `what` says what the picture was taken after.
-    private func lookAfterPointer(_ what: String) async -> DispatchOutcome {
-        switch await environment.captureAfterPointer(
-            maxEdge: config.longestPictureEdge, jpegQuality: config.jpegQuality
+    /// Shows the model what it did on the screen, and where the pointer went if it clicked. `what` says what the picture was taken after.
+    private func lookAfterAction(_ what: String, byPointer: Bool, pace: ScreenReaction.Pace?) async -> DispatchOutcome {
+        switch await environment.captureAfterAction(
+            pace: pace, showsPointer: byPointer, maxEdge: config.longestPictureEdge, jpegQuality: config.jpegQuality
         ) {
         case .failed(let reason):
             return DispatchOutcome(ok: false, detail: reason, json: "")
         case .captured(let shot):
-            let pointer = shot.showsPointer ? "with the mouse pointer" : "the mouse pointer is outside it"
+            if !byPointer, !shot.frameHash.isEmpty, let known = activeShotsByHash[shot.frameHash],
+               await environment.touchShot(id: known, refreshedFrom: shot.shotID) {
+                return DispatchOutcome(
+                    ok: true, detail: "System note: After \(what), the screen looks exactly as in \(known).", json: "",
+                    readSensitive: SafetyGate.isMessagingApp(appName: shot.appName, bundleID: shot.bundleID), reusedScreenshot: true
+                )
+            }
+            let pointer = !byPointer ? "" : shot.showsPointer ? ", with the mouse pointer" : ", the mouse pointer is outside it"
             let effect = switch shot.reaction {
-            case .unchanged: ", no visible change after \(Int(ScreenReaction.longest)) seconds"
+            case .unchanged: pace.map { ", no visible change after \(Int($0.longest)) second\($0.longest == 1 ? "" : "s")" } ?? ""
             case .unknown: ", could not tell whether anything changed"
             case .changed, nil: ""
             }
-            let caption = "[Screenshot \(shot.shotID) of \(shot.appName ?? "the screen") after \(what), \(pointer)\(effect) (\(positions(in: shot)), cropped=\(shot.cropped), redacted_secure_fields=\(shot.redactedFieldCount))]"
+            let caption = "[Screenshot \(shot.shotID) of \(shot.appName ?? "the screen") after \(what)\(pointer)\(effect) (\(positions(in: shot)), cropped=\(shot.cropped), redacted_secure_fields=\(shot.redactedFieldCount))]"
             return DispatchOutcome(
                 ok: true, detail: shot.shotID, json: "",
                 readSensitive: SafetyGate.isMessagingApp(appName: shot.appName, bundleID: shot.bundleID),

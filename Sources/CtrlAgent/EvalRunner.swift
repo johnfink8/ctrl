@@ -234,10 +234,10 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
         ))
     }
 
-    public func captureAfterPointer(maxEdge: Int?, jpegQuality: Double) -> ScreenCaptureOutcome {
-        let look = captureScreen(scope: "after pointer", appName: nil, maxEdge: maxEdge, jpegQuality: jpegQuality)
+    public func captureAfterAction(pace: ScreenReaction.Pace?, showsPointer: Bool, maxEdge: Int?, jpegQuality: Double) -> ScreenCaptureOutcome {
+        let look = captureScreen(scope: "after action", appName: nil, maxEdge: maxEdge, jpegQuality: jpegQuality)
         guard case .captured(var shot) = look else { return look }
-        shot.showsPointer = pointerInPicture
+        shot.showsPointer = showsPointer && pointerInPicture
         shot.reaction = reaction
         return .captured(shot)
     }

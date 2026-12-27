@@ -305,4 +305,16 @@ struct BackgroundWorkTests {
         #expect(ScreenChangeLog.change(from: ["a", "b"], to: ["a", "c", "d"]) == (1, 2))
         #expect(ScreenChangeLog.change(from: ["b", "b"], to: ["b"]) == (1, 0))
     }
+
+    @Test("How long ctrl waits for what an action does: long for whatever can set off anything, short for typing and scrolling", arguments: [
+        ("ax_press", "{}", ScreenReaction.Pace.press), ("key_chord", #"{"keys":"Return"}"#, .press), ("key_chord", #"{"keys":"shift+⌘+t"}"#, .press),
+        ("key_chord", #"{"keys":"spacebar"}"#, .press),
+        ("key_chord", #"{"keys":"escape"}"#, .typing), ("key_chord", #"{"keys":"shift+tab"}"#, .typing), ("pointer", #"{"action":"click"}"#, .press),
+        ("menu_bar", #"{"action":"click"}"#, .press), ("ax_set_value", #"{"submit":true}"#, .press),
+        ("ax_set_value", "{}", .typing), ("type_text", "{}", .typing), ("scroll", "{}", .typing), ("ax_text", #"{"action":"insert"}"#, .typing),
+        ("ax_text", #"{"action":"read"}"#, nil), ("menu_bar", #"{"action":"list"}"#, nil), ("look_at_screen", "{}", nil), ("open_app", "{}", nil),
+    ] as [(String, String, ScreenReaction.Pace?)])
+    func paceOfActions(tool: String, arguments: String, pace: ScreenReaction.Pace?) throws {
+        #expect(TurnCoordinator.paceOnScreen(of: try ToolCall.parse(id: "c", name: tool, rawArguments: arguments)) == pace)
+    }
 }

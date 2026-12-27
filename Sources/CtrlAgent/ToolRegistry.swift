@@ -9,7 +9,7 @@ public enum ToolRegistry {
         tool(
             "ax_press",
             "Press a button, tab, link, checkbox or menu item listed as `#N` in an accessibility (AX) table. More reliable than `pointer`, so use it whenever the control is listed.",
-            ["table_id": tableID, "element_id": elementID],
+            ["table_id": tableID, "element_id": elementID, "picture": picture],
             required: ["table_id", "element_id"]
         ),
         tool(
@@ -21,6 +21,7 @@ public enum ToolRegistry {
                 "text": string("What to enter."),
                 "mode": choice(["replace", "append", "insert_at_cursor"], "`replace` (default) clears the field first, `append` adds at the end."),
                 "submit": yesNo("Press Return afterwards. Default false."),
+                "picture": picture,
             ],
             required: ["table_id", "element_id", "text"]
         ),
@@ -50,6 +51,7 @@ public enum ToolRegistry {
                 "at_line_end": yesNo("For insert with `after_text` or `line`: insert at the end of that line."),
                 "entire_field": yesNo("For copy: the whole text instead of the selection."),
                 "to_clipboard": yesNo("For copy: also put it on the clipboard. Default true."),
+                "picture": picture,
             ],
             required: ["action", "table_id", "element_id"]
         ),
@@ -128,12 +130,12 @@ public enum ToolRegistry {
         tool(
             "key_chord",
             "Press a keyboard shortcut or a single key, e.g. `cmd+l`, `cmd+shift+t`, `option+left`, `shift+home`, `return`, `escape`, `up`, `home`, `end`, `pageup`, `pagedown`, `forwarddelete`, `volumeup`, `volumedown`, `mute`.",
-            ["keys": string("The keys, joined by `+`."), "repeat": integer("How often to press it (1 to 20, default 1).")],
+            ["keys": string("The keys, joined by `+`."), "repeat": integer("How often to press it (1 to 20, default 1)."), "picture": picture],
             required: ["keys"]
         ),
         tool(
             "look_at_screen",
-            "Take a screenshot to see for yourself what the other tools can't tell you: images, charts, canvases, layout, controls that are not listed. Returns a `shot_id` for `pointer`, with positions from 0 to 1000 across and down (`norm1000`) unless it says otherwise.",
+            "Take a screenshot to see the screen for yourself. It is quick, so look whenever it helps. Returns a `shot_id` for `pointer`, with positions from 0 to 1000 across and down (`norm1000`) unless it says otherwise.",
             [
                 "scope": choice(["window", "display"], "The active window (default), or the whole screen."),
                 "app": string("The window of this running app, by name or bundle ID."),
@@ -147,6 +149,7 @@ public enum ToolRegistry {
                 "app": string("A running app, by name or bundle ID. Default: the frontmost app."),
                 "filter": string("For list: only commands with this word, e.g. `window`."),
                 "path": string("For click: the way to the command, e.g. `File > New Tab`."),
+                "picture": picture,
             ],
             required: ["action"]
         ),
@@ -174,7 +177,7 @@ public enum ToolRegistry {
         ),
         tool(
             "pointer",
-            "Click or drag at a position in a `look_at_screen` picture, only for what `ax_press`, `ax_set_value`, `browser` and `menu_bar` cannot reach. Positions are only good for the view they were taken from: after switching apps, scrolling or any other change it refuses, and gives you a fresh picture (`refreshed_shot_id`) to go on from. Afterwards you get a picture with the mouse pointer in it, taken once something has changed, or after \(Int(ScreenReaction.longest)) seconds. Look again only if the app needs longer.",
+            "Click or drag at a position in a `look_at_screen` picture, only for what `ax_press`, `ax_set_value`, `browser` and `menu_bar` cannot reach. Positions are only good for the view they were taken from: after switching apps, scrolling or any other change it refuses, and gives you a fresh picture (`refreshed_shot_id`) to go on from. The picture afterwards also shows the mouse pointer.",
             [
                 "action": choice(["click", "double_click", "right_click", "drag"]),
                 "shot_id": string("The picture, e.g. `s1`. Default: the latest."),
@@ -182,6 +185,7 @@ public enum ToolRegistry {
                 "y": number("Position down, 0 to 1000 for `norm1000`."),
                 "to_x": number("For drag: where to, across."),
                 "to_y": number("For drag: where to, down."),
+                "picture": picture,
             ],
             required: ["action", "x", "y"]
         ),
@@ -212,6 +216,7 @@ public enum ToolRegistry {
             [
                 "direction": choice(["down", "up", "bottom", "top"]),
                 "pages": integer("How many pages (default 1, or 12 for bottom and top)."),
+                "picture": picture,
             ],
             required: ["direction"]
         ),
@@ -251,7 +256,7 @@ public enum ToolRegistry {
         tool(
             "type_text",
             "Type text into whatever has the keyboard. If the field is listed in an AX table, use `ax_set_value` instead.",
-            ["text": string("What to type.")],
+            ["text": string("What to type."), "picture": picture],
             required: ["text"]
         ),
         tool(
@@ -295,6 +300,7 @@ public enum ToolRegistry {
 
     private static let tableID = string("The table's id, from its header, e.g. `e1`.")
     private static let elementID = integer("The N of its `#N`.")
+    private static let picture = yesNo("Default true: you get a picture of what it did. False if you don't need to see that.")
 
     private static func tool(_ name: String, _ description: String, _ parameters: [String: JSONValue], required: [String] = []) -> ToolDefinition {
         ToolDefinition(name: name, description: description, parameters: [
