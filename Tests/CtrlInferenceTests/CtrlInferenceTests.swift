@@ -1,5 +1,5 @@
 import CtrlCore
-import CtrlInference
+@testable import CtrlInference
 import Foundation
 import Testing
 import os
@@ -751,5 +751,144 @@ struct CtrlInferenceTests {
     ])
     func refusedForItsLength(code: Int, body: String, tooLong: Bool) {
         #expect(InferenceError.httpStatus(code, body).isTooLong == tooLong)
+    }
+
+    /// A server that keeps pictures, as sfnx does, or only looks as if it did.
+    private final class PictureServer: @unchecked Sendable {
+        enum Kind { case keepsPictures, hasNoFiles, ignoresIDs, hasNoFilesAndIgnoresIDs, isFull }
+        private let lock = NSLock()
+        private var kept: [String: Data] = [:]
+        private var log: [(path: String, whole: Int, named: Int)] = []
+        private var kind: Kind
+        private var failures: [Int] = []
+        private var garbled = false
+
+        init(_ kind: Kind) { self.kind = kind }
+
+        var uploads: Int { lock.withLock { log.count { $0.path == "POST files" } } }
+        /// The pictures in each request for an answer: how many were sent whole, and how many by id.
+        var asked: [[Int]] { lock.withLock { log.filter { $0.path == "POST completions" }.map { [$0.whole, $0.named] } } }
+        func forgetEverything(then kind: Kind = .keepsPictures) { lock.withLock { kept = [:]; self.kind = kind; log = [] } }
+        func failOnce(with status: Int) { lock.withLock { failures.append(status) } }
+        func garbleNextList() { lock.withLock { garbled = true } }
+
+        func client(url: String = "http://127.0.0.1:8080/v1") -> OpenAIClient {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.protocolClasses = [MockURLProtocol.self]
+            MockURLProtocol.handler = { [self] in try answer($0) }
+            return OpenAIClient(baseURL: URL(string: url)!, sessionConfiguration: cfg)
+        }
+
+        private func answer(_ req: URLRequest) throws -> (HTTPURLResponse, Data) {
+            let body = req.httpBodyStream?.readAll() ?? req.httpBody ?? Data()
+            return try lock.withLock {
+                let path = "\(req.httpMethod ?? "GET") \(req.url!.lastPathComponent)"
+                func reply(_ status: Int, _ text: String) -> (HTTPURLResponse, Data) {
+                    (HTTPURLResponse(url: req.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!, Data(text.utf8))
+                }
+                if path.hasSuffix("files") {
+                    if [.hasNoFiles, .hasNoFilesAndIgnoresIDs].contains(kind) { return reply(404, #"{"error":{"message":"not found"}}"#) }
+                    if path.hasPrefix("GET"), garbled { garbled = false; throw URLError(.cannotParseResponse) }
+                    if path.hasPrefix("GET") { return reply(200, #"{"object":"list","data":[]}"#) }
+                    log.append((path, 0, 0))
+                    if kind == .isFull { return reply(400, #"{"error":{"message":"full","param":"file","code":"storage_limit_exceeded"}}"#) }
+                    #expect(req.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("multipart/form-data; boundary=") == true)
+                    let start = try #require(body.range(of: Data("image/jpeg\r\n\r\n".utf8))).upperBound
+                    let end = try #require(body.range(of: Data("\r\n--".utf8), options: .backwards)).lowerBound
+                    #expect(body.range(of: Data("name=\"purpose\"\r\n\r\nvision\r\n".utf8)) != nil)
+                    let id = "file-\(log.count)-\(kept.count)"
+                    kept[id] = Data(body[start..<end])
+                    return reply(200, #"{"id":"\#(id)","bytes":\#(end - start)}"#)
+                }
+                let root = try #require(try JSONDecoder().decode(JSONValue.self, from: body).objectValue)
+                let parts = root["messages"]?.arrayValue?.flatMap { $0.objectValue?["content"]?.arrayValue ?? [] }.compactMap(\.objectValue) ?? []
+                let ids = parts.compactMap { $0["file"]?.objectValue?["file_id"]?.stringValue }
+                if root["max_tokens"]?.coercedInt != 1 { log.append((path, parts.count { $0["image_url"] != nil }, ids.count)) }
+                if !failures.isEmpty { return reply(failures.removeFirst(), "busy") }
+                if ![.ignoresIDs, .hasNoFilesAndIgnoresIDs].contains(kind), let gone = ids.first(where: { kept[$0] == nil }) {
+                    return reply(400, #"{"error":{"message":"no uploaded file \#(gone)","param":"messages[0].content[0].file.file_id","code":"\#(kind == .hasNoFiles ? "unsupported_parameter" : "file_not_found")"}}"#)
+                }
+                return reply(200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+            }
+        }
+    }
+
+    private func pictures(_ names: String...) -> [ChatMessage] {
+        names.map { .user([.text("The screen"), .imageJPEG(Data([0xFF, 0xD8, 0x0D, 0x0A] + $0.utf8))]) }
+    }
+
+    private let toServer = ChatRequestOptions(model: "m")
+
+    @Test("A server that keeps pictures gets each one once, and its id from then on")
+    func picturesGoOnce() async throws {
+        let server = PictureServer(.keepsPictures), client = server.client()
+        _ = try await client.chat(messages: [.userText("hi")], options: toServer)
+        #expect(server.asked == [[0, 0]])
+        _ = try await client.chat(messages: pictures("a", "b", "a"), options: toServer)
+        _ = try await client.chat(messages: pictures("a", "b", "a", "c"), options: toServer)
+        #expect(server.uploads == 3)
+        #expect(server.asked == [[0, 0], [0, 3], [0, 4]])
+    }
+
+    @Test("Pictures the server has deleted are sent again, and go along whole if it stopped keeping any")
+    func deletedPictures() async throws {
+        let server = PictureServer(.keepsPictures), client = server.client()
+        _ = try await client.chat(messages: pictures("a", "b"), options: toServer)
+        server.forgetEverything()
+        #expect(try await client.chat(messages: pictures("a", "b", "c"), options: toServer).content == "ok")
+        #expect(server.asked == [[0, 3], [0, 3]])
+        #expect(server.uploads == 4)
+
+        server.forgetEverything(then: .hasNoFiles)
+        #expect(try await client.chat(messages: pictures("a", "b", "c"), options: toServer).content == "ok")
+        #expect(server.asked == [[0, 3], [3, 0]])
+    }
+
+    @Test("A garbled answer to whether the server keeps pictures changes nothing")
+    func garbledCheck() async throws {
+        let server = PictureServer(.keepsPictures), client = server.client()
+        for _ in 0..<2 {
+            _ = try await client.chat(messages: pictures("a"), options: toServer)
+            client.keptPictures.withLock { $0.answer?.at = .distantPast }
+            server.garbleNextList()
+        }
+        #expect(server.asked == [[0, 1], [0, 1]])
+        #expect(server.uploads == 1)
+    }
+
+    @Test("Pictures go along whole once an older server runs there, which would leave out those it gets by id")
+    func olderServer() async throws {
+        let server = PictureServer(.keepsPictures), client = server.client()
+        _ = try await client.chat(messages: pictures("a"), options: toServer)
+        server.forgetEverything(then: .hasNoFilesAndIgnoresIDs)
+        client.keptPictures.withLock { $0.answer?.at = .distantPast }
+        _ = try await client.chat(messages: pictures("a"), options: toServer)
+        #expect(server.asked == [[1, 0]])
+    }
+
+    @Test("Pictures go along whole to a server that keeps none, would leave them out, has no room, or isn't the user's own", arguments: [
+        ("http://127.0.0.1:8080/v1", PictureServer.Kind.hasNoFiles, 0),
+        ("http://127.0.0.1:8080/v1", .ignoresIDs, 0),
+        ("http://127.0.0.1:8080/v1", .isFull, 2),
+        ("https://cloud.example.com/v1", .keepsPictures, 0),
+    ])
+    private func wholePictures(url: String, kind: PictureServer.Kind, uploads: Int) async throws {
+        let server = PictureServer(kind), client = server.client(url: url)
+        for _ in 0..<2 { _ = try await client.chat(messages: pictures("a", "b"), options: toServer) }
+        #expect(server.asked == [[2, 0], [2, 0]])
+        #expect(server.uploads == uploads)
+    }
+
+    @Test("After the server failed on named pictures, the next try sends them again")
+    func serverFailedOnPictures() async throws {
+        let server = PictureServer(.keepsPictures), client = server.client()
+        _ = try await client.chat(messages: pictures("a"), options: toServer)
+        server.failOnce(with: 503)
+        await #expect(throws: InferenceError.httpStatus(503, "busy")) {
+            _ = try await client.chat(messages: pictures("a"), options: toServer)
+        }
+        _ = try await client.chat(messages: pictures("a"), options: toServer)
+        #expect(server.uploads == 2)
+        #expect(server.asked == [[0, 1], [0, 1], [0, 1]])
     }
 }

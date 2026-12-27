@@ -1,3 +1,4 @@
+import CryptoKit
 import CtrlCore
 import Foundation
 import Synchronization
@@ -23,6 +24,7 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
     public let thinkingParameterStyle: ThinkingParameterStyle
     /// What this server calls the model's reasoning. It goes back under the same name.
     private let reasoningField = Mutex("reasoning_content")
+    let keptPictures = Mutex(KeptPictures())
     public let session: URLSession
 
     public init(
@@ -139,7 +141,8 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         stream: Bool,
         includeChatTemplateKwargs: Bool = true,
         isOpenAI: Bool = false,
-        reasoningField: String = "reasoning_content"
+        reasoningField: String = "reasoning_content",
+        pictureIDs: [SHA256Digest: String] = [:]
     ) throws -> Data {
         let model = options.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else {
@@ -147,7 +150,7 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         }
         var root: [String: JSONValue] = [
             "model": .string(model),
-            "messages": .array(messages.map { encodeMessage($0, reasoningField: reasoningField) }),
+            "messages": .array(messages.map { encodeMessage($0, reasoningField: reasoningField, pictureIDs: pictureIDs) }),
             "stream": .bool(stream),
         ]
         if includeChatTemplateKwargs {
@@ -186,17 +189,17 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
 
     // MARK: - Internals
 
-    private func endpoint(_ path: String) -> URL {
+    func endpoint(_ path: String) -> URL {
         baseURL.appendingPathComponent(path)
     }
 
-    private func applyAuthorization(to request: inout URLRequest) {
+    func applyAuthorization(to request: inout URLRequest) {
         if let apiKey {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
     }
 
-    private func performData(_ req: URLRequest) async throws -> (Data, URLResponse) {
+    func performData(_ req: URLRequest) async throws -> (Data, URLResponse) {
         do {
             return try await session.data(for: req)
         } catch {
@@ -214,21 +217,50 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         }
     }
 
-    private func runStream(
+    /// Asks with the pictures named by their ids, and sends them again if the server no longer has them: it deletes those that nobody
+    /// named for a while.
+    private func openStream(messages: [ChatMessage], tools: [ToolDefinition], options: ChatRequestOptions) async throws -> URLSession.AsyncBytes {
+        func ask(_ ids: [SHA256Digest: String]) async throws -> URLSession.AsyncBytes {
+            try await post(messages: messages, tools: tools, options: options, pictureIDs: ids)
+        }
+        let ids = try await pictureIDs(for: messages, options: options)
+        do {
+            return try await ask(ids)
+        } catch let error as InferenceError where !ids.isEmpty {
+            if case .httpStatus(500..., _) = error {
+                // The server may have failed at reading them.
+                forgetPictures(ids)
+                throw error
+            }
+            guard error.refusesPictureID else { throw error }
+            CtrlLogger.shared.info("inference", "The server no longer has some of \(ids.count) pictures, sending them again: \(error)")
+            forgetPictures(ids)
+        }
+        let newIDs = try await pictureIDs(for: messages, options: options)
+        do {
+            return try await ask(newIDs)
+        } catch let error as InferenceError where !newIDs.isEmpty && error.refusesPictureID {
+            CtrlLogger.shared.warn("inference", "The server refuses pictures it just took, so they go along whole: \(error)")
+            stopNamingPictures()
+        }
+        return try await ask([:])
+    }
+
+    private func post(
         messages: [ChatMessage],
         tools: [ToolDefinition],
         options: ChatRequestOptions,
-        continuation: AsyncThrowingStream<ChatStreamEvent, Error>.Continuation
-    ) async throws {
-        let includeThinkingKwargs = thinkingParameterStyle.shouldSendChatTemplateKwargs(for: baseURL)
+        pictureIDs: [SHA256Digest: String]
+    ) async throws -> URLSession.AsyncBytes {
         let body = try Self.encodeChatBody(
             messages: messages,
             tools: tools,
             options: options,
             stream: true,
-            includeChatTemplateKwargs: includeThinkingKwargs,
+            includeChatTemplateKwargs: thinkingParameterStyle.shouldSendChatTemplateKwargs(for: baseURL),
             isOpenAI: baseURL.host()?.lowercased() == "api.openai.com",
-            reasoningField: reasoningField.withLock { $0 }
+            reasoningField: reasoningField.withLock { $0 },
+            pictureIDs: pictureIDs
         )
         var req = URLRequest(url: endpoint("chat/completions"), timeoutInterval: options.silenceLimitSeconds)
         req.httpMethod = "POST"
@@ -237,7 +269,6 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         applyAuthorization(to: &req)
 
-        let tStart = DispatchTime.now().uptimeNanoseconds
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
             (bytes, response) = try await session.bytes(for: req)
@@ -253,6 +284,17 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
             for try await b in bytes { errData.append(b) }
             throw InferenceError.httpStatus(http.statusCode, String(decoding: errData, as: UTF8.self))
         }
+        return bytes
+    }
+
+    private func runStream(
+        messages: [ChatMessage],
+        tools: [ToolDefinition],
+        options: ChatRequestOptions,
+        continuation: AsyncThrowingStream<ChatStreamEvent, Error>.Continuation
+    ) async throws {
+        let tStart = DispatchTime.now().uptimeNanoseconds
+        let bytes = try await openStream(messages: messages, tools: tools, options: options)
 
         var parser = SSEParser()
         var content = ""
@@ -404,7 +446,7 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
         continuation.finish()
     }
 
-    private static func encodeMessage(_ msg: ChatMessage, reasoningField: String) -> JSONValue {
+    private static func encodeMessage(_ msg: ChatMessage, reasoningField: String, pictureIDs: [SHA256Digest: String]) -> JSONValue {
         switch msg {
         case .system(let text):
             return .object(["role": .string("system"), "content": .string(text)])
@@ -418,6 +460,7 @@ public final class OpenAIClient: InferenceClient, @unchecked Sendable {
                 case .text(let s):
                     return .object(["type": .string("text"), "text": .string(s)])
                 case .imageJPEG(let data):
+                    if !pictureIDs.isEmpty, let id = pictureIDs[SHA256.hash(data: data)] { return namedPicture(id: id) }
                     let b64 = data.base64EncodedString()
                     return .object([
                         "type": .string("image_url"),
