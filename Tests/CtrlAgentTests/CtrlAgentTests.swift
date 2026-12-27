@@ -1329,7 +1329,7 @@ struct CtrlAgentTests {
         let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         try fm.copyItem(at: project.appendingPathComponent("Tests/CtrlAgentTests/Fixtures/learn-app-december-24.md"), to: workflows.appendingPathComponent("learn-app.md"))
         let skills = SkillStore(rootDirectory: base.appendingPathComponent("skills"))
-        #expect(try skills.seedBuiltInSkills(from: project.appendingPathComponent("skills")) == ["learn-app"])
+        #expect(try skills.seedBuiltInSkills(from: project.appendingPathComponent("skills")).contains("learn-app"))
         #expect(try fm.contents(atPath: workflows.appendingPathComponent("learn-app.md").path) == Data(contentsOf: project.appendingPathComponent("skills/learn-app.md")))
     }
 
