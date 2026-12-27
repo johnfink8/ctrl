@@ -2967,7 +2967,7 @@ struct CtrlAgentTests {
         #expect(readToolMsg != nil, "Expected clipboard(read) tool output to include has_image:true")
     }
 
-    @Test("Stale screenshot coordinate guard: app switch, nav/scroll epoch, window identity/title/bounds/scroll drift, visual luma shift, and auto-recapture")
+    @Test("Stale screenshot coordinate guard: app switch, nav/scroll epoch, window identity/bounds/scroll drift, visual shift around the target, and auto-recapture")
     func staleScreenshotCoordinateGuardAndAutoRecapture() async throws {
         let baseBounds = CGRect(x: 100, y: 80, width: 1200, height: 800)
         let captured = ShotScreenState(
@@ -2977,7 +2977,6 @@ struct CtrlAgentTests {
             targetAppName: "Claude",
             cropped: true,
             windowNumber: 42,
-            windowTitle: "Ctrl commits review",
             windowBounds: baseBounds,
             scrollSignature: "0.000|0.250",
             navEpoch: 3
@@ -3004,11 +3003,11 @@ struct CtrlAgentTests {
         #expect(!ShotFreshnessGuard.evaluate(captured: displayCap, current: displaySwitched, shotID: "s1").isFresh)
 
         // Explicit off-frontmost capture of Safari while Terminal was frontmost -> bringing Safari to front is allowed
-        // (provided bounds/title/scroll/epoch still match)
+        // (provided bounds/scroll/epoch still match)
         let explicitSafari = ShotScreenState(
             frontmostPID: 50, frontmostAppName: "Terminal",
             targetPID: 60, targetAppName: "Safari",
-            cropped: true, windowNumber: 9, windowTitle: "Docs", windowBounds: baseBounds, scrollSignature: "0.000", navEpoch: 1
+            cropped: true, windowNumber: 9, windowBounds: baseBounds, scrollSignature: "0.000", navEpoch: 1
         )
         var safariNowFront = explicitSafari
         safariNowFront.frontmostPID = 60
@@ -3021,7 +3020,7 @@ struct CtrlAgentTests {
         let epochRes = ShotFreshnessGuard.evaluate(captured: captured, current: bumpedEpoch, shotID: "s1", lastNavReason: "scrolled page")
         #expect(!epochRes.isFresh && epochRes.staleReason?.contains("scrolled page") == true)
 
-        // 3. Different window of same app (windowNumber changed with identical bounds/title)
+        // 3. Different window of same app (windowNumber changed with identical bounds)
         var diffWin = captured
         diffWin.windowNumber = 99
         #expect(!ShotFreshnessGuard.evaluate(captured: captured, current: diffWin, shotID: "s1").isFresh)
@@ -3034,22 +3033,17 @@ struct CtrlAgentTests {
         movedWin.windowBounds = CGRect(x: 140, y: 80, width: 1200, height: 800)
         #expect(!ShotFreshnessGuard.evaluate(captured: captured, current: movedWin, shotID: "s1").isFresh)
 
-        // 5. Window title changed (conversation/tab switch inside same window)
-        var diffTitle = captured
-        diffTitle.windowTitle = "Timer watch subsystem review"
-        #expect(!ShotFreshnessGuard.evaluate(captured: captured, current: diffTitle, shotID: "s1").isFresh)
-
-        // 6. Scrollbar position changed
+        // 5. Scrollbar position changed
         var scrolled = captured
         scrolled.scrollSignature = "0.000|0.610"
         #expect(!ShotFreshnessGuard.evaluate(captured: captured, current: scrolled, shotID: "s1").isFresh)
 
-        // 7. Target window closed
+        // 6. Target window closed
         var closedWin = captured
         closedWin.windowBounds = nil
         #expect(!ShotFreshnessGuard.evaluate(captured: captured, current: closedWin, shotID: "s1").isFresh)
 
-        // 8. Visual luma-grid comparison: resolution-invariant 32×20 box averaging ignores 1280px vs 320px scale & clock ticks, catches real shifts!
+        // 7. Visual luma-grid comparison: resolution-invariant 32×20 box averaging ignores 1280px vs 320px scale & clock ticks, catches real shifts!
         let cols = ShotFreshnessGuard.defaultGridCols
         let rows = ShotFreshnessGuard.defaultGridRows
         let baseline = [UInt8](repeating: 40, count: cols * rows)
@@ -3109,10 +3103,11 @@ struct CtrlAgentTests {
         clockTick[cols - 2] = 220
         #expect(ShotFreshnessGuard.compareLumaGrids(before: baseline, after: clockTick, shotID: "s1", normPoint: (500, 900)) == .fresh)
 
-        // Global layout shift (>22% of frame) -> stale!
-        var bigShift = baseline
-        for i in 0..<(cols * rows / 3) { bigShift[i] = 200 }
-        #expect(!ShotFreshnessGuard.compareLumaGrids(before: baseline, after: bigShift, shotID: "s1", normPoint: (500, 900)).isFresh)
+        // Everything but the bottom of the window is new, such as another page over the same message field: the target is where it was
+        var newPage = baseline
+        for i in 0..<(cols * rows * 3 / 4) { newPage[i] = 200 }
+        #expect(ShotFreshnessGuard.compareLumaGrids(before: baseline, after: newPage, shotID: "s1", normPoint: (500, 900)) == .fresh)
+        #expect(!ShotFreshnessGuard.compareLumaGrids(before: baseline, after: newPage, shotID: "s1", normPoint: (500, 300)).isFresh)
 
         // Localized shift right at target (500, 900) -> stale even though small fraction of full frame!
         var localShift = baseline

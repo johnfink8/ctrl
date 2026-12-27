@@ -316,7 +316,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         let appName: String?
         let bundleID: String?
         var captureScope: CaptureScope
-        /// Deterministic capture-time screen state (frontmost app, window id/bounds/title, scroll offset, navEpoch).
+        /// Deterministic capture-time screen state (frontmost app, window id/bounds, scroll offset, navEpoch).
         var freshnessState: ShotScreenState
         /// 256×160 luma grid captured alongside the screenshot for silent visual layout-shift detection.
         var lumaGrid: [UInt8]?
@@ -364,7 +364,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             targetAppName: targetAppName,
             cropped: cropped,
             windowNumber: meta?.windowNumber,
-            windowTitle: meta?.title,
             windowBounds: meta?.bounds,
             scrollSignature: scrollSig,
             navEpoch: navEpoch
@@ -885,7 +884,7 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             }
         }
 
-        // Deterministic stale-screenshot guard (app switches, nav/scroll epochs, window identity/bounds/title, scrollbar drift).
+        // Deterministic stale-screenshot guard (app switches, nav/scroll epochs, window identity/bounds, scrollbar drift).
         if shot.freshnessState.navEpoch != navEpoch {
             let reason = ShotFreshnessGuard.evaluate(
                 captured: shot.freshnessState,
@@ -903,8 +902,8 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         }
         if let refusal = refusal(of: action, ends: ends, shot: shot) { return refusal }
 
-        // Lightweight (~20ms) area-averaged luma-grid verification catches silent in-window layout shifts,
-        // newly streamed content, or modals even when app/window title/bounds did not change.
+        // Lightweight (~20ms) area-averaged luma-grid verification catches silent layout shifts around the target,
+        // newly streamed content, or modals even when the app and window bounds did not change.
         // If a diff triggers, confirm once after 60 ms so transient hover/redraw flicker never causes false refusals.
         if !executor.dryRun, let beforeGrid = shot.lumaGrid {
             let normStart: (x: Double, y: Double) = coordinateSpace == .norm1000

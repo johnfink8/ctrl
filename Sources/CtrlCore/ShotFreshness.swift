@@ -3,7 +3,7 @@ import Foundation
 
 /// Deterministic snapshot of screen & window state captured alongside a `look_at_screen` screenshot.
 /// Compared against live OS state before any `pointer` coordinate resolves so stale clicks after
-/// app switches, window moves/resizes, tab/conversation switches, or scrolling are refused hard.
+/// app switches, window moves/resizes, or scrolling are refused hard.
 public struct ShotScreenState: Equatable, Sendable {
     public var frontmostPID: Int32?
     public var frontmostAppName: String?
@@ -11,7 +11,6 @@ public struct ShotScreenState: Equatable, Sendable {
     public var targetAppName: String?
     public var cropped: Bool
     public var windowNumber: Int?
-    public var windowTitle: String?
     public var windowBounds: CGRect?
     public var scrollSignature: String?
     public var navEpoch: Int
@@ -23,7 +22,6 @@ public struct ShotScreenState: Equatable, Sendable {
         targetAppName: String? = nil,
         cropped: Bool = true,
         windowNumber: Int? = nil,
-        windowTitle: String? = nil,
         windowBounds: CGRect? = nil,
         scrollSignature: String? = nil,
         navEpoch: Int = 0
@@ -34,7 +32,6 @@ public struct ShotScreenState: Equatable, Sendable {
         self.targetAppName = targetAppName
         self.cropped = cropped
         self.windowNumber = windowNumber
-        self.windowTitle = windowTitle
         self.windowBounds = windowBounds
         self.scrollSignature = scrollSignature
         self.navEpoch = navEpoch
@@ -57,7 +54,8 @@ public enum ShotFreshnessResult: Equatable, Sendable {
 }
 
 /// Deterministic, zero-LLM guard that rejects stale `pointer` coordinates whenever the frontmost app,
-/// navigation/scroll epoch, window identity/bounds/title, scroll offset, or visual luma layout changed.
+/// navigation/scroll epoch, window identity/bounds, scroll offset, or what the screen shows around the target changed.
+/// A new window title or change elsewhere in the window is no reason: the target can be exactly where it was.
 public enum ShotFreshnessGuard {
     public static let maxWindowBoundsDriftPt: Double = 4.0
 
@@ -87,8 +85,7 @@ public enum ShotFreshnessGuard {
             }
         }
 
-        // 3. Window vanished, switched to a different window of the same app, moved/resized,
-        //    changed title (tab/conversation/page navigation), or scrolled.
+        // 3. Window vanished, switched to a different window of the same app, moved/resized, or scrolled.
         let appLabel = captured.targetAppName ?? captured.frontmostAppName ?? "target app"
         if captured.cropped, captured.targetPID != nil, captured.windowBounds != nil, current.windowBounds == nil {
             return .stale(reason: "Stale screenshot '\(shotID)': target window of '\(appLabel)' is no longer on screen.")
@@ -112,12 +109,6 @@ public enum ShotFreshnessGuard {
             if drift > maxWindowBoundsDriftPt {
                 return .stale(reason: "Stale screenshot '\(shotID)': window moved or resized (\(Int(drift.rounded()))pt) since capture.")
             }
-        }
-
-        if let capTitle = captured.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !capTitle.isEmpty,
-           let curTitle = current.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !curTitle.isEmpty,
-           capTitle != curTitle {
-            return .stale(reason: "Stale screenshot '\(shotID)': window title changed from \"\(capTitle.prefix(60))\" to \"\(curTitle.prefix(60))\".")
         }
 
         if let capScroll = captured.scrollSignature, !capScroll.isEmpty,
@@ -177,8 +168,8 @@ public enum ShotFreshnessGuard {
         return out
     }
 
-    /// Compares two equal-sized area-averaged luma grids (default 32×20) to detect silent visual
-    /// layout shifts (modals, scrolled web content, newly streamed blocks moving the target) while
+    /// Compares two equal-sized area-averaged luma grids (default 32×20) around the target to detect silent
+    /// layout shifts there (modals, scrolled web content, newly streamed blocks moving the target) while
     /// tolerating capture-scale differences, blinking cursors, clock ticks, and subtle hover flicker.
     public static func compareLumaGrids(
         before: [UInt8],
@@ -189,23 +180,12 @@ public enum ShotFreshnessGuard {
         normPoint: (x: Double, y: Double),
         destNormPoint: (x: Double, y: Double)? = nil,
         pixelThreshold: Int = 22,
-        maxGlobalChangedFraction: Double = 0.22,
         maxLocalChangedFraction: Double = 0.50,
         localRadiusNorm: Double = 65.0
     ) -> ShotFreshnessResult {
         let total = cols * rows
         guard total > 0, before.count == total, after.count == total else {
             return .fresh
-        }
-
-        var globalChanged = 0
-        for i in 0..<total where abs(Int(before[i]) - Int(after[i])) > pixelThreshold {
-            globalChanged += 1
-        }
-        let globalFrac = Double(globalChanged) / Double(total)
-        if globalFrac > maxGlobalChangedFraction {
-            let pct = Int((globalFrac * 100.0).rounded())
-            return .stale(reason: "Stale screenshot '\(shotID)': screen visuals changed significantly (\(pct)% of frame) since capture.")
         }
 
         let pointsToCheck: [(label: String, pt: (x: Double, y: Double))] =

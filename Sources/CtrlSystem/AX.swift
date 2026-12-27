@@ -345,39 +345,22 @@ public enum Apps {
         return all.first(where: { $0.w >= 64 && $0.h >= 64 }) ?? all.first
     }
 
-    /// Frontmost real normal window metadata (bounds, CGWindowNumber, and title) for a given PID.
-    /// Falls back to AX main/focused window title when `kCGWindowName` is empty (common in Electron apps).
-    public static func activeWindowMeta(pid: pid_t) -> (bounds: CGRect, windowNumber: Int, title: String?)? {
+    /// Bounds and `CGWindowNumber` of the frontmost real normal window for a given PID.
+    public static func activeWindowMeta(pid: pid_t) -> (bounds: CGRect, windowNumber: Int)? {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
-        var firstAny: (bounds: CGRect, windowNumber: Int, title: String?)? = nil
-        var chosen: (bounds: CGRect, windowNumber: Int, title: String?)? = nil
+        var firstAny: (bounds: CGRect, windowNumber: Int)? = nil
         for w in info {
             guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
                   (w[kCGWindowLayer as String] as? Int) == 0,
                   let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
             let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
             let num = (w[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
-            let rawTitle = (w[kCGWindowName as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let title = (rawTitle?.isEmpty == false) ? rawTitle : nil
-            let entry = (bounds: rect, windowNumber: num, title: title)
-            if firstAny == nil { firstAny = entry }
-            if rect.width >= 64 && rect.height >= 64 {
-                chosen = entry
-                break
-            }
+            if rect.width >= 64 && rect.height >= 64 { return (rect, num) }
+            if firstAny == nil { firstAny = (rect, num) }
         }
-        guard var result = chosen ?? firstAny else { return nil }
-        if result.title == nil, AXPermission.trusted {
-            let root = AXNode.application(pid: pid, timeout: 0.04)
-            let axTitle = (root.node(kAXFocusedWindowAttribute)?.title ?? root.node(kAXMainWindowAttribute)?.title ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !axTitle.isEmpty {
-                result.title = axTitle
-            }
-        }
-        return result
+        return firstAny
     }
 
     /// Lightweight, bounded snapshot of visible scrollbar values in the app's active window so
