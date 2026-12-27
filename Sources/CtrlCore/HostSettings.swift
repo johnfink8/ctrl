@@ -11,6 +11,8 @@ public struct HostSettings: StoredSettings {
         "com.apple.Passwords",
     ]
 
+    /// Whether macOS starts the core when its user logs in.
+    public var startsAtLogin = true
     public var apiProtocol = APIProtocol.openAICompatible
     public var serverBaseURL = Ctrl.defaultServerURL
     public var modelID = Ctrl.defaultModelID
@@ -21,7 +23,13 @@ public struct HostSettings: StoredSettings {
     public var coordinateSpace = CoordinateSpace.norm1000
     /// Bundle IDs of apps ctrl never reads or controls, such as password managers.
     public var excludedBundleIDs = HostSettings.defaultExcludedBundleIDs
-    public var maxScreenshotEdge = 1280
+    /// Model servers shrink big pictures themselves, so most get them at their real size. Where positions are pixels they would then be those
+    /// of a picture ctrl doesn't have, so it sends one that is small enough to be left alone. Claude reads at most 2576 pixels, and refuses
+    /// a conversation with more than 20 pictures if one of them is longer than 3000.
+    public var longestPictureEdge: Int? {
+        if coordinateSpace == .pixels { return 1280 }
+        return apiProtocol == .anthropic ? 2576 : nil
+    }
     public var jpegQuality = 0.78
     public var ttsEnabled = true
     public var ttsBackend = TTSBackendChoice.paradee
@@ -39,6 +47,7 @@ public struct HostSettings: StoredSettings {
     public init(from decoder: Decoder) throws {
         self.init()
         let saved = try decoder.container(keyedBy: CodingKeys.self)
+        try saved.read(.startsAtLogin, into: &startsAtLogin)
         try saved.read(.apiProtocol, into: &apiProtocol)
         try saved.read(.serverBaseURL, into: &serverBaseURL)
         try saved.read(.modelID, into: &modelID)
@@ -47,7 +56,6 @@ public struct HostSettings: StoredSettings {
         try saved.read(.thinkingParameterStyle, into: &thinkingParameterStyle)
         try saved.read(.coordinateSpace, into: &coordinateSpace)
         try saved.read(.excludedBundleIDs, into: &excludedBundleIDs)
-        try saved.read(.maxScreenshotEdge, into: &maxScreenshotEdge)
         try saved.read(.jpegQuality, into: &jpegQuality)
         try saved.read(.ttsEnabled, into: &ttsEnabled)
         try saved.read(.ttsBackend, into: &ttsBackend)

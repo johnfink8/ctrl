@@ -13,8 +13,10 @@ public enum ClientMessage: Codable, Equatable, Sendable {
     case capturingVoice(Bool)
     /// The user finished without a new request, so anything waiting can go ahead.
     case resumeQueue
-    /// Nothing up to `through` is left to play. `heard` is the last sentence that played to its end.
-    case speechEnded(through: Int, heard: Int)
+    /// Nothing up to `through` is left to play. `heard` is the last sentence that played to its end, plus how much of the
+    /// next one did: 2.25 is all of sentence 2 and a quarter of 3. `userSpoke` says that the rest was dropped because the
+    /// user was speaking.
+    case speechEnded(through: Int, heard: Double, userSpoke: Bool = false)
     case testVoice
     case changeSettings(HostSettings)
     case refreshPermissions

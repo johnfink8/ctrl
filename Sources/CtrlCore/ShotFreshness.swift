@@ -146,10 +146,10 @@ public enum ShotFreshnessGuard {
         guard width > 0, height > 0, cols > 0, rows > 0 else { return [] }
         let p = bgraBytes.assumingMemoryBound(to: UInt8.self)
         var out = [UInt8](repeating: 0, count: cols * rows)
-        // Subsample within very large cells (stride <= 2px) to keep runtime under 0.3 ms on Retina buffers
-        // while still averaging tens to hundreds of pixels per cell.
-        let yStep = max(1, (height / rows) / 8)
-        let xStep = max(1, (width / cols) / 8)
+        // Large cells are sampled at most 4 px apart. Wider steps can fall into the rhythm of lines of text, and the same screen then looks
+        // changed at another size.
+        let yStep = min(4, max(1, (height / rows) / 8))
+        let xStep = min(4, max(1, (width / cols) / 8))
 
         for r in 0..<rows {
             let y0 = (r * height) / rows

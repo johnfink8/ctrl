@@ -16,6 +16,7 @@ struct SpeechPlayerTests {
         var ended: [String] = []
         var speaking: [Bool] = []
         var finishClip: (() -> Void)?
+        var progress = 0.0
     }
 
     init() {
@@ -25,7 +26,10 @@ struct SpeechPlayerTests {
             return true
         }
         player.onSpeechFailed = { [log] text, _ in log.failed.append(text) }
-        player.onEnded = { [log] id, heard in log.ended.append(heard == id ? "\(id) heard" : "\(id) cut off after \(heard)") }
+        player.integratedPlaybackProgress = { [log] in log.progress }
+        player.onEnded = { [log] id, heard, userSpoke in
+            log.ended.append(heard == Double(id) ? "\(id) heard" : "\(id) cut off after \(heard.formatted())\(userSpoke ? " by speaking" : "")")
+        }
         player.onSpeakingStateChanged = { [log] in log.speaking.append($0) }
     }
 
@@ -105,14 +109,13 @@ struct SpeechPlayerTests {
         #expect(log.ended.count == 1)
     }
 
-    @Test("A reply that arrives while the microphone hears something waits, and plays when that is over, whatever it was")
+    @Test("A reply that arrives while the microphone hears something waits, and plays if it was only a noise")
     func heldFromTheStart() async {
         player.hold()
         player.expect(lines(1...2))
         player.receive(clip(1), for: 1)
         #expect(!player.isSpeaking && player.hasPendingSpeech)
         #expect(log.played.isEmpty && log.speaking.isEmpty)
-        player.dropCutOff()
         player.release()
         #expect(player.isSpeaking)
         player.receive(clip(2), for: 2)
@@ -143,22 +146,41 @@ struct SpeechPlayerTests {
         #expect(log.speaking == [true, false, true, false])
     }
 
-    @Test("When the user really interrupts, the rest of that reply is dropped, and one they have not heard yet is kept")
+    @Test("Once the user has said something, all that is left to say is dropped and handed back to be read")
     func interruption() async {
-        player.expect(lines(1...3))
+        let replies = ["heard", "cut off", "never begun"].map { SpokenReply(id: UUID(), prompt: "question", text: $0) }
+        player.expect(lines(1...1), of: replies[0])
+        player.expect(lines(2...3), of: replies[1])
         player.receive(clip(1), for: 1)
         player.receive(clip(2), for: 2)
         await finishClip()
-        player.expect(lines(4...4))
+        log.progress = 0.4
         player.hold()
-        player.dropCutOff()
-        #expect(log.ended == ["3 cut off after 1"])
+        player.expect(lines(4...4), of: replies[2])
+        #expect(player.stop(userSpoke: true) == Array(replies[1...]))
+        #expect(log.ended == ["4 cut off after 1.4 by speaking"])
         player.receive(clip(3), for: 3)
         player.receive(clip(4), for: 4)
         player.release()
-        await finishClip()
-        #expect(log.played == ["Sentence 1. 1.5", "Sentence 2. 1.5", "Sentence 4. 1.5"])
-        #expect(log.ended == ["3 cut off after 1", "4 heard"])
+        #expect(log.played == ["Sentence 1. 1.5", "Sentence 2. 1.5"])
+        #expect(!player.isSpeaking && !player.hasPendingSpeech)
+
+        player.expect(lines(5...5))
+        player.receive(clip(5), for: 5)
+        #expect(log.played.last == "Sentence 5. 1.5")
+    }
+
+    @Test("A sentence that started over after a noise counts for as much as was heard of it at most")
+    func heardBeforeANoise() {
+        player.expect(lines(1...1))
+        player.receive(clip(1), for: 1)
+        log.progress = 0.6
+        player.hold()
+        player.release()
+        log.progress = 0.1
+        player.hold()
+        player.stop(userSpoke: true)
+        #expect(log.ended == ["1 cut off after 0.6 by speaking"])
     }
 
     @Test("Stopping while held leaves nothing to say afterwards")

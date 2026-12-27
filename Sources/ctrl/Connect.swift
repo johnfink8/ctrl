@@ -204,7 +204,7 @@ final class ConnectCommand {
     private var expected: Int?
 
     private func heard(_ lines: [SpokenLine]?) {
-        if let last = lines?.last { connection.send(.speechEnded(through: last.id, heard: last.id)) }
+        if let last = lines?.last { connection.send(.speechEnded(through: last.id, heard: Double(last.id))) }
     }
 
     private func save(_ audio: SpeechAudio, id: Int) {
@@ -221,7 +221,7 @@ final class ConnectCommand {
         case .deviceVoice: note("Sentence \(id) uses the client's own voice.")
         case .failed(let reason): note("No speech for sentence \(id): \(reason)")
         }
-        connection.send(.speechEnded(through: id, heard: id))
+        connection.send(.speechEnded(through: id, heard: Double(id)))
         if id == expected {
             expected = nil
             finish(true)

@@ -376,8 +376,6 @@ public struct ThreadSession: Sendable {
         Self.silentSeedReply(ttsEnabled: ttsEnabled)
     }
 
-    public var screenshotCount: Int { header.shots.count }
-
     /// Whether the model read or wrote this skill in the conversation as it is now.
     func holds(skill name: String) -> Bool {
         messages.contains { message in
@@ -389,40 +387,27 @@ public struct ThreadSession: Sendable {
         }
     }
 
-    /// Replaces older `.imageJPEG` parts in Zone 2 with a compact text placeholder between turns
-    /// (keeping the newest `keepRecent` screenshot(s)) so vision turns never blow context.
-    /// Returns the `shotID`s that were compacted so callers can clear reuse hashes for them.
-    @discardableResult
-    public mutating func compactOldScreenshots(keepRecent: Int = 1) -> [String] {
-        let keep = max(0, keepRecent)
-        guard header.shots.count > keep else { return [] }
-        let toCompact = header.shots.dropLast(keep)
-        header.shots.removeFirst(toCompact.count)
+    /// The screenshots that are still in the conversation, oldest first.
+    public var screenshotIDs: [String] { header.shots.map(\.id) }
 
-        var compactedIDs: [String] = []
+    /// Puts what ctrl wrote down about these screenshots in their place, by screenshot ID.
+    public mutating func replaceScreenshots(with notes: [String: String]) {
         var firstChanged: Int?
-        for entry in toCompact {
-            compactedIDs.append(entry.id)
-            guard entry.message < messages.count,
-                  case .user(let parts) = messages[entry.message] else { continue }
-            let replaced: [ContentPart] = parts.map { part in
-                switch part {
-                case .text:
-                    return part
-                case .imageJPEG:
-                    return .text("[Screenshot \(entry.id) compacted to save context; call look_at_screen for a fresh image.]")
-                }
-            }
-            messages[entry.message] = .user(replaced)
-            firstChanged = min(firstChanged ?? entry.message, entry.message)
+        for shot in header.shots {
+            guard let note = notes[shot.id], case .user(let parts) = messages[shot.message] else { continue }
+            messages[shot.message] = .user(parts.map { part in
+                guard case .imageJPEG = part else { return part }
+                return .text("[You let go of screenshot \(shot.id). What it showed, in your words: \(note)]")
+            })
+            firstChanged = min(firstChanged ?? shot.message, shot.message)
         }
+        header.shots.removeAll { notes[$0.id] != nil }
 
         // Claude rejects signed thinking once anything before it has changed.
         if let firstChanged {
             changed(from: firstChanged)
             dropSignedThinking(after: firstChanged)
         }
-        return compactedIDs
     }
 
     private mutating func dropSignedThinking(after first: Int) {

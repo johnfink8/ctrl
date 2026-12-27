@@ -362,10 +362,11 @@ public enum InferenceError: Error, LocalizedError, Equatable, CustomStringConver
         }
     }
 
-    /// Whether the conversation has outgrown what the model can read.
+    /// Whether the conversation has outgrown what the model can read. Claude also refuses many pictures at once if some are very large, which
+    /// its error calls "many-image requests".
     public var isTooLong: Bool {
         guard case .httpStatus(let code, let body) = self, code == 400 || code == 413 else { return false }
         let text = body.lowercased()
-        return code == 413 || text.contains("context") || text.contains("too long") || text.contains("too large")
+        return code == 413 || text.contains("context") || text.contains("too long") || text.contains("too large") || text.contains("many-image")
     }
 }

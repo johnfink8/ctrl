@@ -64,6 +64,7 @@ private final class FakeEngine: MicEngine, @unchecked Sendable {
 
     let voiceProcessingActive = true
     let playbackRMS = 0.0
+    let speechProgress = 0.0
     func playSpeech(_ wav: Data, rate: Float, onFinished: @escaping @Sendable () -> Void) -> Bool { true }
     func playCue(_ wav: Data, onFinished: @escaping @Sendable () -> Void) -> Bool { true }
     func stopPlayback() {}

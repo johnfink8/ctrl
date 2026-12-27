@@ -225,6 +225,8 @@ protocol MicEngine: AnyObject, Sendable {
     var isRunning: Bool { get }
     var voiceProcessingActive: Bool { get }
     var playbackRMS: Double { get }
+    /// How much of the latest `playSpeech` has been played, from 0 to 1.
+    var speechProgress: Double { get }
     func playSpeech(_ wav: Data, rate: Float, onFinished: @escaping @Sendable () -> Void) -> Bool
     func playCue(_ wav: Data, onFinished: @escaping @Sendable () -> Void) -> Bool
     func stopPlayback()
@@ -301,6 +303,8 @@ public final class MicStreamer {
     /// Whether macOS Voice Processing IO (hardware AEC) is actively enabled on the running engine.
     public var voiceProcessingActive: Bool { capture?.engine.voiceProcessingActive ?? false }
     public var currentPlaybackRMS: Double { capture?.engine.playbackRMS ?? 0 }
+    /// How much of the latest `playWAVData` has been played, from 0 to 1.
+    public var speechProgress: Double { capture?.engine.speechProgress ?? 0 }
 
     public convenience init() {
         self.init(makeEngine: { try VoiceMicEngine(options: $0, sink: $1, onConfigurationChange: $2) })
@@ -536,12 +540,19 @@ final class VoiceMicEngine: MicEngine, @unchecked Sendable {
     private let playbackLock = NSLock()
     private var playbackGeneration: UInt64 = 0
     private var _playbackRMS: Double = 0
+    private var speechFrames: AVAudioFrameCount = 0
     let voiceProcessingActive: Bool
 
     var playbackRMS: Double {
         playbackLock.lock()
         defer { playbackLock.unlock() }
         return _playbackRMS
+    }
+
+    var speechProgress: Double {
+        guard speechFrames > 0, let rendered = playerNode.lastRenderTime,
+              let time = playerNode.playerTime(forNodeTime: rendered) else { return 0 }
+        return min(max(Double(time.sampleTime) / Double(speechFrames), 0), 1)
     }
 
     var isRunning: Bool { engine?.isRunning ?? false }
@@ -682,6 +693,7 @@ final class VoiceMicEngine: MicEngine, @unchecked Sendable {
         guard let buffer = Self.decodeWAVToCanonicalFloatBuffer(data) else {
             return false
         }
+        if player === playerNode { speechFrames = buffer.frameLength }
 
         let rms = Self.floatBufferRMS(buffer)
         playbackLock.lock()

@@ -240,9 +240,26 @@ struct CtrlCoreTests {
         #expect(client == expectedClient)
     }
 
+    @Test("A picture keeps its real size unless a longest edge is asked for, and is never enlarged")
+    func frameSize() {
+        #expect(Mapping.frameSize(widthPt: 1728, heightPt: 1080, scale: 2, maxEdge: nil) == (3456, 2160))
+        #expect(Mapping.frameSize(widthPt: 1728, heightPt: 1080, scale: 2, maxEdge: 1280) == (1280, 800))
+        #expect(Mapping.frameSize(widthPt: 640, heightPt: 400, scale: 1, maxEdge: 1280) == (640, 400))
+
+        var settings = HostSettings()
+        #expect(settings.longestPictureEdge == nil)
+        settings.coordinateSpace = .pixels
+        #expect(settings.longestPictureEdge == 1280, "pixels have to be those of the picture the model sees")
+        settings.apiProtocol = .anthropic
+        #expect(settings.longestPictureEdge == 1280)
+        settings.coordinateSpace = .norm1000
+        #expect(settings.longestPictureEdge == 2576, "Claude refuses many pictures at once if one is longer than 3000")
+    }
+
     @Test("Every setting survives being saved and loaded, so a new one cannot be forgotten")
     func everySettingIsRead() throws {
         var host = HostSettings()
+        host.startsAtLogin = false
         host.apiProtocol = .anthropic
         host.serverBaseURL = URL(string: "http://elsewhere/v1")!
         host.modelID = "m"
@@ -251,7 +268,6 @@ struct CtrlCoreTests {
         host.thinkingParameterStyle = .standard
         host.coordinateSpace = .pixels
         host.excludedBundleIDs = ["a"]
-        host.maxScreenshotEdge = 3
         host.jpegQuality = 0.4
         host.ttsEnabled = false
         host.ttsBackend = .appleSystem

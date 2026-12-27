@@ -42,9 +42,11 @@ struct CtrlSystemTests {
         let click = exec.clickNorm1000(nx: 500, ny: 250, mapping: mapping)
         #expect(click.ok)
         #expect(click.via == "dry-run")
+        #expect(click.detail == "Dry-run: click(500,250)", "the model gets back the position it gave, not one in another scale")
         #expect(recorder.log.count == 3) // move, down, up
         #expect(recorder.log[1].0.x == 640.0)
         #expect(recorder.log[1].0.y == 200.0)
+        #expect(exec.dragNorm1000(from: (500, 250), to: (500, 300), mapping: mapping).detail == "Dry-run: drag(500,250 -> 500,300)")
 
         let locked = exec.keyChord("ctrl+cmd+q")
         #expect(!locked.ok)

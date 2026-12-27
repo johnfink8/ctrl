@@ -28,6 +28,10 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
     private var staleOnceKey: (tableID: String?, elementID: Int)?
     private var staleReplacementScreen: ScreenState?
     public private(set) var executedActions: [String] = []
+    public private(set) var pictureLimits: [Int?] = []
+    public private(set) var excludedAfterPointer: [[String]] = []
+    private var pointerInPicture = true
+    private var reaction = ScreenReaction.Outcome.changed
     public private(set) var heldReleaseCount = 0
     public var clipboardText: String = ""
     public var dryRunMode: Bool
@@ -50,6 +54,10 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
     }
 
     public func holdCommands(_ hold: Bool) { holdsCommands = hold }
+    /// Whether pictures taken after a click have the mouse pointer in them.
+    public func setPointerInPicture(_ inside: Bool) { pointerInPicture = inside }
+    /// Whether clicks have a visible effect.
+    public func setReaction(_ outcome: ScreenReaction.Outcome) { reaction = outcome }
     public func setActionSeconds(_ seconds: Double) { actionSeconds = seconds }
     /// What `open_url` finds in the browser.
     public func setOpenedPage(_ page: BrowserActionResult?) { openedPage = page }
@@ -211,7 +219,7 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
     public func captureScreen(
         scope: String,
         appName: String?,
-        maxEdge: Int,
+        maxEdge: Int?,
         jpegQuality: Double,
         excludedBundleIDs: [String]
     ) -> ScreenCaptureOutcome {
@@ -221,6 +229,7 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
         shotCounter += 1
         let sid = "s\(shotCounter)"
         executedActions.append("look_at_screen:\(scope):\(sid)")
+        pictureLimits.append(maxEdge)
         return .captured(CapturedScreenContext(
             shotID: sid,
             jpeg: nextJPEG,
@@ -234,6 +243,15 @@ public actor FixtureDesktopEnvironment: DesktopEnvironment {
             redactedFieldCount: 0,
             captureMs: 12.0
         ))
+    }
+
+    public func captureAfterPointer(maxEdge: Int?, jpegQuality: Double, excludedBundleIDs: [String]) -> ScreenCaptureOutcome {
+        excludedAfterPointer.append(excludedBundleIDs)
+        let look = captureScreen(scope: "after pointer", appName: nil, maxEdge: maxEdge, jpegQuality: jpegQuality, excludedBundleIDs: excludedBundleIDs)
+        guard case .captured(var shot) = look else { return look }
+        shot.showsPointer = pointerInPicture
+        shot.reaction = reaction
+        return .captured(shot)
     }
 
     public func inspectPoint(

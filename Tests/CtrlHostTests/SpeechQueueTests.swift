@@ -15,7 +15,7 @@ struct SpeechQueueTests {
     private final class Log {
         var sent: [HostMessage] = []
         var idle = 0
-        var cutOff: [String?] = []
+        var unheard: [UnheardSpeech] = []
         var status: String?
         var clips: [String] {
             sent.compactMap {
@@ -32,7 +32,7 @@ struct SpeechQueueTests {
         queue = SpeechQueue(engines: [.paradee: voice])
         queue.send = { [log] in log.sent.append($0) }
         queue.onIdle = { [log] in log.idle += 1 }
-        queue.onCutOff = { [log] in log.cutOff.append($0) }
+        queue.onUnheard = { [log] in log.unheard.append($0) }
         queue.onStatus = { [log] in log.status = $0 }
     }
 
@@ -63,7 +63,7 @@ struct SpeechQueueTests {
         #expect(queue.isActive && log.idle == 0)
         queue.ended(through: 3, heard: 3)
         #expect(!queue.isActive && log.idle == 1)
-        #expect(log.cutOff.isEmpty)
+        #expect(log.unheard.isEmpty)
     }
 
     @Test("An interruption drops what the client knew about and keeps what was added since")
@@ -72,9 +72,11 @@ struct SpeechQueueTests {
         queue.add(["One.", "Two.", "Three."], config: config())
         await eventually("the first sentence to start") { voice.said == ["One."] }
         queue.add(["New."], config: config())
-        queue.ended(through: 3, heard: 2)
+        queue.ended(through: 3, heard: 1.5, userSpoke: true)
         #expect(queue.isActive && log.idle == 0)
-        #expect(log.cutOff == ["Two."], "the last sentence they heard")
+        #expect(log.unheard == [
+            UnheardSpeech(text: "One. Two. Three.", isAnnouncement: false, lastSentence: 3, heard: 6.0 / 14, userSpoke: true),
+        ], "all of the first sentence and half of the second, by their length")
         voice.held = false
         await eventually("the new sentence") { !log.sent.isEmpty }
         try? await Task.sleep(for: .milliseconds(30))
@@ -94,10 +96,22 @@ struct SpeechQueueTests {
         #expect(queue.isActive)
         queue.ended(through: 2, heard: 0)
         #expect(!queue.isActive && log.idle == 1)
-        #expect(log.cutOff == [nil], "they heard none of it")
+        #expect(log.unheard.map(\.heard) == [0] && log.unheard.map(\.userSpoke) == [false])
         voice.held = false
         try? await Task.sleep(for: .milliseconds(30))
         #expect(log.clips.isEmpty)
+    }
+
+    @Test("What was heard is counted for each reply by itself")
+    func severalReplies() {
+        queue.add(["Heard."], config: config())
+        queue.add(["Partly."], config: config())
+        queue.add(["The build is done."], config: config(), isAnnouncement: true)
+        queue.ended(through: 3, heard: 1.25, userSpoke: true)
+        #expect(log.unheard.map(\.text) == ["Partly.", "The build is done."])
+        #expect(log.unheard.map(\.heard) == [0.25, 0])
+        #expect(log.unheard.map(\.isAnnouncement) == [false, true])
+        #expect(!queue.isActive && log.idle == 1)
     }
 
     @Test("A lone emoji is not a sentence, the macOS voice is left to the client, and speeds stay within what Paradee can do")

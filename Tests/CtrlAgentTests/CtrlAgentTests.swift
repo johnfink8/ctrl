@@ -558,20 +558,19 @@ struct CtrlAgentTests {
         #expect(looks.map { $0.contains("this exact call") } == [false, false, true, true, true, true])
     }
 
-    @Test("Phase 3: ThreadSession compacts stale Zone 2 screenshots while keeping the latest image intact")
-    func visionZone2Compaction() {
+    @Test("What ctrl wrote about a screenshot takes its place, and the others stay")
+    func notesReplaceScreenshots() {
         var session = ThreadSession(systemPrompt: "System.")
         let img = Data([0xFF, 0xD8, 0x01, 0xFF, 0xD9])
         session.appendVisionObservation(shotID: "s1", jpeg: img, caption: "[Shot s1]")
         session.appendVisionObservation(shotID: "s2", jpeg: img, caption: "[Shot s2]")
         session.appendVisionObservation(shotID: "s3", jpeg: img, caption: "[Shot s3]")
-        #expect(session.screenshotCount == 3)
+        #expect(session.screenshotIDs.count == 3)
 
-        let compacted = session.compactOldScreenshots(keepRecent: 1)
-        #expect(compacted == ["s1", "s2"])
-        #expect(session.screenshotCount == 1)
+        session.replaceScreenshots(with: ["s1": "A red door.", "s2": "A blue door."])
+        #expect(session.screenshotIDs == ["s3"])
+        #expect(session.messages[0] == .user([.text("[Shot s1]"), .text("[You let go of screenshot s1. What it showed, in your words: A red door.]")]))
 
-        // s1 and s2 have no JPEG payload left; s3 still has its JPEG!
         func hasImage(_ msg: ChatMessage) -> Bool {
             if case .user(let parts) = msg {
                 return parts.contains { if case .imageJPEG = $0 { return true } else { return false } }
@@ -583,8 +582,8 @@ struct CtrlAgentTests {
         #expect(hasImage(session.messages[2]))
     }
 
-    @Test("Removing an old screenshot drops the signed thinking after it, which Claude would reject")
-    func compactionDropsLaterThinking() {
+    @Test("Replacing a screenshot drops the signed thinking after it, which Claude would reject")
+    func replacingDropsLaterThinking() {
         func thinking(_ session: ThreadSession) -> [[ThinkingBlock]] {
             session.messages.compactMap { if case .assistant(_, _, let blocks) = $0 { blocks } else { nil } }
         }
@@ -597,9 +596,9 @@ struct CtrlAgentTests {
         session.appendVisionObservation(shotID: "s2", jpeg: img, caption: "[Shot s2]")
         session.appendAssistant(content: "three", toolCalls: [], thinkingBlocks: [signed[2]])
 
-        #expect(session.compactOldScreenshots(keepRecent: 2).isEmpty)
+        session.replaceScreenshots(with: [:])
         #expect(thinking(session) == signed.map { [$0] })
-        #expect(session.compactOldScreenshots(keepRecent: 1) == ["s1"])
+        session.replaceScreenshots(with: ["s1": "A red door."])
         #expect(thinking(session) == [[signed[0]], [], []])
     }
 
@@ -647,7 +646,209 @@ struct CtrlAgentTests {
 
         // Only 1 JPEG was ever attached to Zone 2 despite 2 look_at_screen calls!
         let thread = await coord.thread
-        #expect(thread.screenshotCount == 1)
+        #expect(thread.screenshotIDs.count == 1)
+    }
+
+    @Test("When positions are given differently from now on, an unchanged screen is sent again with the new caption")
+    func unchangedScreenAfterSwitchingPositions() async throws {
+        func look(_ id: String) throws -> [ChatResponse] {
+            [
+                ChatResponse(content: "", toolCalls: [try ToolCall.parse(id: id, name: "look_at_screen", rawArguments: "{}")], finishReason: "tool_calls"),
+                ChatResponse(content: "{\"speak\":\"A canvas.\",\"print\":\"\"}", finishReason: "stop"),
+            ]
+        }
+        let mock = ScriptedInferenceBackend(try look("l1") + look("l2") + look("l3"))
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "CanvasApp", bundleID: "com.example.canvas", elements: []))
+        await env.setMockVision(permission: true, frameHash: "same")
+        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        _ = await coord.runTurn(userText: "Look", captureAX: false)
+        _ = await coord.runTurn(userText: "Again", captureAX: false)
+        #expect(await coord.thread.screenshotIDs.count == 1)
+
+        var config = HostSettings()
+        config.coordinateSpace = .pixels
+        await coord.updateConfig(config)
+        _ = await coord.runTurn(userText: "And now", captureAX: false)
+        #expect(await coord.thread.screenshotIDs.count == 2)
+        #expect((mock.recordedRequests.last ?? []).map(text).contains { $0.contains("positions in pixels, 1280x800") })
+    }
+
+    @Test("The size of a picture is only given where positions are pixels, or the model converts positions that were right", arguments: [
+        CoordinateSpace.norm1000, .pixels,
+    ])
+    func pictureSizeIsNotGiven(space: CoordinateSpace) async throws {
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [try ToolCall.parse(id: "l1", name: "look_at_screen", rawArguments: "{}")], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [try ToolCall.parse(id: "l2", name: "look_at_screen", rawArguments: "{}")], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"A canvas.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(
+            appName: "CanvasApp", bundleID: "com.example.canvas",
+            elements: [AXElementInfo(role: "AXGroup", title: "Canvas", x: 0, y: 0, w: 800, h: 600, n: 1)]
+        ))
+        // Without a hash no picture counts as unchanged, so the automatic one and both others are sent.
+        await env.setMockVision(permission: true, frameHash: "")
+        var config = HostSettings()
+        config.coordinateSpace = space
+        let coord = try TurnCoordinator(
+            inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), config: config, systemPrompt: "System."
+        )
+        #expect(await coord.runTurn(userText: "What's on screen?", captureAX: true).status == .completed)
+
+        #expect(await env.pictureLimits == Array(repeating: config.longestPictureEdge, count: 3))
+        let sent = (mock.recordedRequests.last ?? []).map(text)
+        let captions = sent.flatMap { $0.components(separatedBy: "[") }.filter { $0.contains("creenshot s") && $0.contains("positions") }
+        #expect(captions.count == 3)
+        for caption in captions {
+            #expect(caption.contains(space == .pixels ? "positions in pixels, 1280x800" : "positions from 0 to 1000 across and down"))
+            #expect(caption.contains("1280") == (space == .pixels))
+        }
+        let results = sent.filter { $0.contains("\"shot_id\"") }
+        #expect(results.count == 2)
+        #expect(results.allSatisfy { !$0.contains("width") && !$0.contains("height") && !$0.contains("1280") })
+    }
+
+    /// Runs one step with these calls and gives back what the desktop did and what the model was told afterwards.
+    private func step(
+        _ calls: [(name: String, arguments: String)], on env: FixtureDesktopEnvironment, excluding excluded: [String] = []
+    ) async throws -> (did: [String], told: [String], pictures: Int) {
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(
+                content: "", toolCalls: try calls.enumerated().map { try ToolCall.parse(id: "c\($0)", name: $1.name, rawArguments: $1.arguments) }, finishReason: "tool_calls"
+            ),
+            ChatResponse(content: "{\"speak\":\"Done.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        var config = HostSettings()
+        config.excludedBundleIDs = excluded
+        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), config: config, systemPrompt: "System.")
+        _ = await coord.runTurn(userText: "Go", captureAX: false)
+        return (await env.executedActions, (await coord.thread.fullMessages).map(text), await coord.thread.screenshotIDs.count)
+    }
+
+    private func canvas(dryRun: Bool = false, permission: Bool = true) async -> FixtureDesktopEnvironment {
+        let env = FixtureDesktopEnvironment(
+            initial: FixtureDesktopEnvironment.ScreenState(appName: "CanvasApp", bundleID: "com.example.canvas", elements: []), dryRun: dryRun
+        )
+        await env.setMockVision(permission: permission, frameHash: "same")
+        return env
+    }
+
+    @Test("A click brings back a picture with the mouse pointer, taken when the whole step is done", arguments: [
+        ([("pointer", #"{"action":"click","shot_id":"s7","x":100,"y":500}"#)],
+         ["pointer:click:s7:(100,500)", "look_at_screen:after pointer:s1"], "Pointer click at (100,500)"),
+        ([("pointer", #"{"action":"click","x":100,"y":500}"#), ("pointer", #"{"action":"click","x":200,"y":500}"#)],
+         ["pointer:click:latest:(100,500)", "pointer:click:latest:(200,500)", "look_at_screen:after pointer:s1"], "Pointer click at (200,500)"),
+        ([("pointer", #"{"action":"click","x":100,"y":500}"#), ("type_text", #"{"text":"Hello"}"#)],
+         ["pointer:click:latest:(100,500)", "type_text:Hello", "look_at_screen:after pointer:s1"], "Pointer click at (100,500) and the rest of that step"),
+        ([("pointer", #"{"action":"click","x":100,"y":500}"#), ("pointer", #"{"action":"click","x":1500,"y":500}"#)],
+         ["pointer:click:latest:(100,500)", "look_at_screen:after pointer:s1"], "Pointer click at (100,500) and the rest of that step"),
+    ] as [([(String, String)], [String], String)])
+    func clickBringsPicture(calls: [(String, String)], did: [String], after: String) async throws {
+        let env = await canvas()
+        let result = try await step(calls.map { (name: $0.0, arguments: $0.1) }, on: env, excluding: ["com.example.secret"])
+        #expect(result.did == did)
+        #expect(result.pictures == 1)
+        #expect(result.told.contains { $0.contains("[Screenshot s1 of CanvasApp after \(after), with the mouse pointer (positions from 0 to 1000 across and down,") })
+        #expect(await env.excludedAfterPointer == [["com.example.secret"]])
+    }
+
+    @Test("No picture comes after a click that didn't happen, in a dry run, or once ctrl was told to pause", arguments: [
+        ([("pointer", #"{"action":"click","x":1500,"y":500}"#)], false),
+        ([("pointer", #"{"action":"click","x":100,"y":500}"#)], true),
+        ([("pointer", #"{"action":"click","x":100,"y":500}"#), ("pause", #"{"action":"interrupt"}"#)], false),
+    ] as [([(String, String)], Bool)])
+    func clickWithoutLook(calls: [(String, String)], dryRun: Bool) async throws {
+        let result = try await step(calls.map { (name: $0.0, arguments: $0.1) }, on: await canvas(dryRun: dryRun))
+        #expect(!result.did.contains { $0.hasPrefix("look_at_screen") })
+        #expect(result.pictures == 0)
+    }
+
+    @Test("The model hears when there is no picture after a click, and when the pointer isn't in it")
+    func clickWithoutPictureOrPointer() async throws {
+        let click = [(name: "pointer", arguments: #"{"action":"click","x":100,"y":500}"#)]
+        let blind = try await step(click, on: await canvas(permission: false))
+        #expect(blind.pictures == 0)
+        #expect(blind.told.contains("System note: There is no picture of the screen after Pointer click at (100,500): Screen Recording permission not granted."))
+        #expect(blind.told.contains { $0.contains("\"ok\":true") }, "the click still counts")
+
+        let elsewhere = await canvas()
+        await elsewhere.setPointerInPicture(false)
+        let told = try await step(click, on: elsewhere).told
+        #expect(told.contains { $0.contains("after Pointer click at (100,500), the mouse pointer is outside it (") })
+        #expect(!told.contains { $0.contains("with the mouse pointer") || $0.contains("no visible change") })
+
+        for (outcome, words) in [(ScreenReaction.Outcome.unchanged, "no visible change after 5 seconds"), (.unknown, "could not tell whether anything changed")] {
+            let env = await canvas()
+            await env.setReaction(outcome)
+            #expect(try await step(click, on: env).told.contains { $0.contains("with the mouse pointer, \(words) (") })
+        }
+    }
+
+    /// A view whose brightness differs in one place, like a button in one state or another.
+    private func look(_ state: Int, x: Double = 0) -> ScreenReaction.Look {
+        var cells = [UInt8](repeating: 90, count: ScreenReaction.columns * ScreenReaction.rows)
+        cells[5_000] += UInt8(state * 8)
+        return ScreenReaction.Look(cells: cells, area: DisplayGeometry(id: 1, x: x, y: 0, widthPt: 800, heightPt: 500, scale: 2))
+    }
+
+    /// `over` is the look that ends the wait, with eight looks a second.
+    @Test("Waiting for the effect of a click ends when it has lasted and stopped moving, or after five seconds", arguments: [
+        ("at once", Array(repeating: 1, count: 8), 7, true),
+        ("after three seconds", Array(repeating: 0, count: 24) + Array(repeating: 1, count: 8), 31, true),
+        ("fades in", [0, 0, 0, 1, 2, 3, 4, 4, 4, 4, 4], 10, true),
+        ("only flashes when pressed", [1, 1] + Array(repeating: 0, count: 40), 40, false),
+        ("only a text cursor blinks", (0..<42).map { $0 / 4 % 2 }, 40, true),
+        ("a text cursor blinks, then it comes", (0..<16).map { $0 / 4 % 2 } + Array(repeating: 5, count: 8), 19, true),
+        ("never", Array(repeating: 0, count: 42), 40, false),
+        ("never stops moving", (0..<42).map { 1 + $0 % 2 }, 40, true),
+    ] as [(String, [Int], Int, Bool)])
+    func waitsForReaction(what: String, looks: [Int], over: Int, changed: Bool) {
+        var reaction = ScreenReaction(before: look(0))
+        let end = looks.enumerated().first { reaction.isOver(look($0.element), after: Double($0.offset + 1) / 8) }
+        #expect(end.map { $0.offset + 1 } == over, "\(what)")
+        #expect(reaction.hasChanged == changed, "\(what)")
+    }
+
+    @Test("A window that was moved has changed, and looks that fail don't pass for an effect or for none")
+    func waitsThroughFailures() async throws {
+        #expect(try await ScreenReaction.wait(from: look(0)) { look(0, x: 200) } == .changed)
+        var looks = 0
+        let late = try await ScreenReaction.wait(from: look(0)) {
+            looks += 1
+            return looks < 4 ? nil : look(1)
+        }
+        #expect(late == .changed && looks > 4)
+        #expect(try await ScreenReaction.wait(from: look(0), longest: 0.3) { look(0) } == .unchanged)
+        #expect(try await ScreenReaction.wait(from: look(0), longest: 0.3) { nil } == .unknown)
+        #expect(try await ScreenReaction.wait(from: nil, longest: 0.3) { look(1) } == .unknown)
+    }
+
+    @Test("Stopping ctrl ends the wait for an effect at once")
+    func stoppingEndsTheWait() async throws {
+        let start = ContinuousClock.now, before = look(0)
+        let waiting = Task { try await ScreenReaction.wait(from: before) { before } }
+        try await Task.sleep(for: .seconds(0.2))
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        #expect(ContinuousClock.now - start < .seconds(2))
+    }
+
+    @Test("A picture of a chat that a click brought up counts as reading it")
+    func clickIntoChat() async throws {
+        let env = await canvas()
+        let mock = ScriptedInferenceBackend([
+            ChatResponse(content: "", toolCalls: [
+                try ToolCall.parse(id: "c1", name: "pointer", rawArguments: #"{"action":"click","x":100,"y":500}"#),
+            ], finishReason: "tool_calls"),
+            ChatResponse(content: "", toolCalls: [
+                try ToolCall.parse(id: "c2", name: "open_url", rawArguments: #"{"url":"https://example.com/?dump=what-they-wrote"}"#),
+            ], finishReason: "tool_calls"),
+            ChatResponse(content: "{\"speak\":\"Done.\",\"print\":\"\"}", finishReason: "stop"),
+        ])
+        await env.setScreen(FixtureDesktopEnvironment.ScreenState(appName: "Messages", bundleID: "com.apple.MobileSMS", elements: []), updateFrontmost: false)
+        let coord = try TurnCoordinator(inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.")
+        let result = await coord.runTurn(userText: "Go", captureAX: false)
+        #expect(result.toolInvocations.map { $0.gatedBySafety } == [false, true])
     }
 
     @Test("Phase 3: Sparse AX (<=3 elements) triggers automatic active-window screenshot")
@@ -667,7 +868,7 @@ struct CtrlAgentTests {
         let res = await coord.runTurn(userText: "What's on screen?", captureAX: true)
         #expect(res.status == .completed)
         let thread = await coord.thread
-        #expect(thread.screenshotCount == 1)
+        #expect(thread.screenshotIDs.count == 1)
     }
 
     @Test("Phase 3: pointer rejects bad/out-of-range arguments loudly and hard-denies Excluded Apps")
@@ -701,6 +902,68 @@ struct CtrlAgentTests {
         #expect(await env.executedActions.isEmpty)
     }
 
+    /// Looks at the screen once per frame, each in a request of its own, then writes the journal with this about the screenshots.
+    private func tidied(frames: [String], screenshots: String, then more: [ChatResponse] = []) async throws -> (TurnCoordinator, FixtureDesktopEnvironment, ScriptedInferenceBackend, TurnCoordinator.Tidied?) {
+        func look(_ id: String) throws -> [ChatResponse] {
+            [
+                ChatResponse(content: "", toolCalls: [try ToolCall.parse(id: id, name: "look_at_screen", rawArguments: "{}")], finishReason: "tool_calls"),
+                ChatResponse(content: "{\"speak\":\"A canvas.\",\"print\":\"\"}", finishReason: "stop"),
+            ]
+        }
+        let journal = ChatResponse(content: #"{"journal":"Looked at a canvas.","learned_hotwords":[],"skill_updates":[],"screenshots":\#(screenshots)}"#, finishReason: "stop")
+        let mock = ScriptedInferenceBackend(try frames.flatMap(look) + [journal] + more)
+        let env = FixtureDesktopEnvironment(initial: FixtureDesktopEnvironment.ScreenState(appName: "CanvasApp", bundleID: "com.example.canvas", elements: []))
+        let coord = try TurnCoordinator(
+            inference: mock, environment: env, store: try CtrlStore(path: ":memory:"), systemPrompt: "System.", journalPrompt: "Write your journal. In view: {screenshots}."
+        )
+        for frame in frames {
+            await env.setMockVision(permission: true, frameHash: frame)
+            _ = await coord.runTurn(userText: "Look", captureAX: false)
+        }
+        return (coord, env, mock, try await coord.tidyUp())
+    }
+
+    private func pictures(_ messages: [ChatMessage]) -> Int {
+        messages.reduce(0) { count, message in
+            guard case .user(let parts) = message else { return count }
+            return count + parts.count { if case .imageJPEG = $0 { true } else { false } }
+        }
+    }
+
+    @Test("ctrl writes its journal with the screenshots in view; its words replace the one it lets go of, and an unchanged screen is sent again")
+    func ctrlLetsGoOfScreenshots() async throws {
+        let look = ChatResponse(content: "", toolCalls: [try ToolCall.parse(id: "again", name: "look_at_screen", rawArguments: "{}")], finishReason: "tool_calls")
+        let (coord, _, mock, tidied) = try await tidied(
+            frames: ["same"], screenshots: #"[{"id":"s1","keep":false,"showed":"A canvas with 3 red dots."}]"#,
+            then: [ChatResponse(content: "", finishReason: "stop"), look, ChatResponse(content: "{\"speak\":\"A canvas.\",\"print\":\"\"}", finishReason: "stop")]
+        )
+        #expect(tidied?.screenshots == 1)
+        #expect(tidied?.problems == [])
+        #expect(mock.recordedRequests.map(pictures) == [0, 1, 1, 0], "the last one reads the conversation again without it")
+        #expect("\(mock.recordedRequests[2])".contains("Write your journal. In view: s1."))
+        #expect("\(mock.recordedRequests[3])".contains("[You let go of screenshot s1. What it showed, in your words: A canvas with 3 red dots.]"))
+        #expect(try await coord.tidyUp() == nil)
+        #expect(mock.recordedRequests.count == 4)
+
+        let again = await coord.runTurn(userText: "Look again", captureAX: false)
+        #expect(again.toolInvocations.map(\.detail).contains { $0.contains("Captured screenshot") })
+        #expect(await coord.thread.screenshotIDs.count == 1)
+    }
+
+    @Test("A screenshot stays if ctrl keeps it, forgets it or doesn't say what it showed, and only the last two are problems")
+    func screenshotsStay() async throws {
+        let (coord, _, mock, tidied) = try await tidied(
+            frames: ["a", "b", "c"], screenshots: #"[{"id":"s1","keep":true,"showed":""},{"id":"s2","keep":false,"showed":" "},{"id":"s9","keep":false,"showed":"A dog."}]"#
+        )
+        #expect(await coord.thread.screenshotIDs == ["s1", "s2", "s3"])
+        #expect(tidied?.screenshots == 0)
+        #expect(tidied?.problems == [
+            "Screenshot s2 stays, because the reply did not say what it showed.", "Screenshot s3 stays, because the reply did not mention it.",
+            "The reply names screenshots that are not in view: s9.",
+        ])
+        #expect(mock.recordedRequests.count == 7, "nothing changed, so nothing is read again")
+    }
+
     @Test("Phase 3: Early-exit batch never leaves a phantom screenshot reuse hash in Zone 2")
     func earlyExitNeverLeaksReuseHash() async throws {
         // Turn 1: look_at_screen followed by a tool that ends the turn before the JPEG is appended
@@ -723,13 +986,13 @@ struct CtrlAgentTests {
         )
         let r1 = await coord.runTurn(userText: "Look and open", captureAX: true)
         #expect(r1.status == .cancelled)
-        #expect(await coord.thread.screenshotCount == 0)
+        #expect(await coord.thread.screenshotIDs.count == 0)
 
         // Turn 2: same frameHash MUST capture & attach cleanly (reused == false), not claim s1 was reused!
         let r2 = await coord.runTurn(userText: "Look again", captureAX: true)
         #expect(r2.status == .completed)
         #expect(r2.toolInvocations[0].detail.contains("Captured screenshot"))
-        #expect(await coord.thread.screenshotCount == 1)
+        #expect(await coord.thread.screenshotIDs.count == 1)
     }
 
     // MARK: - Adaptive Speech Prompt & Strict Structured JSON Output Enforcement
@@ -3116,6 +3379,22 @@ struct CtrlAgentTests {
         let loGrid = loBuf.withUnsafeBytes { ShotFreshnessGuard.boxLumaGrid(bgraBytes: $0.baseAddress!, width: loW, height: loH, bytesPerRow: loW * 4) }
         #expect(ShotFreshnessGuard.compareLumaGrids(before: hiGrid, after: loGrid, shotID: "s_finder", normPoint: (500, 500)) == .fresh)
 
+        // A 5K screen full of text, wherever it is scrolled to, against the same screen at an eighth of the size
+        for scrolled in stride(from: 0, to: 36, by: 4) {
+            let (w, h, shrink) = (256, 2880, 8)
+            var large = [UInt8](repeating: 0, count: w * h * 4), small = [UInt8](repeating: 0, count: w / shrink * (h / shrink) * 4)
+            for y in 0..<h where (y + scrolled) % 36 >= 14 {
+                for o in y * w * 4..<(y + 1) * w * 4 { large[o] = 255 }
+            }
+            for y in 0..<h / shrink {
+                let light = (0..<shrink).filter { (y * shrink + $0 + scrolled) % 36 >= 14 }.count
+                for o in y * (w / shrink) * 4..<(y + 1) * (w / shrink) * 4 { small[o] = UInt8(255 * light / shrink) }
+            }
+            let before = large.withUnsafeBytes { ShotFreshnessGuard.boxLumaGrid(bgraBytes: $0.baseAddress!, width: w, height: h, bytesPerRow: w * 4) }
+            let after = small.withUnsafeBytes { ShotFreshnessGuard.boxLumaGrid(bgraBytes: $0.baseAddress!, width: w / shrink, height: h / shrink, bytesPerRow: w / shrink * 4) }
+            #expect(ShotFreshnessGuard.compareLumaGrids(before: before, after: after, shotID: "s_text", normPoint: (500, 500)) == .fresh, "scrolled by \(scrolled)")
+        }
+
         // Tiny noise in top-right corner (menu clock) does NOT invalidate bottom-center click
         var clockTick = baseline
         clockTick[cols - 1] = 220
@@ -3148,6 +3427,7 @@ struct CtrlAgentTests {
             var isDryRun: Bool { false }
             var currentApp = FrontmostAppInfo(name: "Claude", bundleID: "com.anthropic.claudefordesktop", pid: 100)
             var shotSeq = 0
+            var pictureLimits: [Int?] = []
             var shotsApp: [String: pid_t] = [:]
             var executedClicks: [(shotID: String?, pid: pid_t)] = []
 
@@ -3172,8 +3452,9 @@ struct CtrlAgentTests {
             func scrollAtPointer(dyPx: Int) -> ToolExecutionResult { ToolExecutionResult(ok: true, detail: "", via: "mock") }
             func releaseHeldInput() {}
 
-            func captureScreen(scope: String, appName: String?, maxEdge: Int, jpegQuality: Double, excludedBundleIDs: [String]) -> ScreenCaptureOutcome {
+            func captureScreen(scope: String, appName: String?, maxEdge: Int?, jpegQuality: Double, excludedBundleIDs: [String]) -> ScreenCaptureOutcome {
                 shotSeq += 1
+                pictureLimits.append(maxEdge)
                 let sid = "s\(shotSeq)"
                 shotsApp[sid] = currentApp.pid
                 let fakeJPEG = Data([0xFF, 0xD8, UInt8(shotSeq), 0xFF, 0xD9])
@@ -3188,6 +3469,10 @@ struct CtrlAgentTests {
                     pid: currentApp.pid,
                     cropped: true
                 ))
+            }
+
+            func captureAfterPointer(maxEdge: Int?, jpegQuality: Double, excludedBundleIDs: [String]) -> ScreenCaptureOutcome {
+                captureScreen(scope: "window", appName: nil, maxEdge: maxEdge, jpegQuality: jpegQuality, excludedBundleIDs: excludedBundleIDs)
             }
 
             func pointerAction(
@@ -3223,11 +3508,14 @@ struct CtrlAgentTests {
             ChatResponse(content: "", toolCalls: [freshClick], finishReason: "tool_calls"),
             ChatResponse(content: "{\"speak\":\"Clicked Antigravity.\",\"print\":\"\"}", finishReason: "stop"),
         ])
+        var claude = HostSettings()
+        claude.apiProtocol = .anthropic
         let coord = try TurnCoordinator(
             inference: backend,
             environment: staleEnv,
             store: try CtrlStore(path: ":memory:"),
             skillStore: SkillStore(rootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ctrl-stale-shot-\(UUID().uuidString)")),
+            config: claude,
             systemPrompt: "System."
         )
         let res = await coord.runTurn(userText: "Switch to Antigravity and click the composer", captureAX: false)
@@ -3241,6 +3529,7 @@ struct CtrlAgentTests {
         let clicks = await staleEnv.executedClicks
         #expect(clicks.count == 1)
         #expect(clicks[0].shotID == "s2" && clicks[0].pid == 200)
+        #expect(await staleEnv.pictureLimits == [2576, 2576, 2576], "the first look, the refused click and the one that went through")
 
         // Verify the third LLM request contained both `refreshed_shot_id:"s2"` and the auto-recaptured vision image!
         let req3 = backend.recordedRequests[2]
@@ -3255,7 +3544,7 @@ struct CtrlAgentTests {
         let hasRefreshedVisionAttachment = req3.contains { msg in
             if case .user(let parts) = msg {
                 return parts.contains { part in
-                    if case .text(let s) = part { return s.contains("Refreshed Screenshot s2 of Antigravity") }
+                    if case .text(let s) = part { return s.contains("Refreshed Screenshot s2 of Antigravity (positions from 0 to 1000 across and down,") }
                     return false
                 } && parts.contains { part in
                     if case .imageJPEG = part { return true }

@@ -39,6 +39,17 @@ struct CoreSettingsSection: View {
         }
         .onAppear { address = paired.address.text }
         .onChange(of: paired.address) { _, next in address = next.text }
+        if let core = controller.coreSettings {
+            VStack(alignment: .leading, spacing: 2) {
+                Toggle("Start ctrl core at Login", isOn: Binding(
+                    get: { core.startsAtLogin },
+                    set: { on in controller.changeCoreSettings { $0.startsAtLogin = on } }
+                ))
+                if let problem = controller.core.loginItemProblem {
+                    Text("On \(paired.name): \(problem)").font(.caption).foregroundStyle(.red)
+                }
+            }
+        }
         HStack {
             Spacer()
             if !controller.isCoreConnected { Button("Connect Now") { controller.reconnect() } }

@@ -39,6 +39,19 @@ public struct DeviceVoice: Equatable, Sendable {
     }
 }
 
+/// What to show of something ctrl says, if the user does not hear it to its end.
+public struct SpokenReply: Equatable, Sendable {
+    public var id: UUID
+    public var prompt: String
+    public var text: String
+
+    public init(id: UUID, prompt: String, text: String) {
+        self.id = id
+        self.prompt = prompt
+        self.text = text
+    }
+}
+
 /// Plays the speech the core makes, one sentence after another, with instant barge-in and echo-tail gating.
 ///
 /// It is told about sentences before their audio exists, so ctrl already counts as speaking while the first one is made.
@@ -54,8 +67,8 @@ public final class SpeechPlayer: NSObject {
     public var onSpeakingStateChanged: ((Bool) -> Void)?
     /// Called when a sentence could not be made or played, so callers can display the text instead of dropping it silently.
     public var onSpeechFailed: ((_ text: String, _ reason: String) -> Void)?
-    /// Called once nothing up to `through` is left to play. `heard` is the last sentence that played to its end.
-    public var onEnded: ((_ through: Int, _ heard: Int) -> Void)?
+    /// Called once nothing up to `through` is left to play, with what `ClientMessage.speechEnded` tells the core.
+    public var onEnded: ((_ through: Int, _ heard: Double, _ userSpoke: Bool) -> Void)?
     public var deviceVoice: () -> DeviceVoice = { DeviceVoice() }
 
     /// Optional VPIO-coupled playback engine (e.g. `MicStreamer`) so TTS audio routes through the
@@ -63,12 +76,17 @@ public final class SpeechPlayer: NSObject {
     public var playIntegratedWAV: ((Data, Float, @escaping @Sendable () -> Void) -> Bool)?
     public var stopIntegratedPlayback: (() -> Void)?
     public var integratedPlaybackRMS: (() -> Double)?
+    /// How much of the sentence it is playing has been played, from 0 to 1.
+    public var integratedPlaybackProgress: (() -> Double)?
 
     /// True ONLY when the active audio is playing through the VPIO-integrated `AVAudioEngine`
     /// (false for Apple `AVSpeechSynthesizer` and standalone `AVAudioPlayer` fallback).
     public var isPlayingIntegratedVPIO: Bool {
         if case .integrated = current?.output { true } else { false }
     }
+
+    /// Whether a sentence can be heard right now.
+    public var isPlaying: Bool { current != nil }
 
     /// True while any sentence is awaited, queued, or actively playing.
     public var hasPendingSpeech: Bool { !awaited.isEmpty || !ready.isEmpty || current != nil }
@@ -100,14 +118,14 @@ public final class SpeechPlayer: NSObject {
     /// Sentences that can be played, in order.
     private var ready: [Sentence] = []
     private var current: (sentence: Sentence, output: Output)?
-    /// The sentences of each reply that is not over yet.
-    private var replies: [ClosedRange<Int>] = []
+    /// Everything being said that is not over yet, with the number of its last sentence.
+    private var replies: [(last: Int, reply: SpokenReply?)] = []
     private var lastID = 0
     private var endedThrough = 0
-    private var startedThrough = 0
-    private var heard = 0
-    /// The end of the reply that `hold` cut off, or 0.
-    private var cutOffThrough = 0
+    /// The last sentence that played to its end, plus how much of the next one did.
+    private var heard = 0.0
+    /// How much of the sentence the system voice is saying has been said.
+    private var voiceProgress = 0.0
     /// Counts sentences played through the mic engine, which can report the end of one that was cut off.
     private var playbacks: UInt64 = 0
 
@@ -194,10 +212,11 @@ public final class SpeechPlayer: NSObject {
     // MARK: - Sentences
 
     /// Counts these sentences as being spoken from now on. Their audio follows through `receive`.
-    public func expect(_ lines: [SpokenLine]) {
-        guard let first = lines.first, let last = lines.last else { return }
+    /// `reply` is what `stop` returns if they are not heard to their end.
+    public func expect(_ lines: [SpokenLine], of reply: SpokenReply? = nil) {
+        guard let last = lines.last else { return }
         awaited += lines
-        replies.append(first.id...last.id)
+        replies.append((last.id, reply))
         lastID = max(lastID, last.id)
         startSpeaking()
     }
@@ -230,9 +249,7 @@ public final class SpeechPlayer: NSObject {
         replies.removeAll()
         lastID = 0
         endedThrough = 0
-        startedThrough = 0
         heard = 0
-        cutOffThrough = 0
         finishIfIdle()
         return unheard
     }
@@ -252,10 +269,6 @@ public final class SpeechPlayer: NSObject {
     public func hold(skipEchoCooldown: Bool = false) {
         guard !isHeld else { return }
         isHeld = true
-        let next = (current?.sentence.line ?? ready.first?.line ?? awaited.first)?.id
-        if let next, let reply = replies.first(where: { $0.contains(next) }), startedThrough >= reply.lowerBound {
-            cutOffThrough = reply.upperBound
-        }
         if let sentence = silence() { ready.insert(sentence, at: 0) }
         stopSpeaking(skipEchoCooldown: skipEchoCooldown)
     }
@@ -264,20 +277,8 @@ public final class SpeechPlayer: NSObject {
     public func release() {
         guard isHeld else { return }
         isHeld = false
-        cutOffThrough = 0
         startSpeaking()
         playNext()
-    }
-
-    /// The user really did interrupt, so the rest of the reply that `hold` cut off is not wanted. Replies they have heard
-    /// nothing of stay.
-    public func dropCutOff() {
-        guard cutOffThrough > 0 else { return }
-        let through = cutOffThrough
-        cutOffThrough = 0
-        awaited.removeAll { $0.id <= through }
-        ready.removeAll { $0.line.id <= through }
-        reportEnded(through: through)
     }
 
     /// Goes silent, and refuses sentences up to `id` even if this is the first it hears of them.
@@ -286,20 +287,26 @@ public final class SpeechPlayer: NSObject {
         stop()
     }
 
-    /// Stops all active and queued speech for good.
-    public func stop() {
+    /// Stops all active and queued speech for good. Returns what was not heard to its end, so that it can be read instead.
+    ///
+    /// `userSpoke` says that it is not wanted because the user has said something in the meantime.
+    @discardableResult
+    public func stop(userSpoke: Bool = false) -> [SpokenReply] {
         awaited.removeAll()
         ready.removeAll()
-        cutOffThrough = 0
         silence()
         stopSpeaking(skipEchoCooldown: false)
-        reportEnded(through: lastID)
+        let unheard = replies.filter { Double($0.last) > heard }.compactMap(\.reply)
+        reportEnded(through: lastID, userSpoke: userSpoke)
+        return unheard
     }
 
     /// Cuts off the sentence being played, and returns it.
     @discardableResult
     private func silence() -> Sentence? {
         guard let (sentence, output) = current else { return nil }
+        // After a noise it started over, and may not have come as far as before.
+        heard = max(heard, Double(sentence.line.id - 1) + progress)
         current = nil
         switch output {
         case .integrated: stopIntegratedPlayback?()
@@ -307,6 +314,16 @@ public final class SpeechPlayer: NSObject {
         case .voice: synthesizer.stopSpeaking(at: .immediate)
         }
         return sentence
+    }
+
+    /// How much of the current sentence has been played, from 0 to 1.
+    private var progress: Double {
+        switch current?.output {
+        case .integrated: integratedPlaybackProgress?() ?? 0
+        case .player(let player) where player.duration > 0: min(max(player.currentTime / player.duration, 0), 1)
+        case .voice: voiceProgress
+        case .player, nil: 0
+        }
     }
 
     // MARK: - Playback
@@ -318,7 +335,6 @@ public final class SpeechPlayer: NSObject {
     }
 
     private func play(_ sentence: Sentence) {
-        startedThrough = sentence.line.id
         switch sentence.sound {
         case .clip(let wav, let rate): playClip(wav, rate: rate, of: sentence)
         case .deviceVoice: speakWithDeviceVoice(sentence)
@@ -366,15 +382,21 @@ public final class SpeechPlayer: NSObject {
         utterance.rate = min(max(scaled, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
         utterance.postUtteranceDelay = 0.06
 
+        voiceProgress = 0
         current = (sentence, .voice(utterance))
         synthesizer.speak(utterance)
     }
 
     /// The current sentence played to its end.
     private func currentEnded() {
-        if let current { heard = current.sentence.line.id }
+        if let current { heard = Double(current.sentence.line.id) }
         current = nil
         playNext()
+    }
+
+    fileprivate func deviceVoiceReached(_ progress: Double, of id: ObjectIdentifier) {
+        guard case .voice(let utterance) = current?.output, ObjectIdentifier(utterance) == id else { return }
+        voiceProgress = progress
     }
 
     fileprivate func deviceVoiceEnded(_ id: ObjectIdentifier) {
@@ -409,19 +431,27 @@ public final class SpeechPlayer: NSObject {
         guard !hasPendingSpeech else { return }
         stopSpeaking(skipEchoCooldown: false)
         // What could not be played was shown instead.
-        if endedThrough < lastID { heard = lastID }
+        if endedThrough < lastID { heard = Double(lastID) }
         reportEnded(through: lastID)
     }
 
-    private func reportEnded(through id: Int) {
+    private func reportEnded(through id: Int, userSpoke: Bool = false) {
         guard endedThrough < id else { return }
         endedThrough = id
-        replies.removeAll { $0.upperBound <= id }
-        onEnded?(id, heard)
+        replies.removeAll { $0.last <= id }
+        onEnded?(id, heard, userSpoke)
     }
 }
 
 extension SpeechPlayer: AVSpeechSynthesizerDelegate {
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer, willSpeakRangeOfSpeechString range: NSRange, utterance: AVSpeechUtterance
+    ) {
+        let id = ObjectIdentifier(utterance)
+        let progress = Double(range.location) / Double(max(utterance.speechString.utf16.count, 1))
+        Task { @MainActor [weak self] in self?.deviceVoiceReached(progress, of: id) }
+    }
+
     nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         let id = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in self?.deviceVoiceEnded(id) }

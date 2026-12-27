@@ -29,6 +29,8 @@ public struct HostServices {
     public var frontmostApp: () -> FrontmostAppInfo?
     public var permissions: () -> (accessibility: Bool, screenRecording: Bool)
     public var askForScreenRecording: () -> Void
+    /// Has macOS start the core at login, or no longer, and returns why it does not do so. Nil for a core that leaves this alone.
+    public var startAtLogin: ((Bool) -> String?)?
     public var openFile: (URL) -> Void
     public var saveSettings: (HostSettings) throws -> Void
     public var now: @Sendable () -> Date
@@ -57,6 +59,7 @@ public struct HostServices {
         frontmostApp: @escaping () -> FrontmostAppInfo?,
         permissions: @escaping () -> (accessibility: Bool, screenRecording: Bool),
         askForScreenRecording: @escaping () -> Void,
+        startAtLogin: ((Bool) -> String?)? = nil,
         openFile: @escaping (URL) -> Void,
         saveSettings: @escaping (HostSettings) throws -> Void,
         now: @escaping @Sendable () -> Date = { Date() },
@@ -80,6 +83,7 @@ public struct HostServices {
         self.frontmostApp = frontmostApp
         self.permissions = permissions
         self.askForScreenRecording = askForScreenRecording
+        self.startAtLogin = startAtLogin
         self.openFile = openFile
         self.saveSettings = saveSettings
         self.now = now

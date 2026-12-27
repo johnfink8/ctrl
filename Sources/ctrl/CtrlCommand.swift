@@ -273,7 +273,13 @@ struct CtrlCLI {
         let parsed = try ParsedCLIArgs.parse(args, booleanFlags: [], valueFlags: ["--scope", "--app", "--max-edge", "--out"])
         let scopeName = parsed.option("--scope") ?? "window"
         let appName = parsed.option("--app")
-        let maxEdge = ParsedCLIArgs.clampedLimit(parsed.option("--max-edge"), default: 1280, min: 128, max: 4096)
+        let maxEdge = parsed.option("--max-edge").map { raw in
+            guard let edge = Int(raw), edge > 0 else {
+                fputs("ERROR: --max-edge takes a number of pixels, not '\(raw)'.\n", stderr)
+                exit(1)
+            }
+            return edge
+        }
         let outPath = parsed.option("--out")
 
         let scope: CaptureScope

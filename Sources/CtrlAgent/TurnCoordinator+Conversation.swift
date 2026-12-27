@@ -216,6 +216,8 @@ extension TurnCoordinator {
         public var entry: JournalEntry?
         public var hotwords = 0
         public var skills = 0
+        /// How many screenshots ctrl let go of.
+        public var screenshots = 0
         /// Parts of the reply that could not be used.
         public var problems: [String] = []
         /// Notes that are only in the journal, because saving them as skills failed.
@@ -223,32 +225,25 @@ extension TurnCoordinator {
         public var trimmed = false
     }
 
-    /// Writes the journal, and shortens the conversation if that will soon be needed, so that neither happens while the
-    /// user waits. Changes nothing if it is cancelled. Nil if there was nothing to do.
+    /// Writes the journal, in which ctrl also lets go of screenshots, and shortens the conversation if that will soon be
+    /// needed, so that neither happens while the user waits. Changes nothing if it is cancelled. Nil if there was nothing to do.
     public func tidyUp() async throws -> Tidied? {
         guard await acquireTurnSlot() else { throw CancellationError() }
         defer { releaseTurnSlot() }
         await wakeUp()
         var tidied = try await writeJournal()
 
-        if let contextLimit, lastPromptTokens >= contextLimit / 10 * 7 {
-            if makeRoom() {
-                tidied = tidied ?? Tidied()
-                tidied?.trimmed = true
-            }
-        } else if thread.screenshotCount >= Self.screenshotsKept {
-            let gone = Set(thread.compactOldScreenshots(keepRecent: 2))
-            activeShotsByHash = activeShotsByHash.filter { !gone.contains($0.value) }
-            hasBeenRead = false
+        if let contextLimit, lastPromptTokens >= contextLimit / 10 * 7, makeRoom() {
+            tidied = tidied ?? Tidied()
+            tidied?.trimmed = true
         }
         await save()
         if !hasBeenRead { _ = try await readConversation() }
         return tidied
     }
 
-    private static let screenshotsKept = 8
-
-    /// Adds an entry about everything since the last one, and saves the words and skill notes learned from it.
+    /// Adds an entry about everything since the last one, saves the words and skill notes learned from it, and puts what ctrl
+    /// wrote about screenshots in their place.
     private func writeJournal() async throws -> Tidied? {
         guard requestsSinceJournal > 0, thread.header.journaled < thread.messages.count else { return nil }
         let start = thread.times[thread.header.journaled]
@@ -257,6 +252,7 @@ extension TurnCoordinator {
         let (skillsText, shownSkills) = skillsToConsolidate()
         let instructions = try (journalPrompt ?? PromptLoader.load("journal.md"))
             .replacingOccurrences(of: "{since}", with: ThreadSession.minute(start))
+            .replacingOccurrences(of: "{screenshots}", with: thread.screenshotIDs.isEmpty ? "none" : thread.screenshotIDs.joined(separator: ", "))
         thread.prepare(for: modelIdentity)
         // Tools and thinking stay as they are in the conversation, or the server cannot reuse what it has already read.
         var messages = thread.fullMessages + [.userText([skillsText, instructions].filter { !$0.isEmpty }.joined(separator: "\n\n"))]
@@ -292,10 +288,37 @@ extension TurnCoordinator {
             text = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { tidied.entry = try store.addJournalEntry(text, from: start, to: end) }
         }
+        letGo(of: reply.screenshots, in: &tidied)
         thread.header.journaled = thread.messages.count
         requestsSinceJournal = 0
         touchedBundleIDsInThread.removeAll()
         return tidied
+    }
+
+    /// A screenshot stays unless ctrl let go of it and wrote down what it showed.
+    private func letGo(of screenshots: [JournalReply.Screenshot], in tidied: inout Tidied) {
+        let inView = thread.screenshotIDs
+        let decided = Dictionary(screenshots.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+        var notes: [String: String] = [:]
+        for id in inView {
+            guard let screenshot = decided[id] else {
+                tidied.problems.append("Screenshot \(id) stays, because the reply did not mention it.")
+                continue
+            }
+            if screenshot.keep { continue }
+            guard !screenshot.showed.isEmpty else {
+                tidied.problems.append("Screenshot \(id) stays, because the reply did not say what it showed.")
+                continue
+            }
+            notes[id] = screenshot.showed
+        }
+        let unknown = Set(decided.keys).subtracting(inView).sorted()
+        if !unknown.isEmpty { tidied.problems.append("The reply names screenshots that are not in view: \(unknown.joined(separator: ", ")).") }
+        guard !notes.isEmpty else { return }
+        thread.replaceScreenshots(with: notes)
+        activeShotsByHash = activeShotsByHash.filter { notes[$0.value] == nil }
+        hasBeenRead = false
+        tidied.screenshots = notes.count
     }
 
     /// Preferences and the skills this part of the conversation touched, whole, and the names of those that may be replaced.
@@ -383,9 +406,17 @@ struct JournalReply {
         var notes: [String]
     }
 
+    struct Screenshot {
+        var id: String
+        var keep: Bool
+        /// Takes the screenshot's place if it isn't kept.
+        var showed: String
+    }
+
     var journal: String
     var hotwords: [String]
     var skills: [Skill] = []
+    var screenshots: [Screenshot] = []
     /// Parts that had to be left out.
     var problems: [String] = []
 
@@ -441,6 +472,18 @@ struct JournalReply {
                     SkillCategory(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
                 },
                 bundleIDs: Set(ids).sorted(), content: content?.isEmpty == false ? content : nil, notes: notes
+            ))
+        }
+
+        for item in Self.items(root["screenshots"]) {
+            guard case .object(let fields) = item,
+                  let id = fields["id"]?.coercedString?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+                problems.append("Left out a screenshot without an ID.")
+                continue
+            }
+            screenshots.append(Screenshot(
+                id: id, keep: fields["keep"]?.coercedBool ?? false,
+                showed: fields["showed"]?.coercedString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             ))
         }
     }

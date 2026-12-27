@@ -83,6 +83,7 @@ final class CoreController {
             engines: [.paradee: ParadeeEngine()],
             saveSettings: { try storage.settings.save($0) }
         )
+        if storage.folder == nil { services.startAtLogin = LoginItem.set }
         if let folder = storage.folder {
             services.openStore = { try CtrlStore(path: folder.appendingPathComponent("ctrl.sqlite").path) }
             services.skillStore = SkillStore(rootDirectory: folder.appendingPathComponent("skills"))

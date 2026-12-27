@@ -174,7 +174,7 @@ public enum ToolRegistry {
         ),
         tool(
             "pointer",
-            "Click or drag at a position in a `look_at_screen` picture, only for what `ax_press`, `ax_set_value`, `browser` and `menu_bar` cannot reach. Positions are only good for the view they were taken from: after switching apps, scrolling or any other change it refuses, and gives you a fresh picture (`refreshed_shot_id`) to go on from.",
+            "Click or drag at a position in a `look_at_screen` picture, only for what `ax_press`, `ax_set_value`, `browser` and `menu_bar` cannot reach. Positions are only good for the view they were taken from: after switching apps, scrolling or any other change it refuses, and gives you a fresh picture (`refreshed_shot_id`) to go on from. Afterwards you get a picture with the mouse pointer in it, taken once something has changed, or after \(Int(ScreenReaction.longest)) seconds. Look again only if the app needs longer.",
             [
                 "action": choice(["click", "double_click", "right_click", "drag"]),
                 "shot_id": string("The picture, e.g. `s1`. Default: the latest."),

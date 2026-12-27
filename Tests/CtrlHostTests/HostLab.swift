@@ -145,6 +145,9 @@ final class HostLab {
     private final class Saved { var add: (HostSettings) -> Void = { _ in } }
     final class Clock: @unchecked Sendable { var date = Date() }
     let clock = Clock()
+    /// macOS's side of starting at login: what it was asked, and why it refuses.
+    final class LoginItems { var asked: [Bool] = []; var refusal: String? }
+    let loginItems = LoginItems()
 
     /// - Parameter store: The database of an earlier lab, for a core that is started again.
     init(store: CtrlStore? = nil, tidyUpSeconds: Double = 180, _ change: (inout HostSettings) -> Void = { _ in }) throws {
@@ -177,6 +180,10 @@ final class HostLab {
             frontmostApp: { [front] in front.app },
             permissions: { (accessibility: true, screenRecording: false) },
             askForScreenRecording: {},
+            startAtLogin: { [loginItems] on in
+                loginItems.asked.append(on)
+                return loginItems.refusal
+            },
             openFile: { _ in },
             saveSettings: { sink.add($0) },
             now: { [clock] in clock.date },
@@ -221,7 +228,7 @@ final class HostLab {
         received.append(message)
         switch message {
         case .reply(let id, let reply): replies[id] = reply
-        case .speechAudio(let id, _) where playsSpeech: send(.speechEnded(through: id, heard: id))
+        case .speechAudio(let id, _) where playsSpeech: send(.speechEnded(through: id, heard: Double(id)))
         case .stopSpeaking(let id): send(.speechEnded(through: id, heard: 0))
         default: break
         }

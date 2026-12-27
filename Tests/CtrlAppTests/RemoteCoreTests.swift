@@ -326,6 +326,36 @@ struct RemoteCoreTests {
         #expect(app.settings.load().vadSilenceMs == 1234, "this Mac's own settings can still be changed")
     }
 
+    @Test("A reply the user talks over can be read, unless they just wanted it to stop, and the core learns how much was heard", arguments: [
+        ("and tomorrow?", "when is dinner: Dinner is at seven.", true), ("ok, stop", "", false),
+    ])
+    func cutOffReply(said: String, panel: String, userSpoke: Bool) async {
+        let other = await OtherMachine()
+        let app = MacApp()
+        await app.pair(with: other)
+        var played = 0
+        app.controller.speaker.playIntegratedWAV = { _, _, _ in
+            played += 1
+            return true
+        }
+        app.controller.speaker.stopIntegratedPlayback = {}
+        app.controller.speaker.integratedPlaybackProgress = { 0.25 }
+        let line = SpokenLine(id: 1, text: "Dinner is at seven.")
+        other.say(.turnEnded(.answered(Answer(
+            id: UUID(), prompt: "when is dinner", printText: "", speakText: line.text, fullText: line.text, speech: [line]
+        ))))
+        other.say(.speechAudio(id: 1, .clip(wav: Data("sound".utf8), rate: 1)))
+        await eventually("the reply to play") { played == 1 }
+        #expect(app.panel.isEmpty)
+
+        app.controller.speaker.hold()
+        app.controller.submitUserRequest(said, source: .pushToTalk)
+        #expect(app.panel == panel)
+        await eventually("the core to hear about both") {
+            other.submitted == [said] && other.received.contains(.speechEnded(through: 1, heard: 0.25, userSpoke: userSpoke))
+        }
+    }
+
     @Test("Forgetting the core drops everything known about it")
     func forgetting() async throws {
         let other = await OtherMachine()

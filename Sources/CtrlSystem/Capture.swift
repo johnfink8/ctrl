@@ -87,7 +87,7 @@ public enum CaptureError: Error, CustomStringConvertible, Equatable, Sendable {
     }
 }
 
-/// On-demand ScreenCaptureKit capturer with active-window cropping, Retina scaling (`maxEdge = 1280`),
+/// On-demand ScreenCaptureKit capturer with active-window cropping,
 /// `AXSecureTextField` redaction, and luma frame hashing for cached-image reuse.
 public final class ScreenCapturer: @unchecked Sendable {
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
@@ -132,11 +132,12 @@ public final class ScreenCapturer: @unchecked Sendable {
 
     public func capture(
         scope: CaptureScope = .frontmostWindow,
-        maxEdge: Int = 1280,
+        maxEdge: Int? = nil,
         format: CaptureFormat = .jpeg,
         jpegQuality: Double = 0.78,
         cropNorm1000: NormalizedCropRect? = nil,
         redactSecureFields: Bool = true,
+        showsPointer: Bool = false,
         excludedBundleIDs: [String] = []
     ) async throws -> ScreenCaptureResult {
         guard Self.hasPermission else { throw CaptureError.noPermission }
@@ -261,7 +262,7 @@ public final class ScreenCapturer: @unchecked Sendable {
             cfg.sourceRect = CGRect(x: area.x - fullDisplay.x, y: area.y - fullDisplay.y, width: area.widthPt, height: area.heightPt)
         }
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
-        cfg.showsCursor = false
+        cfg.showsCursor = showsPointer
 
         let sampleBuffer: CMSampleBuffer
         do {
@@ -362,6 +363,17 @@ public final class ScreenCapturer: @unchecked Sendable {
         maxEdge: Int = 320,
         excludedBundleIDs: [String] = []
     ) async -> [UInt8]? {
+        await captureGrid(
+            scope: scope, maxEdge: maxEdge, cols: ShotFreshnessGuard.defaultGridCols, rows: ShotFreshnessGuard.defaultGridRows, excludedBundleIDs: excludedBundleIDs
+        )?.cells
+    }
+
+    /// Like `captureLumaGrid`, but finer and with the area it shows, to tell whether a click had an effect.
+    public func captureLook(scope: CaptureScope, excludedBundleIDs: [String]) async -> ScreenReaction.Look? {
+        await captureGrid(scope: scope, maxEdge: 640, cols: ScreenReaction.columns, rows: ScreenReaction.rows, excludedBundleIDs: excludedBundleIDs)
+    }
+
+    private func captureGrid(scope: CaptureScope, maxEdge: Int, cols: Int, rows: Int, excludedBundleIDs: [String]) async -> ScreenReaction.Look? {
         guard Self.hasPermission else { return nil }
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
             return nil
@@ -462,10 +474,12 @@ public final class ScreenCapturer: @unchecked Sendable {
               let pb = sampleBuffer.imageBuffer else {
             return nil
         }
-        return Self.lumaGrid(from: pb)
+        return Self.lumaGrid(from: pb, cols: cols, rows: rows).map { ScreenReaction.Look(cells: $0, area: area) }
     }
 
-    public static func lumaGrid(from pb: CVPixelBuffer) -> [UInt8]? {
+    public static func lumaGrid(
+        from pb: CVPixelBuffer, cols: Int = ShotFreshnessGuard.defaultGridCols, rows: Int = ShotFreshnessGuard.defaultGridRows
+    ) -> [UInt8]? {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
@@ -473,7 +487,9 @@ public final class ScreenCapturer: @unchecked Sendable {
             bgraBytes: base,
             width: CVPixelBufferGetWidth(pb),
             height: CVPixelBufferGetHeight(pb),
-            bytesPerRow: CVPixelBufferGetBytesPerRow(pb)
+            bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+            cols: cols,
+            rows: rows
         )
     }
 

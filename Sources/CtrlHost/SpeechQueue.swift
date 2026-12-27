@@ -10,8 +10,8 @@ final class SpeechQueue {
     var send: (HostMessage) -> Void = { _ in }
     /// Called when the client has finished with everything there was to say.
     var onIdle: () -> Void = {}
-    /// Called when speech ended early, with the last sentence of it that the user heard, if any.
-    var onCutOff: (_ after: String?) -> Void = { _ in }
+    /// Called for everything that ended before it was heard to its end.
+    var onUnheard: (UnheardSpeech) -> Void = { _ in }
     var onStatus: (String?) -> Void = { _ in }
     var speechServerKey: (HostSettings) -> String? = { _ in nil }
 
@@ -25,7 +25,7 @@ final class SpeechQueue {
     private let engines: [TTSBackendChoice: any SpeechEngine]
     private var pending: [Item] = []
     /// Everything the client has not finished with yet.
-    private var unfinished: [SpokenLine] = []
+    private var unfinished: [(lines: [SpokenLine], isAnnouncement: Bool)] = []
     private var inFlight: Int?
     private var worker: Task<Void, Never>?
     private var lastID = 0
@@ -92,7 +92,7 @@ final class SpeechQueue {
     /// Queues sentences and returns the ones that can be said. Their audio follows later as `speechAudio` messages, so the
     /// caller must tell the client about the returned lines before giving up the main actor.
     @discardableResult
-    func add(_ sentences: [String], config: HostSettings) -> [SpokenLine] {
+    func add(_ sentences: [String], config: HostSettings, isAnnouncement: Bool = false) -> [SpokenLine] {
         let speakable = sentences
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { text in
@@ -106,19 +106,27 @@ final class SpeechQueue {
             return SpokenLine(id: lastID, text: text)
         }
         pending += lines.map { Item(line: $0, config: config) }
-        unfinished += lines
+        unfinished.append((lines, isAnnouncement))
         startWorker()
         return lines
     }
 
-    /// The client has nothing left to play up to `id`, and played everything up to `heard` to its end.
-    func ended(through id: Int, heard: Int) {
+    /// The client has nothing left to play up to `id`. See `ClientMessage.speechEnded` for the rest.
+    func ended(through id: Int, heard: Double, userSpoke: Bool = false) {
         guard isActive, id > endedThrough else { return }
         endedThrough = min(id, lastID)
         drop(through: id)
-        let over = unfinished.filter { $0.id <= id }
+        let over = unfinished.prefix { $0.lines.last.map { $0.id <= id } ?? true }
         unfinished.removeFirst(over.count)
-        if heard < endedThrough { onCutOff(over.last { $0.id <= heard }?.text) }
+        for (lines, isAnnouncement) in over {
+            let length = Double(lines.reduce(0) { $0 + $1.text.count })
+            let played = lines.reduce(0.0) { $0 + Double($1.text.count) * min(max(heard - Double($1.id - 1), 0), 1) }
+            guard let last = lines.last?.id, played < length else { continue }
+            onUnheard(UnheardSpeech(
+                text: lines.map(\.text).joined(separator: " "), isAnnouncement: isAnnouncement, lastSentence: last,
+                heard: played / length, userSpoke: userSpoke
+            ))
+        }
         if !isActive { onIdle() }
     }
 
@@ -131,7 +139,7 @@ final class SpeechQueue {
 
     /// There is nobody left to play anything.
     func clientLeft() {
-        ended(through: lastID, heard: lastID)
+        ended(through: lastID, heard: Double(lastID))
     }
 
     private func drop(through id: Int) {

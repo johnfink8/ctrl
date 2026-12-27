@@ -73,32 +73,72 @@ struct RequestTests {
         #expect(request.contains("User (90s ago, while you were still working on the request before): second"))
     }
 
-    @Test("The model learns that the user started talking before its reply reached them, and how much of it they heard")
-    func circumstances() async throws {
+    /// A lab where ctrl has just begun to say "Dinner is at seven.", which nobody has heard any of yet.
+    private func speakingLab() async throws -> (lab: HostLab, sentence: Int) {
         let lab = try HostLab { $0.ttsEnabled = true }
         lab.playsSpeech = false
-        let long = "The meeting with Dana has moved to four on Thursday, in the small room."
-        lab.model.reply(speak: "\(long) Two. Three.", print: "")
-        lab.type("first")
-        await eventually("the first answer") { lab.answers.count == 1 && !lab.state.isTurnRunning }
-        let lines = try #require(lab.answers.first?.speech)
+        lab.model.reply(speak: "Dinner is at seven.", print: "")
+        lab.type("when is dinner")
+        await eventually("the answer") { lab.answers.count == 1 && !lab.state.isTurnRunning }
+        return (lab, try #require(lab.answers.first?.speech?.last?.id))
+    }
 
-        lab.send(.speechEnded(through: lines[2].id, heard: lines[0].id))
+    @Test("The model learns how much of its last reply was heard, and why not all of it", arguments: [
+        (0.0, true, "none of your last reply was played, because they were speaking"),
+        (0.12, true, "they heard only about 12% of your last reply, because they started speaking"),
+        (0.001, true, "they heard only about 1% of your last reply, because they started speaking"),
+        (0.0, false, "they stopped your last reply before any of it was played"),
+        (0.6, false, "they stopped your last reply after hearing about 60% of it"),
+    ])
+    func unheardReply(heard: Double, userSpoke: Bool, note: String) async throws {
+        let (lab, sentence) = try await speakingLab()
+        lab.send(.speechEnded(through: sentence, heard: Double(sentence - 1) + heard, userSpoke: userSpoke))
         lab.clock.date += 5
-        lab.send(.submit(text: "which room", source: .pushToTalk, startedAgo: 2))
+        lab.send(.submit(text: "and tomorrow", source: .pushToTalk, startedAgo: 2))
         await lab.settle()
-        let question = try #require(lab.model.requests.last)
-        #expect(question.contains("User (after cutting off your speech, which got as far as "))
-        #expect(question.contains("…to four on Thursday, in the small room.") && question.contains("): which room"))
+        #expect(try #require(lab.model.requests.last).contains("User (\(note)): and tomorrow"))
 
-        lab.model.reply(speak: "The one by the stairs.", print: "")
-        lab.type("where is that")
-        await eventually("the answer") { lab.answers.count == 3 && !lab.state.isTurnRunning }
-        lab.clock.date += 1
-        lab.send(.submit(text: "or the big one", source: .pushToTalk, startedAgo: 4))
+        lab.type("thanks")
         await lab.settle()
-        let remark = try #require(lab.model.requests.last)
-        #expect(remark.contains("User (started before your last reply reached them): or the big one"))
+        #expect(try #require(lab.model.requests.last).contains("User: thanks"), "it is said once")
+    }
+
+    @Test("Words that began before the reply came say so, unless none of it was played, which says it already")
+    func startedBeforeTheReply() async throws {
+        for (heard, note) in [
+            (1.0, "started before your last reply reached them"),
+            (0.05, "started before your last reply reached them, they heard only about 5% of your last reply, because they started speaking"),
+            (0.0, "none of your last reply was played, because they were speaking"),
+        ] {
+            let (lab, sentence) = try await speakingLab()
+            lab.send(.speechEnded(through: sentence, heard: Double(sentence - 1) + heard, userSpoke: heard < 1))
+            lab.clock.date += 1
+            lab.send(.submit(text: "and tomorrow", source: .pushToTalk, startedAgo: 4))
+            await lab.settle()
+            #expect(try #require(lab.model.requests.last).contains("User (\(note)): and tomorrow"))
+        }
+    }
+
+    @Test("An announcement the user talked over is quoted, because the model has not seen it, also during a turn")
+    func unheardAnnouncement() async throws {
+        let (lab, sentence) = try await speakingLab()
+        lab.send(.speechEnded(through: sentence, heard: Double(sentence)))
+        lab.model.run("sleep 1")
+        lab.model.holdFrom = 2
+        lab.type("tidy up")
+        await eventually("the turn") { lab.model.requests.count == 2 }
+        lab.host.announce("Watch: build", "The build failed (twice): see the log.")
+        let line = try #require(lab.notices.last?.speech?.last?.id)
+        lab.send(.speechEnded(through: line, heard: Double(line - 1), userSpoke: true))
+        lab.send(.submit(text: "what was that", source: .pushToTalk))
+        await eventually("the words to arrive") { lab.received.contains(.contextAdded("what was that")) }
+        lab.model.holdFrom = .max
+        await eventually("the answer") { !lab.state.isTurnRunning }
+        await lab.settle()
+        let request = try #require(lab.model.requests.last { $0.contains("what was that") })
+        #expect(request.contains("while you were"))
+        #expect(request.contains("none of the announcement ") && request.contains("The build failed (twice) see the log."))
+        #expect(request.contains(" was played, because they were speaking): what was that"))
     }
 
     @Test("Saying stop ends the task and forgets what was waiting")

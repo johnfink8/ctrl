@@ -58,7 +58,7 @@ struct BackgroundTests {
         await lab.desktop.holdCommands(false)
         try await Task.sleep(for: .milliseconds(150))
         #expect(lab.voice.said == ["Running the tests."])
-        lab.send(.speechEnded(through: line.id, heard: line.id))
+        lab.send(.speechEnded(through: line.id, heard: Double(line.id)))
         await eventually("the result") { lab.voice.said == ["Running the tests.", "They pass."] }
     }
 

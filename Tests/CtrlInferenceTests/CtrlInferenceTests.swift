@@ -742,4 +742,14 @@ struct CtrlInferenceTests {
         #expect(sent[0].objectValue?["extra_content"] == .object(["google": .object(["thought_signature": .string("sig")])]))
         #expect(sent[1].objectValue?["extra_content"] == nil)
     }
+
+    @Test("Making room also helps when Claude refuses many large pictures at once, but not with other refused requests", arguments: [
+        (400, "messages.3.content.0.image: a picture exceeds the limit for many-image requests (3000 pixels)", true),
+        (400, "prompt is too long: 210000 tokens > 200000 maximum", true),
+        (400, "tools.0.name: String should match pattern", false),
+        (401, "many-image requests", false),
+    ])
+    func refusedForItsLength(code: Int, body: String, tooLong: Bool) {
+        #expect(InferenceError.httpStatus(code, body).isTooLong == tooLong)
+    }
 }

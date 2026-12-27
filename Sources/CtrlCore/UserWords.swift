@@ -7,6 +7,8 @@ public struct UserWords: Equatable, Sendable {
     public var said: Date
     /// What was going on, such as "while you were still working on the request before".
     public var circumstance: String?
+    /// What the user had not heard of ctrl's speech, such as "none of your last reply was played, because they were speaking".
+    public var unheard: String?
 
     public init(_ text: String, source: TurnInputSource = .commandBar, said: Date = Date(), circumstance: String? = nil) {
         self.text = text
@@ -24,11 +26,12 @@ public struct UserWords: Equatable, Sendable {
             source == turnSource ? nil : source.rawValue,
             now.timeIntervalSince(said) < Self.recentSeconds ? nil : age(at: now),
             circumstance,
+            unheard,
         ])
     }
 
     /// These words as a line among the steps of a running turn.
-    public func lineDuringTurn(now: Date) -> String { line([source.rawValue, age(at: now), circumstance]) }
+    public func lineDuringTurn(now: Date) -> String { line([source.rawValue, age(at: now), circumstance, unheard]) }
 
     private func line(_ notes: [String?]) -> String {
         let notes = notes.compactMap { $0 }

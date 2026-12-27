@@ -44,8 +44,10 @@ public final class AgentHost {
     var stoppedAt = Date.distantPast
     /// When ctrl last answered.
     var lastReply = Date.distantPast
-    /// How the user last cut ctrl's speech off, until their next words.
-    var cutOff: String?
+    /// The last sentence of that answer, if it was spoken.
+    var lastReplySentence: Int?
+    /// What the user has not heard, for the model to know with their next words.
+    var unheard: [UnheardSpeech] = []
     var activeTurns = 0 {
         didSet {
             if activeTurns == 0, oldValue > 0 { lastBusy = services.now() }
@@ -121,10 +123,7 @@ public final class AgentHost {
             lastBusy = self.services.now()
             runWaitingIfReady()
         }
-        speech.onCutOff = { [weak self] sentence in
-            self?.cutOff = sentence.map { "after cutting off your speech, which got as far as \"\(Self.ending(of: $0))\"" }
-                ?? "after cutting off your speech before any of it was heard"
-        }
+        speech.onUnheard = { [weak self] in self?.unheard.append($0) }
         speech.onStatus = { [weak self] in self?.state.voiceStatus = $0 }
         speech.speechServerKey = { [weak self] config in
             guard let server = config.ttsBaseURL else { return nil }
@@ -183,7 +182,7 @@ public final class AgentHost {
             userIsTalking = talking
             if talking { cancelTidying() }
         case .resumeQueue: runWaitingIfReady()
-        case .speechEnded(let id, let heard): speech.ended(through: id, heard: heard)
+        case .speechEnded(let id, let heard, let userSpoke): speech.ended(through: id, heard: heard, userSpoke: userSpoke)
         case .testVoice: testVoice()
         case .changeSettings(let settings): changeSettings(settings)
         case .refreshPermissions: refreshPermissions()
@@ -235,6 +234,7 @@ public final class AgentHost {
     public func start() async {
         Task.detached(priority: .background) { CommandOutput.removeOld() }
         speech.prepare(for: config)
+        applyStartAtLogin()
         await watchManager.setEventHandler { [weak self] event in
             Task { @MainActor [weak self] in self?.handleWatchEvent(event) }
         }

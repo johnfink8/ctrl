@@ -66,6 +66,10 @@ public struct CapturedScreenContext: Sendable {
     public var cropped: Bool
     public var redactedFieldCount: Int
     public var captureMs: Double
+    /// The mouse pointer is in the picture.
+    public var showsPointer: Bool
+    /// Whether the click before it had a visible effect. Nil for a picture that wasn't taken after one.
+    public var reaction: ScreenReaction.Outcome?
 
     public init(
         shotID: String,
@@ -78,7 +82,9 @@ public struct CapturedScreenContext: Sendable {
         pid: pid_t? = nil,
         cropped: Bool = true,
         redactedFieldCount: Int = 0,
-        captureMs: Double = 0
+        captureMs: Double = 0,
+        showsPointer: Bool = false,
+        reaction: ScreenReaction.Outcome? = nil
     ) {
         self.shotID = shotID
         self.jpeg = jpeg
@@ -91,6 +97,8 @@ public struct CapturedScreenContext: Sendable {
         self.cropped = cropped
         self.redactedFieldCount = redactedFieldCount
         self.captureMs = captureMs
+        self.showsPointer = showsPointer
+        self.reaction = reaction
     }
 }
 
@@ -122,10 +130,13 @@ public protocol DesktopEnvironment: Sendable {
     func captureScreen(
         scope: String,
         appName: String?,
-        maxEdge: Int,
+        maxEdge: Int?,
         jpegQuality: Double,
         excludedBundleIDs: [String]
     ) async -> ScreenCaptureOutcome
+    /// What the screen shows once the last pointer action has had its effect, with the mouse pointer in it: the whole display if the action was
+    /// aimed at a picture of that, else the window in front.
+    func captureAfterPointer(maxEdge: Int?, jpegQuality: Double, excludedBundleIDs: [String]) async -> ScreenCaptureOutcome
     func captureAndDeliverImage(
         scope: String,
         appName: String?,
@@ -228,10 +239,13 @@ public extension DesktopEnvironment {
     func captureScreen(
         scope: String,
         appName: String?,
-        maxEdge: Int,
+        maxEdge: Int?,
         jpegQuality: Double,
         excludedBundleIDs: [String]
     ) async -> ScreenCaptureOutcome {
+        .failed("Screen capture unavailable in this environment.")
+    }
+    func captureAfterPointer(maxEdge: Int?, jpegQuality: Double, excludedBundleIDs: [String]) async -> ScreenCaptureOutcome {
         .failed("Screen capture unavailable in this environment.")
     }
     func captureAndDeliverImage(
@@ -477,11 +491,44 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         )
     }
 
+    /// The view the last click or drag that went through was made in, and how it looked just before, with the pointer already in place.
+    private var pointed: (display: Bool, before: ScreenReaction.Look?)?
+
+    public func captureAfterPointer(maxEdge: Int?, jpegQuality: Double, excludedBundleIDs: [String]) async -> ScreenCaptureOutcome {
+        guard let pointed else { return .failed("Nothing was clicked yet.") }
+        let reaction: ScreenReaction.Outcome
+        do {
+            reaction = try await ScreenReaction.wait(from: pointed.before) {
+                await capturer.captureLook(scope: pointed.display ? .display(nil) : .frontmostWindow, excludedBundleIDs: excludedBundleIDs)
+            }
+        } catch {
+            return .failed("ctrl was stopped before it was taken.")
+        }
+        if reaction == .unknown { CtrlLogger.shared.warn("pointer", "could not tell whether the click changed anything") }
+        let look = await takePicture(
+            scope: pointed.display ? "display" : "window", appName: nil, maxEdge: maxEdge, jpegQuality: jpegQuality, showsPointer: true, excludedBundleIDs: excludedBundleIDs
+        )
+        guard case .captured(var shot) = look else { return look }
+        shot.reaction = reaction
+        return .captured(shot)
+    }
+
     public func captureScreen(
+        scope: String,
+        appName: String?,
+        maxEdge: Int?,
+        jpegQuality: Double,
+        excludedBundleIDs: [String]
+    ) async -> ScreenCaptureOutcome {
+        await takePicture(scope: scope, appName: appName, maxEdge: maxEdge, jpegQuality: jpegQuality, showsPointer: false, excludedBundleIDs: excludedBundleIDs)
+    }
+
+    private func takePicture(
         scope rawScope: String,
         appName: String?,
-        maxEdge: Int,
+        maxEdge: Int?,
         jpegQuality: Double,
+        showsPointer: Bool,
         excludedBundleIDs: [String]
     ) async -> ScreenCaptureOutcome {
         guard ScreenCapturer.hasPermission else {
@@ -515,11 +562,13 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         do {
             let res = try await capturer.capture(
                 scope: scope,
-                maxEdge: max(512, min(maxEdge, 2560)),
+                maxEdge: maxEdge,
                 jpegQuality: max(0.3, min(jpegQuality, 0.95)),
                 redactSecureFields: true,
+                showsPointer: showsPointer,
                 excludedBundleIDs: excludedBundleIDs
             )
+            let pointer = Displays.pointer
             shotCounter += 1
             let shotID = "s\(shotCounter)"
             let freshnessState = captureFreshnessState(
@@ -556,7 +605,8 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 pid: targetApp?.processIdentifier,
                 cropped: res.cropped,
                 redactedFieldCount: res.redactedFieldCount,
-                captureMs: res.captureMs
+                captureMs: res.captureMs,
+                showsPointer: showsPointer && res.region.contains(pointer.x, pointer.y)
             ))
         } catch {
             return .failed("\(error)")
@@ -950,52 +1000,13 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             ).staleReason ?? "Stale screenshot '\(shot.id)'."
             return ToolExecutionResult(ok: false, errorCode: "stale_screenshot", detail: reason, via: "shot-freshness-guard")
         }
-        if !executor.dryRun {
-            let liveState = captureFreshnessState(
-                targetPID: shot.targetPID,
-                targetAppName: shot.appName,
-                cropped: shot.cropped
-            )
-            if case .stale(let reason) = ShotFreshnessGuard.evaluate(
-                captured: shot.freshnessState,
-                current: liveState,
-                shotID: shot.id,
-                lastNavReason: lastNavReason
-            ) {
-                return ToolExecutionResult(ok: false, errorCode: "stale_screenshot", detail: reason, via: "shot-freshness-guard")
-            }
-        }
-
         let startPt = coordinateSpace == .pixels ? shot.mapping.toGlobal(x, y) : shot.mapping.norm1000ToGlobal(x, y)
-        let own = ProcessInfo.processInfo.processIdentifier
-
-        // Finding #1 (full-display occlusion): verify the window currently at startPt still matches the one at capture time.
-        if !executor.dryRun, !shot.cropped, !shot.windowsAtCapture.isEmpty {
-            let startCG = CGPoint(x: startPt.x, y: startPt.y)
-            let capturedPID = shot.windowsAtCapture.first(where: { $0.rect.contains(startCG) })?.pid
-            let currentPID = Apps.pidAt(startCG, excluding: [own])
-            if currentPID != capturedPID {
-                let blocker = currentPID.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? "another window"
-                return ToolExecutionResult(
-                    ok: false,
-                    errorCode: "click_occluded",
-                    detail: "Refused \(action) at (\(Int(startPt.x)),\(Int(startPt.y))): display region changed/covered by \(blocker) since shot '\(shot.id)'. Call look_at_screen again.",
-                    via: "window-stack-guard"
-                )
-            }
+        var ends = [(label: "", x: x, y: y, at: CGPoint(x: startPt.x, y: startPt.y))]
+        if action.lowercased() == "drag", let toX, let toY {
+            let end = coordinateSpace == .pixels ? shot.mapping.toGlobal(toX, toY) : shot.mapping.norm1000ToGlobal(toX, toY)
+            ends.append(("destination ", toX, toY, CGPoint(x: end.x, y: end.y)))
         }
-
-        if !executor.dryRun,
-           let pid = Apps.pidAt(CGPoint(x: startPt.x, y: startPt.y), excluding: [own]),
-           let app = NSRunningApplication(processIdentifier: pid),
-           SafetyGate.isExcluded(bundleID: app.bundleIdentifier, appName: app.localizedName, excludedBundleIDs: excludedBundleIDs) {
-            return ToolExecutionResult(
-                ok: false,
-                errorCode: "safety_denied",
-                detail: "Refused pointer action: window at target point belongs to Excluded App '\(app.localizedName ?? app.bundleIdentifier ?? "excluded")'.",
-                via: "none"
-            )
-        }
+        if let refusal = refusal(of: action, ends: ends, shot: shot, excludedBundleIDs: excludedBundleIDs) { return refusal }
 
         // Lightweight (~20ms) area-averaged luma-grid verification catches silent in-window layout shifts,
         // newly streamed content, or modals even when app/window title/bounds did not change.
@@ -1036,56 +1047,84 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             }
         }
 
+        // The pointer goes there first, so that a button that lights up under it doesn't pass for an effect of the click.
+        let display = if case .display = shot.captureScope { true } else { false }
+        var before: ScreenReaction.Look?
+        if !executor.dryRun {
+            let stopped = ToolExecutionResult(ok: false, errorCode: "cancelled", detail: "Stopped before the \(action).", via: "none")
+            if Task.isCancelled { return stopped }
+            let moved = executor.movePointer(gx: startPt.x, gy: startPt.y)
+            guard moved.ok else { return moved }
+            try? await Task.sleep(for: .seconds(0.2))
+            // A click into an app that isn't in front brings it there, so how the window in front looked says nothing.
+            let comesForward = if case .appWindow(let pid) = shot.captureScope { Apps.frontmost?.processIdentifier != pid } else { false }
+            if !comesForward {
+                before = await capturer.captureLook(scope: display ? .display(nil) : .frontmostWindow, excludedBundleIDs: excludedBundleIDs)
+            }
+            if Task.isCancelled { return stopped }
+            if let refusal = refusal(of: action, ends: ends, shot: shot, excludedBundleIDs: excludedBundleIDs) { return refusal }
+        }
+
         let guardPID: pid_t? = shot.cropped ? shot.targetPID : nil
+        let done: ToolExecutionResult
         switch action.lowercased() {
         case "click":
-            return coordinateSpace == .pixels
+            done = coordinateSpace == .pixels
                 ? executor.clickPixel(px: x, py: y, button: .left, count: 1, mapping: shot.mapping, targetPID: guardPID)
                 : executor.clickNorm1000(nx: x, ny: y, button: .left, count: 1, mapping: shot.mapping, targetPID: guardPID)
         case "double_click":
-            return coordinateSpace == .pixels
+            done = coordinateSpace == .pixels
                 ? executor.clickPixel(px: x, py: y, button: .left, count: 2, mapping: shot.mapping, targetPID: guardPID)
                 : executor.clickNorm1000(nx: x, ny: y, button: .left, count: 2, mapping: shot.mapping, targetPID: guardPID)
         case "right_click":
-            return coordinateSpace == .pixels
+            done = coordinateSpace == .pixels
                 ? executor.clickPixel(px: x, py: y, button: .right, count: 1, mapping: shot.mapping, targetPID: guardPID)
                 : executor.clickNorm1000(nx: x, ny: y, button: .right, count: 1, mapping: shot.mapping, targetPID: guardPID)
         case "drag":
             guard let tx = toX, let ty = toY else {
                 return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "pointer(action=\"drag\") requires to_x and to_y.", via: "none")
             }
-            let endPt = coordinateSpace == .pixels ? shot.mapping.toGlobal(tx, ty) : shot.mapping.norm1000ToGlobal(tx, ty)
-            if !executor.dryRun, !shot.cropped, !shot.windowsAtCapture.isEmpty {
-                let endCG = CGPoint(x: endPt.x, y: endPt.y)
-                let capturedPID = shot.windowsAtCapture.first(where: { $0.rect.contains(endCG) })?.pid
-                let currentPID = Apps.pidAt(endCG, excluding: [own])
-                if currentPID != capturedPID {
-                    let blocker = currentPID.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? "another window"
-                    return ToolExecutionResult(
-                        ok: false,
-                        errorCode: "click_occluded",
-                        detail: "Refused drag destination (\(Int(endPt.x)),\(Int(endPt.y))): covered by \(blocker) since shot '\(shot.id)'.",
-                        via: "window-stack-guard"
-                    )
-                }
-            }
-            if !executor.dryRun,
-               let pid = Apps.pidAt(CGPoint(x: endPt.x, y: endPt.y), excluding: [own]),
-               let app = NSRunningApplication(processIdentifier: pid),
-               SafetyGate.isExcluded(bundleID: app.bundleIdentifier, appName: app.localizedName, excludedBundleIDs: excludedBundleIDs) {
-                return ToolExecutionResult(
-                    ok: false,
-                    errorCode: "safety_denied",
-                    detail: "Refused drag: destination belongs to Excluded App '\(app.localizedName ?? app.bundleIdentifier ?? "excluded")'.",
-                    via: "none"
-                )
-            }
-            return coordinateSpace == .pixels
+            done = coordinateSpace == .pixels
                 ? executor.dragPixel(from: (x, y), to: (tx, ty), mapping: shot.mapping, targetPID: guardPID)
                 : executor.dragNorm1000(from: (x, y), to: (tx, ty), mapping: shot.mapping, targetPID: guardPID)
         default:
             return ToolExecutionResult(ok: false, errorCode: "invalid_arguments", detail: "Unknown pointer action '\(action)'; expected click, double_click, right_click, or drag.", via: "none")
         }
+        if done.ok { pointed = (display, before) }
+        return done
+    }
+
+    /// Why a click or drag must not happen as things are right now: the app or window is no longer the one in the picture, something else lies over
+    /// one of its `ends`, or one of them is in an excluded app.
+    private func refusal(
+        of action: String, ends: [(label: String, x: Double, y: Double, at: CGPoint)], shot: StoredShot, excludedBundleIDs: [String]
+    ) -> ToolExecutionResult? {
+        guard !executor.dryRun else { return nil }
+        let live = captureFreshnessState(targetPID: shot.targetPID, targetAppName: shot.appName, cropped: shot.cropped)
+        if case .stale(let reason) = ShotFreshnessGuard.evaluate(captured: shot.freshnessState, current: live, shotID: shot.id, lastNavReason: lastNavReason) {
+            return ToolExecutionResult(ok: false, errorCode: "stale_screenshot", detail: reason, via: "shot-freshness-guard")
+        }
+        for end in ends {
+            let pid = Apps.pidAt(end.at, excluding: [ProcessInfo.processInfo.processIdentifier])
+            let app = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+            if !shot.cropped, !shot.windowsAtCapture.isEmpty, pid != shot.windowsAtCapture.first(where: { $0.rect.contains(end.at) })?.pid {
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "click_occluded",
+                    detail: "Refused \(action) \(end.label)at (\(Int(end.x)),\(Int(end.y))): display region changed/covered by \(app?.localizedName ?? "another window") since shot '\(shot.id)'. Call look_at_screen again.",
+                    via: "window-stack-guard"
+                )
+            }
+            if let app, SafetyGate.isExcluded(bundleID: app.bundleIdentifier, appName: app.localizedName, excludedBundleIDs: excludedBundleIDs) {
+                return ToolExecutionResult(
+                    ok: false,
+                    errorCode: "safety_denied",
+                    detail: "Refused \(action): \(end.label)window belongs to Excluded App '\(app.localizedName ?? app.bundleIdentifier ?? "excluded")'.",
+                    via: "none"
+                )
+            }
+        }
+        return nil
     }
 
     private func validateCoordBounds(x: Double, y: Double, shot: StoredShot, coordinateSpace: CoordinateSpace) -> String? {
@@ -1727,6 +1766,8 @@ public actor TurnCoordinator {
 
     public func updateConfig(_ newConfig: HostSettings) {
         if newConfig.modelID != config.modelID { hasBeenRead = false }
+        // The caption of a picture says how positions in it are given, so an unchanged screen is sent again.
+        if newConfig.coordinateSpace != config.coordinateSpace { activeShotsByHash.removeAll() }
         self.config = newConfig
     }
 
@@ -2041,12 +2082,11 @@ public actor TurnCoordinator {
             switch await environment.captureScreen(
                 scope: "window",
                 appName: nil,
-                maxEdge: config.maxScreenshotEdge,
+                maxEdge: config.longestPictureEdge,
                 jpegQuality: config.jpegQuality,
                 excludedBundleIDs: config.excludedBundleIDs
             ) {
             case .captured(let shot):
-                let coordLabel = config.coordinateSpace == .pixels ? "pixels (\(shot.width)x\(shot.height))" : "norm1000 (0..1000)"
                 if !shot.frameHash.isEmpty,
                    let existingID = activeShotsByHash[shot.frameHash],
                    await environment.touchShot(id: existingID) {
@@ -2055,7 +2095,7 @@ public actor TurnCoordinator {
                     if !shot.frameHash.isEmpty {
                         activeShotsByHash[shot.frameHash] = shot.shotID
                     }
-                    let caption = "[Auto-screenshot \(shot.shotID) (\(shot.width)x\(shot.height), coords: \(coordLabel)) attached because AX was sparse (\(ax.elements.count) elements).]"
+                    let caption = "[Auto-screenshot \(shot.shotID) (\(positions(in: shot))) attached because AX was sparse (\(ax.elements.count) elements).]"
                     initialScreenshot = (shot.shotID, shot.jpeg, caption)
                 }
             case .failed(let err):
@@ -2326,6 +2366,8 @@ public actor TurnCoordinator {
             persistTurnSafe(role: "assistant", content: response.content, calls: response.toolCalls)
             await save()
 
+            /// The last click or drag of this step that went through.
+            var clicked: String?
             // Execute each tool call; EVERY early exit balances all remaining tool calls in history!
             for (idx, call) in response.toolCalls.enumerated() {
                 let remaining = Array(response.toolCalls.dropFirst(idx))
@@ -2454,6 +2496,10 @@ public actor TurnCoordinator {
                     inputSource: inputSource,
                     inspectedTargetElement: targetEl
                 )
+                if call.name == "pointer", dispatched.ok {
+                    let more = remaining.count > 1 ? " and the rest of that step" : ""
+                    clicked = dispatched.detail + more
+                }
                 toolTimes.append("\(call.name):\(elapsedMs(since: toolStart))ms\(dispatched.backgroundID.map { "(\($0))" } ?? "")")
                 if !dispatched.ok { lastStepHadFailure = true }
                 var json = dispatched.json
@@ -2491,6 +2537,12 @@ public actor TurnCoordinator {
             let finishedMeanwhile = await background?.takeFinished(startingTurn: false) ?? []
             for work in finishedMeanwhile { takeIn(work.outcome) }
 
+            // Taken only now, so that it also shows what later calls of the step did, and none of them is aimed at a picture the model hasn't seen.
+            if let clicked, !Task.isCancelled, !(await environment.isDryRun) {
+                let look = await lookAfterPointer(clicked)
+                takeIn(look)
+                if !look.ok { thread.appendUserFeedback("System note: There is no picture of the screen after \(clicked): \(look.detail)") }
+            }
             // Screenshots go after all tool responses.
             attachScreenshots()
 
@@ -2651,6 +2703,12 @@ public actor TurnCoordinator {
         )
     }
 
+    /// Names the size only where positions are pixels: told the size of a picture with positions from 0 to 1000, a model takes the
+    /// positions it sees for pixels and converts them.
+    private func positions(in shot: CapturedScreenContext) -> String {
+        config.coordinateSpace == .pixels ? "positions in pixels, \(shot.width)x\(shot.height)" : "positions from 0 to 1000 across and down"
+    }
+
     private func validatePointerCallArguments(
         _ args: ToolArguments,
         coordinateSpace: CoordinateSpace
@@ -2717,7 +2775,7 @@ public actor TurnCoordinator {
                 let captured = await environment.captureScreen(
                     scope: scope,
                     appName: app,
-                    maxEdge: config.maxScreenshotEdge,
+                    maxEdge: config.longestPictureEdge,
                     jpegQuality: config.jpegQuality,
                     excludedBundleIDs: config.excludedBundleIDs
                 )
@@ -2738,8 +2796,6 @@ public actor TurnCoordinator {
                             "ok": .bool(true),
                             "shot_id": .string(existingID),
                             "reused": .bool(true),
-                            "width": .int(shot.width),
-                            "height": .int(shot.height),
                             "coord_space": .string(coordSpace),
                             "note": .string("Screen unchanged since shot \(existingID); refer to the earlier screenshot."),
                         ])
@@ -2752,13 +2808,11 @@ public actor TurnCoordinator {
                         )
                     }
                     let appLabel = shot.appName ?? (scope == "display" ? "Display" : "Frontmost")
-                    let caption = "[Screenshot \(shot.shotID) of \(appLabel) (\(shot.width)x\(shot.height), coords: \(coordSpace == "pixels" ? "pixels" : "norm1000 0..1000"), cropped=\(shot.cropped), redacted_secure_fields=\(shot.redactedFieldCount))]"
+                    let caption = "[Screenshot \(shot.shotID) of \(appLabel) (\(positions(in: shot)), cropped=\(shot.cropped), redacted_secure_fields=\(shot.redactedFieldCount))]"
                     let payload = encodeToolJSON([
                         "ok": .bool(true),
                         "shot_id": .string(shot.shotID),
                         "reused": .bool(false),
-                        "width": .int(shot.width),
-                        "height": .int(shot.height),
                         "coord_space": .string(coordSpace),
                         "cropped": .bool(shot.cropped),
                         "redacted_fields": .int(shot.redactedFieldCount),
@@ -3675,6 +3729,29 @@ public actor TurnCoordinator {
         return DispatchOutcome(ok: false, detail: res.detail, json: encodeToolJSON(obj))
     }
 
+    /// Shows the model what its click or drag did, and where the pointer went. `what` says what the picture was taken after.
+    private func lookAfterPointer(_ what: String) async -> DispatchOutcome {
+        switch await environment.captureAfterPointer(
+            maxEdge: config.longestPictureEdge, jpegQuality: config.jpegQuality, excludedBundleIDs: config.excludedBundleIDs
+        ) {
+        case .failed(let reason):
+            return DispatchOutcome(ok: false, detail: reason, json: "")
+        case .captured(let shot):
+            let pointer = shot.showsPointer ? "with the mouse pointer" : "the mouse pointer is outside it"
+            let effect = switch shot.reaction {
+            case .unchanged: ", no visible change after \(Int(ScreenReaction.longest)) seconds"
+            case .unknown: ", could not tell whether anything changed"
+            case .changed, nil: ""
+            }
+            let caption = "[Screenshot \(shot.shotID) of \(shot.appName ?? "the screen") after \(what), \(pointer)\(effect) (\(positions(in: shot)), cropped=\(shot.cropped), redacted_secure_fields=\(shot.redactedFieldCount))]"
+            return DispatchOutcome(
+                ok: true, detail: shot.shotID, json: "",
+                readSensitive: SafetyGate.isMessagingApp(appName: shot.appName, bundleID: shot.bundleID),
+                visionAttachment: (shot.shotID, shot.jpeg, caption, shot.frameHash)
+            )
+        }
+    }
+
     /// Mirrors `handleStaleTarget` for `pointer`: refuses the stale/occluded click loudly AND
     /// automatically attaches a fresh screenshot of the current frontmost window (when permitted and
     /// not an Excluded App) so the model can immediately see the live screen and retry accurately.
@@ -3691,7 +3768,7 @@ public actor TurnCoordinator {
         let recaptured = await environment.captureScreen(
             scope: "window",
             appName: nil,
-            maxEdge: config.maxScreenshotEdge,
+            maxEdge: config.longestPictureEdge,
             jpegQuality: config.jpegQuality,
             excludedBundleIDs: config.excludedBundleIDs
         )
@@ -3718,11 +3795,9 @@ public actor TurnCoordinator {
             )
         }
 
-        let caption = "[Refreshed Screenshot \(fresh.shotID) of \(appLabel) (\(fresh.width)x\(fresh.height), coords: \(coordSpace == "pixels" ? "pixels" : "norm1000 0..1000"), cropped=\(fresh.cropped), redacted_secure_fields=\(fresh.redactedFieldCount))]"
+        let caption = "[Refreshed Screenshot \(fresh.shotID) of \(appLabel) (\(positions(in: fresh)), cropped=\(fresh.cropped), redacted_secure_fields=\(fresh.redactedFieldCount))]"
         obj["refreshed_shot_id"] = .string(fresh.shotID)
         obj["refreshed_app"] = .string(appLabel)
-        obj["refreshed_width"] = .int(fresh.width)
-        obj["refreshed_height"] = .int(fresh.height)
         obj["coord_space"] = .string(coordSpace)
         obj["note"] = .string("Pointer action was REFUSED because the screenshot was stale. Attached fresh screenshot \(fresh.shotID) of '\(appLabel)' — inspect \(fresh.shotID) and retry pointer with shot_id=\"\(fresh.shotID)\" (or use ax_press/ax_set_value).")
         return DispatchOutcome(

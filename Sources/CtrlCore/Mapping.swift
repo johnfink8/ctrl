@@ -43,12 +43,12 @@ public struct Mapping: Equatable, Sendable {
         self.display = display
     }
 
-    /// Size of a frame whose long edge is capped at `maxEdge` pixels.
-    public static func frameSize(widthPt: Double, heightPt: Double, scale: Double, maxEdge: Int = 1280) -> (Int, Int) {
+    /// Size of a frame in pixels, shrunk if its long edge is longer than `maxEdge`.
+    public static func frameSize(widthPt: Double, heightPt: Double, scale: Double, maxEdge: Int?) -> (Int, Int) {
         let pw = widthPt * scale
         let ph = heightPt * scale
         let long = max(pw, ph)
-        let k = long > Double(maxEdge) ? Double(maxEdge) / long : 1.0
+        let k = min(1, maxEdge.map { Double($0) / long } ?? 1)
         return (max(1, Int((pw * k).rounded())), max(1, Int((ph * k).rounded())))
     }
 

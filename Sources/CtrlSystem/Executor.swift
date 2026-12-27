@@ -1286,7 +1286,7 @@ public final class DesktopExecutor: @unchecked Sendable {
         targetPID: pid_t? = nil
     ) -> ToolExecutionResult {
         let pt = mapping.norm1000ToGlobal(nx, ny)
-        return clickGlobal(gx: pt.x, gy: pt.y, button: button, count: count, targetPID: targetPID, coordLabel: "(\(Int(nx)),\(Int(ny)))")
+        return clickGlobal(gx: pt.x, gy: pt.y, button: button, count: count, targetPID: targetPID, coordLabel: "\(Int(nx)),\(Int(ny))")
     }
 
     public func clickPixel(
@@ -1298,7 +1298,11 @@ public final class DesktopExecutor: @unchecked Sendable {
         targetPID: pid_t? = nil
     ) -> ToolExecutionResult {
         let pt = mapping.toGlobal(px, py)
-        return clickGlobal(gx: pt.x, gy: pt.y, button: button, count: count, targetPID: targetPID, coordLabel: "(\(Int(px))px,\(Int(py))px)")
+        return clickGlobal(gx: pt.x, gy: pt.y, button: button, count: count, targetPID: targetPID, coordLabel: "\(Int(px))px,\(Int(py))px")
+    }
+
+    public func movePointer(gx: Double, gy: Double) -> ToolExecutionResult {
+        runEvents([OSEvent(.mouseMove, x: gx, y: gy, flags: currentHeld.flags)], label: "move(\(gx),\(gy))")
     }
 
     public func clickGlobal(
@@ -1310,6 +1314,8 @@ public final class DesktopExecutor: @unchecked Sendable {
         coordLabel: String? = nil
     ) -> ToolExecutionResult {
         let events = EventPlanner.clickGlobal(x: gx, y: gy, button: button, count: count, held: currentHeld)
+        let place = coordLabel ?? "\(gx),\(gy)"
+        let label = "\(button == .right ? "right_" : count > 1 ? "double_" : "")click(\(place))"
         if !dryRun, let pid = targetPID {
             let stack = Apps.windowStack(targetPID: pid)
             let ptr = Displays.pointer
@@ -1318,13 +1324,13 @@ public final class DesktopExecutor: @unchecked Sendable {
                 return ToolExecutionResult(
                     ok: false,
                     errorCode: "click_occluded",
-                    detail: "Refused click at (\(Int(gx)),\(Int(gy))): target window is covered by \(blocker).",
+                    detail: "Refused click at (\(place)): target window is covered by \(blocker).",
                     via: "window-stack-guard",
                     planned: events
                 )
             }
         }
-        let label = "click(\(coordLabel ?? "\(gx),\(gy)") -> \(gx),\(gy))"
+        if !dryRun { CtrlLogger.shared.info("pointer", "\(label) goes to \(gx),\(gy) on the screen") }
         return runEvents(events, label: label)
     }
 
@@ -1348,7 +1354,7 @@ public final class DesktopExecutor: @unchecked Sendable {
     ) -> ToolExecutionResult {
         let a = mapping.norm1000ToGlobal(from.nx, from.ny)
         let b = mapping.norm1000ToGlobal(to.nx, to.ny)
-        return dragGlobal(from: a, to: b, targetPID: targetPID, coordLabel: "(\(Int(from.nx)),\(Int(from.ny)) -> \(Int(to.nx)),\(Int(to.ny)))")
+        return dragGlobal(from: a, to: b, targetPID: targetPID, coordLabel: "\(Int(from.nx)),\(Int(from.ny)) -> \(Int(to.nx)),\(Int(to.ny))")
     }
 
     public func dragPixel(
@@ -1359,7 +1365,7 @@ public final class DesktopExecutor: @unchecked Sendable {
     ) -> ToolExecutionResult {
         let a = mapping.toGlobal(from.px, from.py)
         let b = mapping.toGlobal(to.px, to.py)
-        return dragGlobal(from: a, to: b, targetPID: targetPID, coordLabel: "(\(Int(from.px))px,\(Int(from.py))px -> \(Int(to.px))px,\(Int(to.py))px)")
+        return dragGlobal(from: a, to: b, targetPID: targetPID, coordLabel: "\(Int(from.px))px,\(Int(from.py))px -> \(Int(to.px))px,\(Int(to.py))px")
     }
 
     public func dragGlobal(
@@ -1383,7 +1389,9 @@ public final class DesktopExecutor: @unchecked Sendable {
                 )
             }
         }
-        return runEvents(events, label: "drag(\(coordLabel ?? "\(a.x),\(a.y) -> \(b.x),\(b.y)"))")
+        let way = coordLabel ?? "\(a.x),\(a.y) -> \(b.x),\(b.y)"
+        if !dryRun { CtrlLogger.shared.info("pointer", "drag(\(way)) goes from \(a.x),\(a.y) to \(b.x),\(b.y) on the screen") }
+        return runEvents(events, label: "drag(\(way))")
     }
 
     // MARK: - Keyboard Actions

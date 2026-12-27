@@ -31,8 +31,11 @@ extension AgentHost {
 
         let now = services.now()
         var words = UserWords(text, source: source, said: now)
+        // None of it was played, so it goes without saying that they began before it reached them.
+        let heardNothing = unheard.contains { $0.lastSentence == lastReplySentence && $0.heard == 0 }
+        words.unheard = unheardSpeech()
         if state.isTurnRunning {
-            Task {
+            Task { [words] in
                 if await coordinator.hear(words) {
                     send(.contextAdded(text))
                 } else {
@@ -44,7 +47,7 @@ extension AgentHost {
             return
         }
 
-        words.circumstance = circumstance(startedAt: now.addingTimeInterval(-startedAgo))
+        if !heardNothing { words.circumstance = circumstance(startedAt: now.addingTimeInterval(-startedAgo)) }
         // Whatever is still waiting goes first, merged with this.
         waiting.append(words)
         runWaiting(coordinator)
@@ -52,10 +55,15 @@ extension AgentHost {
 
     /// What the model has to know to understand words said outside a turn.
     private func circumstance(startedAt began: Date) -> String? {
-        defer { cutOff = nil }
         if began < lastReply { return "started before your last reply reached them" }
-        if let cutOff { return cutOff }
         return speech.isActive ? "while your last reply was still being spoken" : nil
+    }
+
+    /// What the user has not heard of ctrl's speech since they last said something.
+    private func unheardSpeech() -> String? {
+        defer { unheard.removeAll() }
+        return unheard.isEmpty
+            ? nil : unheard.map { $0.note(isLastReply: $0.lastSentence == lastReplySentence) }.joined(separator: ", ")
     }
 
     /// Keeps words that the running turn came too late for, unless the user has said "stop" since.
@@ -72,12 +80,6 @@ extension AgentHost {
         let words = waiting
         waiting.removeAll()
         startTurn(words, coordinator: coordinator)
-    }
-
-    /// The end of a sentence, which is enough to recognise it by.
-    static func ending(of sentence: String) -> String {
-        let words = sentence.split(separator: " ")
-        return words.count > 10 ? "…" + words.suffix(8).joined(separator: " ") : sentence
     }
 
     /// Runs what is waiting, unless ctrl is busy or the user is talking.
@@ -222,9 +224,10 @@ extension AgentHost {
         case .completed:
             if !result.answerText.isEmpty { log(prompt: prompt, reply: result.answerText) }
             let speaks = canSpeak && !result.speakText.isEmpty
+            let lines = speaks ? speech.add(Self.sentences(in: result.speakText), config: config) : nil
             if !result.answerText.isEmpty {
                 lastReply = services.now()
-                cutOff = nil
+                lastReplySentence = lines?.last?.id
             }
             send(.turnEnded(.answered(Answer(
                 id: UUID(),
@@ -232,7 +235,7 @@ extension AgentHost {
                 printText: result.printText,
                 speakText: result.speakText,
                 fullText: result.answerText,
-                speech: speaks ? speech.add(Self.sentences(in: result.speakText), config: config) : nil
+                speech: lines
             ))))
         case .ignored:
             send(.turnEnded(.ignored))
@@ -266,7 +269,7 @@ extension AgentHost {
 
     func testVoice() {
         speech.stop()
-        send(.speak(speech.add(["Hey, I'm control. Ready when you are."], config: config)))
+        send(.speak(speech.add(["Hey, I'm control. Ready when you are."], config: config, isAnnouncement: true)))
     }
 
     /// Tells the user something they did not ask for.
@@ -277,7 +280,7 @@ extension AgentHost {
         send(.notice(Notice(
             title: title,
             text: text,
-            speech: canSpeak ? speech.add([SpeechTextSanitizer.cleanForSpeech(text)], config: config) : nil
+            speech: canSpeak ? speech.add([SpeechTextSanitizer.cleanForSpeech(text)], config: config, isAnnouncement: true) : nil
         )))
     }
 
@@ -308,7 +311,7 @@ extension AgentHost {
                 await self.noteConversationSize()
                 CtrlLogger.shared.info(
                     "journal",
-                    "Wrote \(tidied.entry?.text.count ?? 0) characters: hotwords=\(tidied.hotwords) skills=\(tidied.skills) trimmed=\(tidied.trimmed)"
+                    "Wrote \(tidied.entry?.text.count ?? 0) characters: hotwords=\(tidied.hotwords) skills=\(tidied.skills) screenshots=\(tidied.screenshots) trimmed=\(tidied.trimmed)"
                 )
                 for problem in tidied.problems { CtrlLogger.shared.warn("journal", problem) }
                 if !tidied.unsavedSkills.isEmpty {

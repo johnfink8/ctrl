@@ -111,9 +111,13 @@ final class AppController {
     private var pillDismissTask: Task<Void, Never>?
     /// The microphone is in use for the key held to talk, or getting ready.
     private var pttActive = false {
-        didSet { if !pttActive { pttAnnounced = false } }
+        didSet {
+            guard !pttActive else { return }
+            pttAnnounced = false
+            releaseSpeechOnceQuiet()
+        }
     }
-    /// The user can tell that ctrl is about to listen. Until then a press changes nothing else, in case it is a shortcut.
+    /// The user can tell that ctrl is about to listen. Until then a press only keeps new speech waiting, in case it is a shortcut.
     private var pttAnnounced = false {
         didSet { capturingVoiceChanged(before: oldValue || liveSessionStarted) }
     }
@@ -196,8 +200,8 @@ final class AppController {
             )
         }
         speaker.onSpeakingStateChanged = { [weak self] _ in self?.refreshStatusGlyph() }
-        speaker.onEnded = { [weak self] id, heard in
-            self?.connection.send(.speechEnded(through: id, heard: heard))
+        speaker.onEnded = { [weak self] id, heard, userSpoke in
+            self?.connection.send(.speechEnded(through: id, heard: heard, userSpoke: userSpoke))
         }
         speaker.onSpeechFailed = { [weak self] failedText, reason in
             guard let self else { return }
@@ -216,6 +220,9 @@ final class AppController {
         }
         speaker.integratedPlaybackRMS = { [weak self] in
             self?.mic.currentPlaybackRMS ?? 0
+        }
+        speaker.integratedPlaybackProgress = { [weak self] in
+            self?.mic.speechProgress ?? 0
         }
     }
 
@@ -383,7 +390,9 @@ final class AppController {
     func submitUserRequest(_ rawText: String, source: TurnInputSource = .commandBar, startedAgo: Double = 0) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        if source != .commandBar { speaker.dropCutOff() }
+        // The core tells the model how much of it was heard. Saying the rest now would talk past what the user just said.
+        let saidStop = Tier0Matcher.match(text) == .cancel
+        let unheard = source == .commandBar ? [] : speaker.stop(userSpoke: !saidStop)
 
         // Instant local voice recourse (works in both Live Mode and Push-to-Talk).
         if let cmd = LiveVoiceCommand.match(text) {
@@ -408,6 +417,9 @@ final class AppController {
             default:
                 break
             }
+        }
+        if !saidStop {
+            for reply in unheard { showInPanel(id: reply.id, prompt: reply.prompt, reply.text) }
         }
         if !connection.send(.submit(text: text, source: source, startedAgo: startedAgo)) {
             showInPanel(prompt: "Not sent", "\(text)\n\n\(core.connectionText)")
@@ -491,11 +503,11 @@ final class AppController {
     }
 
     /// Lets ctrl speak again once nothing is being recorded or transcribed. Until then it is not known whether the user
-    /// interrupted or the microphone only heard a noise.
+    /// said something, which drops what ctrl had left to say, or the microphone only heard a noise.
     private func releaseSpeechOnceQuiet() {
         // Later, because whoever just ended a recording may be about to have it transcribed.
         Task {
-            guard !isCapturingVoice, pendingFinalizations.isEmpty else { return }
+            guard !pttActive, !isCapturingVoice, pendingFinalizations.isEmpty else { return }
             speaker.release()
         }
     }
@@ -528,7 +540,7 @@ final class AppController {
         case .contextAdded(let text):
             if !isCapturingVoice { setHUD(.acting(status: "Added context: \(text.prefix(48))")) }
         case .notice(let notice):
-            let spoken = expectSpeech(notice.speech)
+            let spoken = expectSpeech(notice.speech, of: SpokenReply(id: notice.id, prompt: notice.title, text: notice.text))
             if !spoken || speaker.isHeld || notice.alwaysShow || config.showAnswerPanelWithTTS {
                 showInPanel(id: notice.id, prompt: notice.title, notice.text)
             }
@@ -575,9 +587,9 @@ final class AppController {
     }
 
     /// Gets ready to play these sentences. Returns whether there are any.
-    private func expectSpeech(_ lines: [SpokenLine]?) -> Bool {
+    private func expectSpeech(_ lines: [SpokenLine]?, of reply: SpokenReply? = nil) -> Bool {
         guard let lines, !lines.isEmpty else { return false }
-        speaker.expect(lines)
+        speaker.expect(lines, of: reply)
         return true
     }
 
@@ -609,11 +621,12 @@ final class AppController {
     }
 
     private func show(_ answer: Answer) {
-        let spoken = expectSpeech(answer.speech)
+        let whole = answer.printText.isEmpty ? answer.speakText : answer.fullText
+        let spoken = expectSpeech(answer.speech, of: SpokenReply(id: answer.id, prompt: answer.prompt, text: whole))
         // What cannot be heard, or not until the user has finished talking, can be read.
         let speaks = coreSettings?.ttsEnabled == true
         let unheard = speaks && !answer.speakText.isEmpty && (!spoken || speaker.isHeld)
-        let text = unheard ? (answer.printText.isEmpty ? answer.speakText : answer.fullText) : answer.printText
+        let text = unheard ? whole : answer.printText
         let shown = (!speaks || config.showAnswerPanelWithTTS || unheard) && !text.isEmpty
         if shown {
             answerDeck.finishTurn(turnID: answer.id, prompt: answer.prompt, finalText: text)
@@ -1226,6 +1239,8 @@ final class AppController {
         // Speech starts after the ready chime, so audio buffered before it never joins this clip.
         preRoll = AudioPreRollBuffer(maxChunks: 20)
         pttActive = true
+        // A reply that arrives from now on would be silenced again as soon as it is certain that the user wants to talk.
+        if !speaker.isPlaying { speaker.hold() }
         remoteSTTPCMBuffer.removeAll(keepingCapacity: true)
         pttPress = listeningGate.arm(mayChime: false)
 

@@ -122,6 +122,28 @@ struct SetupTests {
         #expect(told == ["qwen"])
     }
 
+    @Test("The core starts at login unless that is switched off, and says when macOS refuses")
+    func startsAtLogin() async throws {
+        let lab = try HostLab()
+        await lab.host.start()
+        #expect(lab.loginItems.asked == [true])
+        #expect(lab.state.loginItemProblem == nil)
+
+        var settings = lab.host.config
+        settings.ttsRate = 1.5
+        lab.send(.changeSettings(settings))
+        #expect(lab.loginItems.asked == [true], "another setting is none of macOS's business")
+        settings.startsAtLogin = false
+        lab.send(.changeSettings(settings))
+        #expect(lab.loginItems.asked == [true, false])
+        #expect(lab.saved.last?.startsAtLogin == false)
+
+        lab.loginItems.refusal = "Switched off."
+        settings.startsAtLogin = true
+        lab.send(.changeSettings(settings))
+        #expect(lab.state.loginItemProblem == "Switched off.")
+    }
+
     @Test("The client learns how much the model can read, and nothing old after a change of server")
     func contextWindow() async throws {
         let lab = try HostLab { $0.modelID = "qwen" }

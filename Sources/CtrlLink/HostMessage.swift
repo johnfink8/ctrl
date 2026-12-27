@@ -75,6 +75,8 @@ public struct HostState: Codable, Equatable, Sendable {
     public var voiceStatus: String?
     public var hasAccessibility = false
     public var hasScreenRecording = false
+    /// Why macOS does not start the core at login, or still does, against the setting.
+    public var loginItemProblem: String?
 
     public init() {}
 }

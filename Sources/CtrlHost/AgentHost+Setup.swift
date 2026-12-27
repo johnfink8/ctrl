@@ -12,6 +12,7 @@ extension AgentHost {
         guard settings != old else { return }
         config = settings
         saveSettings()
+        if old.startsAtLogin != config.startsAtLogin { applyStartAtLogin() }
 
         let addressChanged = old.apiProtocol != config.apiProtocol || old.serverBaseURL != config.serverBaseURL
         if addressChanged || old.ttsServerURL != config.ttsServerURL { refreshSavedKeys() }
@@ -42,6 +43,16 @@ extension AgentHost {
             try services.saveSettings(config)
         } catch {
             CtrlLogger.shared.error("app", "Failed to save config: \(error)")
+        }
+    }
+
+    func applyStartAtLogin() {
+        guard let startAtLogin = services.startAtLogin else { return }
+        state.loginItemProblem = startAtLogin(config.startsAtLogin)
+        if let problem = state.loginItemProblem {
+            CtrlLogger.shared.warn("app", "Start at login should be \(config.startsAtLogin ? "on" : "off"): \(problem)")
+        } else {
+            CtrlLogger.shared.info("app", "Start at login is \(config.startsAtLogin ? "on" : "off")")
         }
     }
 
