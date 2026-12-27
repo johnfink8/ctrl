@@ -314,7 +314,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
         let cropped: Bool
         let frameHash: String
         let appName: String?
-        let bundleID: String?
         var captureScope: CaptureScope
         /// Deterministic capture-time screen state (frontmost app, window id/bounds, scroll offset, navEpoch).
         var freshnessState: ShotScreenState
@@ -513,7 +512,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
                 cropped: res.cropped,
                 frameHash: res.frameHash,
                 appName: targetApp?.localizedName,
-                bundleID: targetApp?.bundleIdentifier,
                 captureScope: scope,
                 freshnessState: freshnessState,
                 lumaGrid: res.lumaGrid,
@@ -624,7 +622,6 @@ public actor LiveDesktopEnvironment: DesktopEnvironment {
             )
         }
 
-        let own = ProcessInfo.processInfo.processIdentifier
         var targetApp: NSRunningApplication? = nil
         if let explicitApp {
             guard let found = BrowserInspector.findRunningBrowserApp(explicitApp) ?? Apps.find(explicitApp) else {
@@ -1508,8 +1505,7 @@ public struct AgentLimits: Sendable {
 // MARK: - Serialized TurnCoordinator Actor
 
 /// Strictly serialized coordinator owning the conversation, which it picks up where it was left, the tool loop,
-/// real-frontmost-app `SafetyGate`, focus-drift guard, `Esc Esc` killswitch hook,
-/// and SQLite trace recording.
+/// `SafetyGate`, focus-drift guard, `Esc Esc` killswitch hook, and SQLite trace recording.
 public actor TurnCoordinator {
     public internal(set) var inference: InferenceBackend
     public let environment: DesktopEnvironment
@@ -1923,7 +1919,8 @@ public actor TurnCoordinator {
         }
 
         // Automatic sparse-AX trigger: if AX succeeded on the frontmost app yet yielded <= 3 elements
-        // (GPU canvas, image viewer, custom renderer) and Screen Recording is granted, attach an active-window screenshot automatically (reusing unchanged frame hash if hot).
+        // (GPU canvas, image viewer, custom renderer) and Screen Recording is granted, attach an active-window
+        // screenshot automatically (reusing unchanged frame hash if hot).
         var initialScreenshot: (shotID: String, jpeg: Data, caption: String)? = nil
         if captureAX,
            let ax = axContext, ax.elements.count <= 3,
