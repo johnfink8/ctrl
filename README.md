@@ -89,7 +89,8 @@ your apps and preferences as Markdown files in `~/.ctrl/skills`, which you can r
 - Text in password fields is hidden from it.
 - It refuses the shortcuts and shell commands that lock the screen, log out, restart or shut down. The same items in the Apple menu are not
   blocked.
-- It refuses shell commands that would delete your home folder, erase a disk or read passwords from the Keychain, as far as it recognises them.
+- It refuses shell commands that would delete your home folder, erase a disk or read passwords from the Keychain, when it recognises them. It is
+  known to miss some, mostly in longer scripts, so don't rely on this.
 - It refuses some web addresses that look as if they carry something private away.
 - Its shell commands can't change ctrl's own settings, history or skills.
 
