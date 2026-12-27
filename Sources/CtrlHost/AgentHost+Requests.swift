@@ -176,6 +176,7 @@ extension AgentHost {
             workBeforeTurn = Set(running.map(\.id))
             if cancelled == .stopped, !running.isEmpty { send(.flash(stoppedFlash())) }
             activeTurns = max(0, activeTurns - 1)
+            tidyUpLater()
             runWaitingIfReady()
         }
     }
@@ -199,7 +200,6 @@ extension AgentHost {
         sendSkills()
         sendVocabulary()
         refreshWatches()
-        tidyUpLater()
 
         wait(result.unheardWords)
         switch result.status {
