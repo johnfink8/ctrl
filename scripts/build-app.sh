@@ -111,7 +111,8 @@ PLIST
 
 # Prefer a stable local signing identity so macOS TCC permissions survive rebuilds.
 SIGN_ID=""
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "Ctrl Dev Signing"; then
+# Without -v, which leaves out a self-signed certificate that has not been marked as trusted. codesign can use it.
+if security find-identity -p codesigning 2>/dev/null | grep -q "Ctrl Dev Signing"; then
   SIGN_ID="Ctrl Dev Signing"
 elif security find-identity -v -p codesigning 2>/dev/null | grep -q "Apple Development"; then
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/{print $2; exit}')"
