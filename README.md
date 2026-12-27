@@ -105,6 +105,10 @@ swift test
 
 The prompts are in [`prompts`](prompts), the built-in skills in [`skills`](skills), and the voice in [`speech`](speech).
 
+## Contributing
+
+This is a personal project, and I'm not looking for contributions. The licence lets you fork it and make it your own.
+
 ## Licence
 
 [Apache License 2.0](LICENSE). ctrl includes work by others, listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
